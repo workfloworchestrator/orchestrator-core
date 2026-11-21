@@ -255,7 +255,7 @@
     "functions": [
       {
         "name": "_run_threadpool_branches",
-        "complexity": 25
+        "complexity": 23
       }
     ]
   }
