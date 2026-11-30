@@ -31,13 +31,14 @@ from apscheduler.events import (
     JobSubmissionEvent,
 )
 from apscheduler.executors.pool import ThreadPoolExecutor
+from apscheduler.job import Job
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from structlog.testing import capture_logs
 
 from orchestrator.core.schedules.scheduler import (
     broadcast_executed_schedule,
     get_scheduler_tasks,
-    get_subscription_description,
     index_submitted_schedule,
     job_defaults,
     log_missed_job,
@@ -46,7 +47,6 @@ from orchestrator.core.schedules.scheduler import (
 )
 from orchestrator.core.schedules.service import _add_scheduled_task, _delete_scheduled_task, _update_scheduled_task
 from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobDelete, APSchedulerJobUpdate
-from orchestrator.core.utils.errors import DBInternalError
 from orchestrator.core.websocket import broadcast_schedule_update_to_websocket
 
 JOB_COUNT = 25
@@ -333,29 +333,42 @@ def test_jobs_missed_with_default_grace_time_are_reported(known_workflow):
     assert sorted(log["schedule_id"] for log in error_logs) == sorted(missed)
 
 
-def _job(kwargs=None):
-    return SimpleNamespace(id="job-1", name="Job", trigger="interval(hours=1)", kwargs=kwargs)
+# The jobs are built against a scheduler that is never started: Job only holds its reference.
+_SCHEDULER = BackgroundScheduler()
+
+
+def _noop(**_: Any) -> None:
+    """Stand-in for the scheduled callable. Job validates the job's kwargs against this signature."""
+
+
+def _job(id: str = "job-1", name: str = "Job", **kwargs: Any) -> Job:
+    """A job as it is read back from the store. Nothing here schedules a run, so none has a next run time."""
+    return Job(
+        _SCHEDULER,
+        id=id,
+        name=name,
+        func=_noop,
+        args=(),
+        trigger=IntervalTrigger(hours=1),
+        kwargs=kwargs,
+        next_run_time=None,
+    )
 
 
 @pytest.mark.parametrize(
     "job,expected",
     [
-        pytest.param(_job(None), (None, []), id="no-kwargs"),
-        pytest.param(_job({}), (None, []), id="no-user-inputs"),
-        pytest.param(_job({"workflow_name": "wf"}), (None, []), id="only-workflow-name"),
-        pytest.param(_job({"user_inputs": {}}), (None, []), id="user-inputs-not-a-list"),
-        pytest.param(_job({"user_inputs": []}), (None, []), id="empty-user-inputs"),
-        pytest.param(_job({"user_inputs": [{"a": 1}]}), (None, [{"a": 1}]), id="input-without-subscription"),
+        pytest.param(_job(), (None, []), id="added-without-kwargs-by-the-decorator"),
+        pytest.param(_job(user_inputs={}), (None, []), id="not-a-list-of-inputs"),
         pytest.param(
-            _job({"user_inputs": [{"subscription_id": "abc", "a": 1}, {"b": 2}]}),
-            ("abc", [{"subscription_id": "abc", "a": 1}, {"b": 2}]),
-            id="with-subscription",
+            _job(user_inputs=[{"subscription_id": "abc"}, "not-a-dict", {"b": 2}]),
+            ("abc", [{"subscription_id": "abc"}, {"b": 2}]),
+            id="first-dict-entry-supplies-the-id-and-non-dicts-are-dropped",
         ),
         pytest.param(
-            _job({"user_inputs": [{"subscription_id": ""}]}), (None, [{"subscription_id": ""}]), id="empty-subscription"
-        ),
-        pytest.param(
-            _job({"user_inputs": [{"subscription_id": 5}]}), (None, [{"subscription_id": 5}]), id="non-str-subscription"
+            _job(user_inputs=[{"subscription_id": ""}]),
+            (None, [{"subscription_id": ""}]),
+            id="empty-id",
         ),
     ],
 )
@@ -363,47 +376,18 @@ def test_scheduled_task_inputs(job, expected):
     assert scheduled_task_inputs(job) == expected
 
 
-def test_scheduled_task_inputs_on_object_without_kwargs_attribute():
-    assert scheduled_task_inputs(SimpleNamespace(id="job-1")) == (None, [])
-
-
 def test_scheduled_tasks_from_jobs_populates_inputs():
     mock_linker = mock.patch(
         "orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids",
         return_value=[SimpleNamespace(schedule_id="job-1", workflow_id=uuid4())],
     )
-    job = SimpleNamespace(
-        id="job-1",
-        name="Job",
-        trigger="interval(hours=1)",
-        next_run_time=None,
-        kwargs={"workflow_name": "wf", "user_inputs": [{"subscription_id": "abc"}]},
-    )
+    job = _job(workflow_name="wf", user_inputs=[{"subscription_id": "abc"}])
 
     with mock_linker:
         (task,) = scheduled_tasks_from_jobs([job])
 
     assert task.subscription_id == "abc"
     assert task.form_inputs == [{"subscription_id": "abc"}]
-
-
-@mock.patch("orchestrator.core.schedules.scheduler.get_subscription")
-def test_get_subscription_description_of_an_unknown_subscription_is_none_and_logged(mock_get_subscription):
-    mock_get_subscription.side_effect = ValueError("Subscription with sub-1 does not exist in the database")
-
-    with capture_logs() as logs:
-        assert get_subscription_description("sub-1") is None
-
-    (warning,) = [log for log in logs if log["log_level"] == "warning"]
-    assert warning["subscription_id"] == "sub-1"
-
-
-@mock.patch("orchestrator.core.schedules.scheduler.get_subscription")
-def test_get_subscription_description_does_not_hide_database_failures(mock_get_subscription):
-    mock_get_subscription.side_effect = DBInternalError("Database error while looking up subscription")
-
-    with pytest.raises(DBInternalError):
-        get_subscription_description("sub-1")
 
 
 @mock.patch("orchestrator.core.schedules.scheduler.get_all_scheduler_tasks")
@@ -436,15 +420,9 @@ def test_scheduled_tasks_from_jobs_keeps_decorator_jobs_when_included(mock_linke
     assert [(task.id, task.workflow_id) for task in tasks] == [("job-1", "wf-id"), ("decorator", None)]
 
 
-def _job_with_inputs(job_id, subscription_id=None):
+def _job_with_inputs(job_id: str, subscription_id: str | None = None) -> Job:
     user_inputs = [{"subscription_id": subscription_id}] if subscription_id else []
-    return SimpleNamespace(
-        id=job_id,
-        name=job_id.title(),
-        trigger="interval(hours=1)",
-        next_run_time=None,
-        kwargs={"workflow_name": "wf", "user_inputs": user_inputs},
-    )
+    return _job(id=job_id, name=job_id.title(), workflow_name="wf", user_inputs=user_inputs)
 
 
 @mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")

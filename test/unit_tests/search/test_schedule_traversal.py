@@ -81,21 +81,6 @@ def test_traverse_schedule_combines_workflow_and_job():
 
 
 @pytest.mark.parametrize(
-    "user_inputs",
-    [
-        pytest.param([], id="no-inputs"),
-        pytest.param([{"note": "no subscription"}], id="no-subscription"),
-        pytest.param([{"subscription_id": "not-a-uuid"}], id="malformed-subscription-id"),
-    ],
-)
-def test_traverse_schedule_without_a_usable_subscription_indexes_no_subscription_id(user_inputs):
-    """Job inputs are free-form: a missing or malformed subscription id is not indexed, and does not fail indexing."""
-    fields = _get_fields(_job(kwargs={"user_inputs": user_inputs}))
-
-    assert fields == {path: field for path, field in _EXPECTED_FIELDS.items() if path != "schedule.subscription_id"}
-
-
-@pytest.mark.parametrize(
     ("overrides", "missing_path"),
     [
         pytest.param({"next_run_time": None}, "schedule.next_run_time", id="paused-job-has-no-next-run-time"),

@@ -252,7 +252,7 @@ def default_error_handler(message: str, **context) -> None:  # type: ignore
     raise ValueError(f"{message} {_format_context(context)}")
 
 
-def get_workflow_ids_by_job_id(jobs: list[Job]) -> dict[str, str]:
+def _workflow_ids_by_job_id(jobs: list[Job]) -> dict[str, str]:
     """Return the workflow_id the linker table records for each of the jobs, keyed by job id.
 
     Jobs without an entry, such as those created by the scheduler decorator, are left out: they are not API managed.
@@ -263,7 +263,7 @@ def get_workflow_ids_by_job_id(jobs: list[Job]) -> dict[str, str]:
     }
 
 
-def scheduled_task_inputs(job: Any) -> tuple[str | None, list[State]]:
+def scheduled_task_inputs(job: Job) -> tuple[str | None, list[State]]:
     """Derive the subscription and form inputs a scheduled job will run with.
 
     The inputs live in the job's kwargs, under ``user_inputs``: the same list ``run_start_workflow_scheduler_task``
@@ -284,7 +284,7 @@ def scheduled_task_inputs(job: Any) -> tuple[str | None, list[State]]:
     return (subscription_id if isinstance(subscription_id, str) and subscription_id else None), inputs
 
 
-def get_subscription_description(subscription_id: str | None) -> str | None:
+def _get_subscription_description(subscription_id: str | None) -> str | None:
     """Return the description of a subscription, or None when there is no id or no such subscription.
 
     A deleted or malformed subscription id is logged rather than raised: the schedule that runs with it is still worth
@@ -303,14 +303,13 @@ def get_subscription_description(subscription_id: str | None) -> str | None:
         return None
 
 
-def scheduled_task_from_job(task: Any, workflow_id: str | None) -> ScheduledTask:
+def _scheduled_task_from_job(task: Job, workflow_id: str | None) -> ScheduledTask:
     """Build the GraphQL-facing task for an APScheduler job, including the inputs it will run with.
 
     This looks up the description of the task's subscription, so build tasks only for the jobs that are reported.
 
     Args:
-        task: The APScheduler job, or any object exposing ``id``, ``name``, ``next_run_time``, ``trigger`` and
-            optionally ``kwargs``.
+        task: The APScheduler job.
         workflow_id: The workflow the linker table records for the job, or None when it records none.
 
     Returns:
@@ -324,7 +323,7 @@ def scheduled_task_from_job(task: Any, workflow_id: str | None) -> ScheduledTask
         next_run_time=task.next_run_time,
         trigger=str(task.trigger),
         subscription_id=subscription_id,
-        subscription_description=get_subscription_description(subscription_id),
+        subscription_description=_get_subscription_description(subscription_id),
         form_inputs=form_inputs,
     )
 
@@ -343,10 +342,10 @@ def scheduled_tasks_from_jobs(
     Returns:
         The tasks of the jobs that have a workflow_id, or of all jobs when decorator tasks are included.
     """
-    workflow_ids = get_workflow_ids_by_job_id(jobs)
+    workflow_ids = _workflow_ids_by_job_id(jobs)
 
     return [
-        scheduled_task_from_job(job, workflow_ids.get(job.id))
+        _scheduled_task_from_job(job, workflow_ids.get(job.id))
         for job in jobs
         if job.id in workflow_ids or include_decorator_scheduled_tasks
     ]
@@ -363,10 +362,10 @@ def get_scheduler_tasks(
     scheduled_tasks = filter_scheduled_tasks(scheduled_tasks, error_handler, filter_by)
     scheduled_tasks = sort_scheduled_tasks(scheduled_tasks, error_handler, sort_by)
 
-    workflow_ids = get_workflow_ids_by_job_id(scheduled_tasks)
+    workflow_ids = _workflow_ids_by_job_id(scheduled_tasks)
     api_managed_jobs = [job for job in scheduled_tasks if job.id in workflow_ids]
     total = len(api_managed_jobs)
     # One job more than the page, to tell whether a next page follows.
     page_jobs = api_managed_jobs[after : after + first + 1]
 
-    return [scheduled_task_from_job(job, workflow_ids[job.id]) for job in page_jobs], total
+    return [_scheduled_task_from_job(job, workflow_ids[job.id]) for job in page_jobs], total
