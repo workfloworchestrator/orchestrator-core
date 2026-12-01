@@ -62,7 +62,7 @@ def computed_subscriptions(committing_db_session, monkeypatch, embedding_api):
     product_name = f"Attempt freshness {product_id}"
 
     class ComputedSubscription(SubscriptionModel, is_base=True):
-        @computed_field
+        @computed_field  # type: ignore[untyped-decorator]
         @property
         def computed_from_b(self) -> str:
             return SubscriptionModel.from_subscription(dependency).description

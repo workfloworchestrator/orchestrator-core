@@ -14,14 +14,17 @@
 """Integration tests for the trigger-maintained ai_search_paths distinct-paths table."""
 
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
 from threading import Barrier, BrokenBarrierError, Thread
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, event, select, text, update
+from psycopg import Connection as PsycopgConnection
+from sqlalchemy import Row, delete, event, select, text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from sqlalchemy_utils.types.ltree import Ltree
 
@@ -42,6 +45,7 @@ from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 from orchestrator.core.search.indexing.tasks import _remove_entity_from_index
 from orchestrator.core.search.query.builder import build_paths_query, process_path_rows
 from orchestrator.core.targets import Target
+from orchestrator.core.testing.fixtures import _wrapped_database
 from orchestrator.core.utils.datetime import nowtz
 
 
@@ -81,26 +85,22 @@ def _refcount(path: str, value_type: FieldType, entity_type: str = "SUBSCRIPTION
     return row[0] if row else None
 
 
-class _SplitBatchSession:
+class _SplitBatchSession(Session):
     """Split a two-row executemany so concurrent trigger writes interleave."""
 
-    def __init__(self, session: Session, barrier: Barrier) -> None:
-        self.session = session
+    def __init__(self, bind: Engine, barrier: Barrier) -> None:
+        super().__init__(bind)
         self.barrier = barrier
-
-    def connection(self, *args, **kwargs):
-        # The isolation-level guard inspects the underlying real session's connection.
-        return self.session.connection(*args, **kwargs)
 
     def execute(self, statement, params=None, **kwargs):
         if isinstance(params, list) and len(params) == 2:
-            self.session.execute(statement, [params[0]], **kwargs)
+            super().execute(statement, [params[0]], **kwargs)
             try:
                 self.barrier.wait(timeout=0.25)
             except BrokenBarrierError:
                 pass
-            return self.session.execute(statement, [params[1]], **kwargs)
-        return self.session.execute(statement, params, **kwargs)
+            return super().execute(statement, [params[1]], **kwargs)
+        return super().execute(statement, params, **kwargs)
 
 
 def test_concurrent_index_chunks_for_same_entity_type_do_not_deadlock():
@@ -122,7 +122,7 @@ def test_concurrent_index_chunks_for_same_entity_type_do_not_deadlock():
             return fields, [], 0, {}
 
         try:
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with _SplitBatchSession(db.engine, barrier) as session, session.begin():
                 session.execute(text("SET LOCAL deadlock_timeout = '50ms'"))
                 # Revalidation is neutralised here: this test's subject is advisory-lock
                 # ordering, its config is a mock with no source table, and its entity ids
@@ -135,7 +135,7 @@ def test_concurrent_index_chunks_for_same_entity_type_do_not_deadlock():
                         side_effect=lambda batches, paths, baseline, sess: (batches, paths, []),
                     ),
                 ):
-                    indexer._process_chunk([MagicMock()], session=_SplitBatchSession(session, barrier))
+                    indexer._process_chunk([MagicMock()], session=session)
         except Exception as error:
             errors.append(error)
 
@@ -159,7 +159,7 @@ def test_concurrent_index_chunks_for_same_entity_type_do_not_deadlock():
         assert all(not thread.is_alive() for thread in threads)
         assert errors == []
     finally:
-        with db.wrapped_database.engine.begin() as connection:
+        with db.engine.begin() as connection:
             connection.execute(delete(AiSearchIndex).where(AiSearchIndex.entity_id.in_(entity_ids)))
 
 
@@ -172,7 +172,7 @@ def test_remove_entity_from_index_waits_for_entity_type_write_lock():
 
     def holder() -> None:
         try:
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 acquire_search_index_write_lock(session, EntityType.PROCESS)
                 barrier.wait()  # the lock is held once the remover is released
                 time.sleep(0.5)
@@ -183,7 +183,7 @@ def test_remove_entity_from_index_waits_for_entity_type_write_lock():
     def remover() -> None:
         try:
             barrier.wait()
-            with Session(db.wrapped_database.engine) as session:
+            with Session(db.engine) as session:
                 _remove_entity_from_index(EntityType.PROCESS, str(entity_id), dry_run=False, session=session)
             events.append("remover_done")
         except Exception as error:
@@ -210,7 +210,7 @@ def test_indexer_scans_and_deletes_only_its_own_entity_type():
     """
     entity_id = uuid4()
     foreign_path = "process.foreign_type"
-    with db.wrapped_database.engine.begin() as conn:
+    with db.engine.begin() as conn:
         conn.execute(
             insert(AiSearchIndex),
             {
@@ -227,7 +227,7 @@ def test_indexer_scans_and_deletes_only_its_own_entity_type():
         config = MagicMock()
         config.entity_kind = EntityType.SCHEDULE
         indexer = Indexer(config=config, dry_run=False, force_index=False)
-        with Session(db.wrapped_database.engine) as session, session.begin():
+        with Session(db.engine) as session, session.begin():
             hashes = indexer._get_all_existing_hashes([str(entity_id)], session)
             assert hashes[str(entity_id)] == {}
 
@@ -235,7 +235,7 @@ def test_indexer_scans_and_deletes_only_its_own_entity_type():
             remaining = session.execute(select(AiSearchIndex).where(AiSearchIndex.entity_id == entity_id)).all()
             assert len(remaining) == 1
     finally:
-        with db.wrapped_database.engine.begin() as conn:
+        with db.engine.begin() as conn:
             conn.execute(delete(AiSearchIndex).where(AiSearchIndex.entity_id == entity_id))
 
 
@@ -255,7 +255,7 @@ def _workflows_indexer() -> Indexer:
 
 def _insert_workflow(description: str = "stale-write revalidation fixture") -> UUID:
     workflow_id = uuid4()
-    with db.wrapped_database.engine.begin() as conn:
+    with db.engine.begin() as conn:
         conn.execute(
             insert(WorkflowTable).values(
                 workflow_id=workflow_id,
@@ -285,7 +285,7 @@ def _wf_record(
 def _insert_index_row(
     entity_id: UUID, path: str, value: str, content_hash: str, value_type: FieldType = FieldType.STRING
 ) -> None:
-    with db.wrapped_database.engine.begin() as conn:
+    with db.engine.begin() as conn:
         conn.execute(
             insert(AiSearchIndex).values(
                 entity_id=entity_id,
@@ -299,15 +299,15 @@ def _insert_index_row(
         )
 
 
-def _index_rows(entity_id: UUID) -> list:
-    with db.wrapped_database.engine.connect() as conn:
+def _index_rows(entity_id: UUID) -> Sequence[Row[str, str]]:
+    with db.engine.connect() as conn:
         return conn.execute(
             select(AiSearchIndex.value, AiSearchIndex.content_hash).where(AiSearchIndex.entity_id == entity_id)
         ).all()
 
 
 def _cleanup_index_race(entity_id: UUID, *, workflow: bool) -> None:
-    with db.wrapped_database.engine.begin() as conn:
+    with db.engine.begin() as conn:
         conn.execute(delete(AiSearchIndex).where(AiSearchIndex.entity_id == entity_id))
         if workflow:
             conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == entity_id))
@@ -325,7 +325,7 @@ def test_bulk_write_does_not_overwrite_newer_indexed_value():
         _insert_index_row(wf_id, path, "old", "h_old")
 
         # A single-entity (hook) reindex wins the race and commits first.
-        with Session(db.wrapped_database.engine) as session, session.begin():
+        with Session(db.engine) as session, session.begin():
             acquire_search_index_write_lock(session, EntityType.WORKFLOW)
             session.execute(
                 update(AiSearchIndex)
@@ -343,7 +343,7 @@ def test_bulk_write_does_not_overwrite_newer_indexed_value():
             ),
             patch.object(indexer, "_generate_upsert_batches", return_value=iter([stale_batch])),
         ):
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
 
         assert _index_rows(wf_id) == [("new", "h_new")]
@@ -364,7 +364,7 @@ def test_bulk_write_does_not_resurrect_deleted_entity():
             patch.object(indexer, "_determine_changes", return_value=([("eid", MagicMock())], [], 0, {})),
             patch.object(indexer, "_generate_upsert_batches", return_value=iter([prepared])),
         ):
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
 
         assert _index_rows(ghost_id) == []
@@ -382,7 +382,7 @@ def test_stale_delete_cancelled_by_concurrent_reindex():
         _insert_index_row(wf_id, path, "old", "h_base")
 
         # Concurrent reindex refreshes the path the chunk planned to delete.
-        with Session(db.wrapped_database.engine) as session, session.begin():
+        with Session(db.engine) as session, session.begin():
             acquire_search_index_write_lock(session, EntityType.WORKFLOW)
             session.execute(
                 update(AiSearchIndex)
@@ -397,7 +397,7 @@ def test_stale_delete_cancelled_by_concurrent_reindex():
             "_determine_changes",
             return_value=([], planned_delete, 0, {str(wf_id): {path: "h_base"}}),
         ):
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 _processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
 
         assert _index_rows(wf_id) == [("fresh", "h_fresh")]
@@ -575,14 +575,14 @@ def _no_embedding_api():
 
 def _fresh_workflow_description(wf_id: UUID) -> ExtractedField:
     config = ENTITY_CONFIG_REGISTRY[EntityType.WORKFLOW]
-    with Session(db.wrapped_database.engine) as session:
-        wf = session.get(WorkflowTable, wf_id)
+    with Session(db.engine) as session:
+        wf = session.get_one(WorkflowTable, wf_id)
         fields = config.traverser.get_fields(wf, pk_name=config.pk_name, root_name=config.root_name)
     return next(f for f in fields if str(f.path).endswith(".description"))
 
 
-def _index_row(entity_id: UUID, path: str) -> tuple | None:
-    with db.wrapped_database.engine.connect() as conn:
+def _index_row(entity_id: UUID, path: str) -> Row[str, str] | None:
+    with db.engine.connect() as conn:
         return conn.execute(
             select(AiSearchIndex.value, AiSearchIndex.content_hash).where(
                 AiSearchIndex.entity_id == entity_id, AiSearchIndex.path == Ltree(path)
@@ -603,19 +603,21 @@ def test_streamed_source_cannot_clobber_newer_hook_write() -> None:
 
         # Hook write commits first: the index now holds the newer state of every field.
         with _no_embedding_api():
-            with Session(db.wrapped_database.engine) as session, session.begin():
-                processed, _identical, _dropped = indexer._process_chunk([session.get(WorkflowTable, wf_id)], session)
+            with Session(db.engine) as session, session.begin():
+                processed, _identical, _dropped = indexer._process_chunk(
+                    [session.get_one(WorkflowTable, wf_id)], session
+                )
         assert processed >= 1
 
         # The bulk stream snapshot was read BEFORE that write: stale description value.
-        with db.wrapped_database.engine.connect() as conn:
+        with db.engine.connect() as conn:
             name = conn.execute(select(WorkflowTable.name).where(WorkflowTable.workflow_id == wf_id)).scalar_one()
         stale_stream_row = WorkflowTable(
             workflow_id=wf_id, name=name, target=Target.SYSTEM.value, description="old-value"
         )
 
         with _no_embedding_api():
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 processed, identical, dropped = indexer._process_chunk([stale_stream_row], session)
 
         assert processed == 0
@@ -640,10 +642,10 @@ def test_force_reindex_repairs_drifted_row() -> None:
         indexer = Indexer(config=workflow_config, dry_run=False, force_index=True, chunk_size=10)
         fresh_record = _wf_record(wf_id, path, desc.value, fresh_hash, value_type=desc.value_type)
         with patch.object(indexer, "_generate_upsert_batches", return_value=iter([[fresh_record]])):
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 with _no_embedding_api():
                     processed, _identical, dropped = indexer._process_chunk(
-                        [session.get(WorkflowTable, wf_id)], session
+                        [session.get_one(WorkflowTable, wf_id)], session
                     )
 
         assert dropped == []
@@ -674,7 +676,7 @@ def test_run_retry_recovers_dropped_entity_with_real_session() -> None:
     )
     db.session.commit()
 
-    wf = db.session.get(WorkflowTable, wf_id)
+    wf = db.session.get_one(WorkflowTable, wf_id)
     fields = workflow_config.traverser.get_fields(
         wf, pk_name=workflow_config.pk_name, root_name=workflow_config.root_name
     )
@@ -725,7 +727,7 @@ def test_soft_deleted_workflow_does_not_resurrect_rows() -> None:
     wf_id = _insert_workflow()
     path = "workflow.note"
     try:
-        with db.wrapped_database.engine.begin() as conn:
+        with db.engine.begin() as conn:
             conn.execute(update(WorkflowTable).where(WorkflowTable.workflow_id == wf_id).values(deleted_at=nowtz()))
 
         indexer = _workflows_indexer()
@@ -734,7 +736,7 @@ def test_soft_deleted_workflow_does_not_resurrect_rows() -> None:
             patch.object(indexer, "_determine_changes", return_value=([("eid", MagicMock())], [], 0, {})),
             patch.object(indexer, "_generate_upsert_batches", return_value=iter([prepared])),
         ):
-            with Session(db.wrapped_database.engine) as session, session.begin():
+            with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
 
         assert _index_rows(wf_id) == []
@@ -750,7 +752,7 @@ def test_schedule_queries_bind_string_ids() -> None:
     indexer = Indexer(config=config, dry_run=False, force_index=False, chunk_size=10)
     schedule_id = str(uuid4())
 
-    with Session(db.wrapped_database.engine) as session:
+    with Session(db.engine) as session:
         assert indexer._fetch_alive_ids([schedule_id], session) == set()
         assert indexer._load_source_entities([schedule_id], session) == []
 
@@ -772,7 +774,7 @@ def test_retry_dropped_in_borrowed_transaction_is_skipped_with_warning() -> None
         indexer._dropped_entity_ids = {str(wf_id)}
         indexer.logger = MagicMock()
 
-        with Session(db.wrapped_database.engine) as session, session.begin():
+        with Session(db.engine) as session, session.begin():
             processed, _identical = indexer._retry_dropped(session)
 
         assert (processed, _identical) == (0, 0)
@@ -797,7 +799,7 @@ def test_retry_dropped_begins_and_commits_when_it_owns_the_transaction() -> None
         fresh_record = _wf_record(wf_id, path, desc.value, fresh_hash, value_type=desc.value_type)
         indexer._dropped_entity_ids = {str(wf_id)}
 
-        with Session(db.wrapped_database.engine) as session:
+        with Session(db.engine) as session:
             with patch.object(indexer, "_generate_upsert_batches", return_value=iter([[fresh_record]])):
                 processed, _identical = indexer._retry_dropped(session)
 
@@ -826,7 +828,7 @@ def test_subscription_planning_evicts_run_cached_model(generic_subscription_1, d
         )
         db.session.flush()
 
-        row = db.session.get(SubscriptionTable, sub_id)
+        row = db.session.get_one(SubscriptionTable, sub_id)
         fields_to_upsert, _deletes, _identical, _baseline = indexer._determine_changes([row], session=db.session)
 
     planned_subscription_description = {
@@ -872,8 +874,8 @@ def test_process_chunk_rejects_unflushed_source_edit_on_planning_session() -> No
     """
     wf_id = _insert_workflow("unflushed-edit guard")
     try:
-        with Session(db.wrapped_database.engine) as caller:
-            wf = caller.get(WorkflowTable, wf_id)
+        with Session(db.engine) as caller:
+            wf = caller.get_one(WorkflowTable, wf_id)
             wf.description = "pending-hook-edit"
 
             indexer = Indexer(
@@ -902,12 +904,12 @@ def test_process_chunk_rejects_pending_changes_before_autoflushing_them(edit_roo
     wf_id = _insert_workflow("pending-autoflush guard")
     sibling_id = _insert_workflow("pending-sibling")
     try:
-        with Session(db.wrapped_database.engine) as caller, _no_embedding_api():
+        with Session(db.engine) as caller, _no_embedding_api():
             indexer = Indexer(
                 config=ENTITY_CONFIG_REGISTRY[EntityType.WORKFLOW], dry_run=False, force_index=False, chunk_size=10
             )
-            wf = caller.get(WorkflowTable, wf_id)
-            sibling = caller.get(WorkflowTable, sibling_id)
+            wf = caller.get_one(WorkflowTable, wf_id)
+            sibling = caller.get_one(WorkflowTable, sibling_id)
             edited = wf if edit_root else sibling
             edited.description = "pending-edit"
 
@@ -934,16 +936,17 @@ def test_process_chunk_rejects_autocommit_session(driver_autocommit: bool) -> No
     """
     wf_id = _insert_workflow("autocommit guard")
     try:
-        autocommit_conn = db.wrapped_database.engine.connect()
-        dbapi_connection = autocommit_conn.connection.dbapi_connection
+        autocommit_conn = db.engine.connect()
+        dbapi_connection = autocommit_conn.connection.driver_connection
+        assert isinstance(dbapi_connection, PsycopgConnection)
         original_autocommit = dbapi_connection.autocommit
         try:
             if driver_autocommit:
-                autocommit_conn.connection.dbapi_connection.autocommit = True
+                dbapi_connection.autocommit = True
             else:
                 autocommit_conn = autocommit_conn.execution_options(isolation_level="AUTOCOMMIT")
             with Session(autocommit_conn) as session:
-                wf = session.get(WorkflowTable, wf_id)
+                wf = session.get_one(WorkflowTable, wf_id)
                 indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
                 assert autocommit_conn.get_isolation_level() == "READ COMMITTED"
                 with _no_embedding_api(), pytest.raises(RuntimeError, match="advisory lock"):
@@ -967,8 +970,8 @@ def test_dry_run_never_autoflushes_pending_changes(force_index: bool) -> None:
     """Dry-run must preserve pending edits without emitting DML, even when force indexing."""
     wf_id = _insert_workflow("dry-run pending edit")
     try:
-        with Session(db.wrapped_database.engine) as session:
-            wf = session.get(WorkflowTable, wf_id)
+        with Session(db.engine) as session:
+            wf = session.get_one(WorkflowTable, wf_id)
             wf.description = "pending-edit"
             flushed: list[bool] = []
             event.listen(session, "before_flush", lambda *_: flushed.append(True))
@@ -991,10 +994,10 @@ def test_planning_preserves_pending_edits_to_eager_loaded_related_rows() -> None
     wf_id = _insert_workflow("related-edit guard")
     schedule_id = str(uuid4())
     try:
-        with db.wrapped_database.engine.begin() as conn:
+        with db.engine.begin() as conn:
             conn.execute(insert(APSchedulerJobStoreModel).values(id=schedule_id, job_state=b"unused"))
             conn.execute(insert(WorkflowApschedulerJob).values(workflow_id=wf_id, schedule_id=schedule_id))
-        with Session(db.wrapped_database.engine) as session:
+        with Session(db.engine) as session:
             config = ENTITY_CONFIG_REGISTRY[EntityType.SCHEDULE]
             schedule = session.scalars(config.get_all_query(schedule_id)).one()
             workflow = schedule.workflow
@@ -1011,7 +1014,7 @@ def test_planning_preserves_pending_edits_to_eager_loaded_related_rows() -> None
             assert workflow.description == "pending-related-edit"
             assert workflow in session.dirty
     finally:
-        with db.wrapped_database.engine.begin() as conn:
+        with db.engine.begin() as conn:
             conn.execute(delete(APSchedulerJobStoreModel).where(APSchedulerJobStoreModel.id == schedule_id))
         _cleanup_index_race(wf_id, workflow=True)
 
@@ -1026,10 +1029,10 @@ def test_process_chunk_rejects_repeatable_read_session() -> None:
     """
     wf_id = _insert_workflow("rr guard")
     try:
-        conn = db.wrapped_database.engine.connect().execution_options(isolation_level="REPEATABLE READ")
+        conn = db.engine.connect().execution_options(isolation_level="REPEATABLE READ")
         try:
             with Session(conn) as session:
-                wf = session.get(WorkflowTable, wf_id)
+                wf = session.get_one(WorkflowTable, wf_id)
                 indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
                 with pytest.raises(RuntimeError, match="READ COMMITTED"):
                     indexer._process_chunk([wf], session=session)
@@ -1045,7 +1048,7 @@ def test_run_rejects_external_connection_transaction_without_touching_caller_wor
     """Refusal must precede planning and leave the caller's transaction/savepoint and edits intact."""
     wf_id = _insert_workflow("external-owner")
     try:
-        database = db.wrapped_database
+        database = _wrapped_database()
         real_scope = database.database_scope
         indexer = _workflows_indexer()
         with database.engine.connect() as connection, connection.begin() as outer:
@@ -1088,7 +1091,7 @@ def test_retry_skips_external_connection_transaction_even_when_session_is_idle()
     entity_id = str(uuid4())
     indexer._dropped_entity_ids = {entity_id}
     indexer.logger = MagicMock()
-    with db.wrapped_database.engine.connect() as connection, connection.begin() as outer:
+    with db.engine.connect() as connection, connection.begin() as outer:
         connection.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('orchestrator.search.indexer'), hashtext(:entity_type))"),
             {"entity_type": EntityType.WORKFLOW.value},
@@ -1104,7 +1107,7 @@ def test_retry_skips_external_connection_transaction_even_when_session_is_idle()
         assert not indexer._dropped_entity_ids
         assert indexer.logger.warning.call_args.kwargs["reason"] == "external_connection_transaction"
         assert indexer.logger.warning.call_args.kwargs["dropped_entity_ids"] == [entity_id]
-        with db.wrapped_database.engine.begin() as reader:
+        with db.engine.begin() as reader:
             assert (
                 reader.scalar(
                     text(
@@ -1120,7 +1123,7 @@ def test_retry_skips_external_connection_transaction_even_when_session_is_idle()
 def test_strict_owned_transaction_commits_and_releases_the_lock(connection_bound: bool) -> None:
     """Engine and idle-Connection bindings must own real commits, not merely Session state."""
     wf_id = _insert_workflow("owned-before")
-    engine = db.wrapped_database.engine
+    engine = db.engine
     try:
         with engine.connect() if connection_bound else nullcontext(engine) as bind:
             with Session(bind) as session:
@@ -1154,9 +1157,9 @@ def test_strict_owned_transaction_commits_and_releases_the_lock(connection_bound
 @pytest.mark.usefixtures("committing_db_session")
 def test_run_releases_lock_between_chunks_and_retry_embeddings() -> None:
     """Every embedding, including both retry partitions, runs outside earlier chunks' locks."""
-    engine = db.wrapped_database.engine
+    engine = db.engine
     entity_ids = [_insert_workflow(f"initial-{i}") for i in range(2)]
-    rows = [db.session.get(WorkflowTable, entity_id) for entity_id in entity_ids]
+    rows = [db.session.get_one(WorkflowTable, entity_id) for entity_id in entity_ids]
     indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=1)
     embedding_calls: list[list[str]] = []
 
@@ -1199,4 +1202,6 @@ def test_run_releases_lock_between_chunks_and_retry_embeddings() -> None:
     assert len(embedding_calls) == 4  # two first-pass chunks and two bounded retry partitions
     assert not indexer._dropped_entity_ids
     for entity_id in entity_ids:
-        assert _index_row(entity_id, "workflow.description")[0] == f"hook-updated-{entity_id}"
+        row = _index_row(entity_id, "workflow.description")
+        assert row is not None
+        assert row[0] == f"hook-updated-{entity_id}"

@@ -18,7 +18,7 @@ upsert batch generation, buffer flushing, max token resolution, content hashing,
 and indexable record creation.
 """
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -986,7 +986,7 @@ def _revalidate(indexer: Indexer, records, deletes, baseline, t1_rows, alive_ids
     return [r for batch in kept_batches for r in batch], kept_deletes, dropped_ids
 
 
-def _write_session(hash_rows: list[tuple[str, str, str]] = (), alive_ids: list[str] | None = None) -> MagicMock:
+def _write_session(hash_rows: Sequence[tuple[str, str, str]] = (), alive_ids: list[str] | None = None) -> MagicMock:
     """A MagicMock session that answers the two under-lock revalidation reads.
 
     The T1 hash scan is the SELECT that mentions content_hash; the existence check is the
@@ -1391,11 +1391,11 @@ def test_determine_changes_force_mode_returns_real_baselines_but_forces_all_fiel
 # ---------------------------------------------------------------------------
 
 
-def test_fetch_alive_ids_preserves_config_filters(indexer: Indexer) -> None:
+def test_fetch_alive_ids_preserves_config_filters(indexer: Indexer, mock_config: MagicMock) -> None:
     """The existence check must run through the config's query, soft-delete filter included."""
-    indexer.config.pk_name = "workflow_id"
-    indexer.config.table = WorkflowTable
-    indexer.config.get_all_query.return_value = WorkflowTable.select()
+    mock_config.pk_name = "workflow_id"
+    mock_config.table = WorkflowTable
+    mock_config.get_all_query.return_value = WorkflowTable.select()
     session = MagicMock()
     session.execute.return_value.all.return_value = []
 
@@ -1406,11 +1406,11 @@ def test_fetch_alive_ids_preserves_config_filters(indexer: Indexer) -> None:
     assert "workflow_id IN" in sql
 
 
-def test_fetch_alive_ids_binds_string_ids_for_schedule(indexer: Indexer) -> None:
+def test_fetch_alive_ids_binds_string_ids_for_schedule(indexer: Indexer, mock_config: MagicMock) -> None:
     """Schedule ids live in a String(512) column: binding them as UUID breaks in PostgreSQL."""
-    indexer.config.pk_name = "schedule_id"
-    indexer.config.table = WorkflowApschedulerJob
-    indexer.config.get_all_query.return_value = select(WorkflowApschedulerJob)
+    mock_config.pk_name = "schedule_id"
+    mock_config.table = WorkflowApschedulerJob
+    mock_config.get_all_query.return_value = select(WorkflowApschedulerJob)
     session = MagicMock()
     session.execute.return_value.all.return_value = []
 

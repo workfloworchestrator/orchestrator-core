@@ -35,12 +35,12 @@ async def session_joined_async() -> AsyncIterator[AsyncSession]:
     only the savepoint, then lose its writes when the ambient Session closes.
     """
     if isinstance(db.session.get_bind(), Engine):
-        async with db.wrapped_database.async_session_factory() as session:
+        async with db.async_session_factory() as session:
             _lazy_load_guard.install(session)
             yield session
         return
 
-    async_connection = AsyncConnection(db.wrapped_database.async_engine, sync_connection=db.session.connection())  # type: ignore
+    async_connection = AsyncConnection(db.async_engine, sync_connection=db.session.connection())
     async with AsyncSession(
         bind=async_connection,
         expire_on_commit=False,

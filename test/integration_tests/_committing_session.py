@@ -14,13 +14,13 @@
 """Opt-in real commits for indexing tests that exercise transaction/lock ownership."""
 
 from collections.abc import Iterator
+from typing import cast
 
 import pytest
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionmaker
 
-from orchestrator.core.db import db
-from orchestrator.core.db.database import SESSION_ARGUMENTS, BaseModel
+from orchestrator.core.db.database import BaseModel, SearchQuery, WrappedSession
 from orchestrator.core.db.models import (
     AiSearchIndex,
     APSchedulerJobStoreModel,
@@ -31,6 +31,7 @@ from orchestrator.core.db.models import (
     SubscriptionTable,
     WorkflowTable,
 )
+from orchestrator.core.testing.fixtures import _wrapped_database
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def committing_db_session(db_session) -> Iterator[None]:
     deleting index rows first lets the path-maintenance trigger undo their refcounts.
     This is not a general-purpose replacement for the rollback fixture.
     """
-    database = db.wrapped_database
+    database = _wrapped_database()
     factory, scoped = database.session_factory, database.scoped_session
     cleanup_order = (
         AiSearchIndex,
@@ -61,10 +62,12 @@ def committing_db_session(db_session) -> Iterator[None]:
             for model in cleanup_order
         }
 
-    database.session_factory = sessionmaker(bind=database.engine, **SESSION_ARGUMENTS)
+    database.session_factory = sessionmaker(
+        bind=database.engine, class_=WrappedSession, autocommit=False, autoflush=True, query_cls=SearchQuery
+    )
     database.scoped_session = scoped_session(database.session_factory, database._scopefunc)
     try:
-        BaseModel.set_query(database.scoped_session.query_property())
+        BaseModel.set_query(cast(SearchQuery, database.scoped_session.query_property()))
         yield
     finally:
         try:
@@ -78,4 +81,4 @@ def committing_db_session(db_session) -> Iterator[None]:
                     cleanup.flush()
         finally:
             database.session_factory, database.scoped_session = factory, scoped
-            BaseModel.set_query(scoped.query_property())
+            BaseModel.set_query(cast(SearchQuery, scoped.query_property()))
