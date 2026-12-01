@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg import Connection as PsycopgConnection
-from sqlalchemy import Row, delete, event, select, text, update
+from sqlalchemy import Row, delete, event, exists, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -30,6 +30,7 @@ from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db import db
 from orchestrator.core.db.models import (
+    AiSearchEmbedding,
     AiSearchIndex,
     APSchedulerJobStoreModel,
     SubscriptionTable,
@@ -40,7 +41,13 @@ from orchestrator.core.domain.base import SubscriptionModel
 from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.types import EntityType, ExtractedField, FieldType, IndexableRecord
 from orchestrator.core.search.indexing import rebuild_search_paths
-from orchestrator.core.search.indexing.indexer import Indexer, _maybe_begin, acquire_search_index_write_lock
+from orchestrator.core.search.indexing.indexer import (
+    IndexBatch,
+    Indexer,
+    StoredHashes,
+    _maybe_begin,
+    acquire_search_index_write_lock,
+)
 from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 from orchestrator.core.search.indexing.tasks import _remove_entity_from_index
 from orchestrator.core.search.query.builder import build_paths_query, process_path_rows
@@ -278,7 +285,7 @@ def _wf_record(
         value=value,
         value_type=value_type,
         content_hash=content_hash,
-        embedding=None,
+        embedding_hash=None,
     )
 
 
@@ -308,7 +315,26 @@ def _index_rows(entity_id: UUID) -> Sequence[Row[str, str]]:
 
 def _cleanup_index_race(entity_id: UUID, *, workflow: bool) -> None:
     with db.engine.begin() as conn:
+        hashes = set(
+            conn.scalars(
+                select(AiSearchIndex.embedding_hash).where(
+                    AiSearchIndex.entity_id == entity_id, AiSearchIndex.entity_type == "WORKFLOW"
+                )
+            )
+        ) - {None}
         conn.execute(delete(AiSearchIndex).where(AiSearchIndex.entity_id == entity_id))
+        if hashes:
+            referenced = exists().where(
+                AiSearchIndex.entity_type == AiSearchEmbedding.entity_type,
+                AiSearchIndex.embedding_hash == AiSearchEmbedding.embedding_hash,
+            )
+            conn.execute(
+                delete(AiSearchEmbedding).where(
+                    AiSearchEmbedding.entity_type == "WORKFLOW",
+                    AiSearchEmbedding.embedding_hash.in_(hashes),
+                    ~referenced,
+                )
+            )
         if workflow:
             conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == entity_id))
 
@@ -339,9 +365,9 @@ def test_bulk_write_does_not_overwrite_newer_indexed_value():
             patch.object(
                 indexer,
                 "_determine_changes",
-                return_value=([("eid", MagicMock())], [], 0, {str(wf_id): {path: "h_old"}}),
+                return_value=([("eid", MagicMock())], [], 0, {str(wf_id): {path: StoredHashes("h_old", None)}}),
             ),
-            patch.object(indexer, "_generate_upsert_batches", return_value=iter([stale_batch])),
+            patch.object(indexer, "_generate_upsert_batches", return_value=iter([IndexBatch(stale_batch, [])])),
         ):
             with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
@@ -362,7 +388,7 @@ def test_bulk_write_does_not_resurrect_deleted_entity():
         prepared = [_wf_record(ghost_id, path, "value", "h_prepared")]
         with (
             patch.object(indexer, "_determine_changes", return_value=([("eid", MagicMock())], [], 0, {})),
-            patch.object(indexer, "_generate_upsert_batches", return_value=iter([prepared])),
+            patch.object(indexer, "_generate_upsert_batches", return_value=iter([IndexBatch(prepared, [])])),
         ):
             with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
@@ -395,7 +421,7 @@ def test_stale_delete_cancelled_by_concurrent_reindex():
         with patch.object(
             indexer,
             "_determine_changes",
-            return_value=([], planned_delete, 0, {str(wf_id): {path: "h_base"}}),
+            return_value=([], planned_delete, 0, {str(wf_id): {path: StoredHashes("h_base", None)}}),
         ):
             with Session(db.engine) as session, session.begin():
                 _processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
@@ -641,7 +667,7 @@ def test_force_reindex_repairs_drifted_row() -> None:
 
         indexer = Indexer(config=workflow_config, dry_run=False, force_index=True, chunk_size=10)
         fresh_record = _wf_record(wf_id, path, desc.value, fresh_hash, value_type=desc.value_type)
-        with patch.object(indexer, "_generate_upsert_batches", return_value=iter([[fresh_record]])):
+        with patch.object(indexer, "_generate_upsert_batches", return_value=iter([IndexBatch([fresh_record], [])])):
             with Session(db.engine) as session, session.begin():
                 with _no_embedding_api():
                     processed, _identical, dropped = indexer._process_chunk(
@@ -651,6 +677,34 @@ def test_force_reindex_repairs_drifted_row() -> None:
         assert dropped == []
         assert processed == 1
         assert _index_row(wf_id, path) == (desc.value, fresh_hash)
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+
+
+def test_workflow_race_cleanup_removes_unreferenced_vectors() -> None:
+    wf_id = _insert_workflow("vector cleanup fixture")
+    try:
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False)
+        with _no_embedding_api(), Session(db.engine) as session, session.begin():
+            indexer._process_chunk([session.get_one(WorkflowTable, wf_id)], session)
+        with db.engine.connect() as reader:
+            hashes = set(
+                reader.scalars(select(AiSearchIndex.embedding_hash).where(AiSearchIndex.entity_id == wf_id))
+            ) - {None}
+        assert hashes
+        _cleanup_index_race(wf_id, workflow=True)
+        with db.engine.connect() as reader:
+            assert (
+                list(
+                    reader.scalars(
+                        select(AiSearchEmbedding.embedding_hash).where(
+                            AiSearchEmbedding.entity_type == "WORKFLOW",
+                            AiSearchEmbedding.embedding_hash.in_(hashes),
+                        )
+                    )
+                )
+                == []
+            )
     finally:
         _cleanup_index_race(wf_id, workflow=True)
 
@@ -709,12 +763,16 @@ def test_run_retry_recovers_dropped_entity_with_real_session() -> None:
         hash_calls.append(1)
         if len(hash_calls) == 1:
             # Simulate the chunk having read its baseline before a newer write landed.
-            return {str(wf_id): {path: "h_phantom"}}
+            return {str(wf_id): {path: StoredHashes("h_phantom", None)}}
         return real_hashes(entity_ids, session)
 
     with (
         patch.object(indexer, "_get_all_existing_hashes", side_effect=baseline_then_reals),
-        patch.object(indexer, "_generate_upsert_batches", side_effect=[iter([[stale_record]]), iter([[fresh_record]])]),
+        patch.object(
+            indexer,
+            "_generate_upsert_batches",
+            side_effect=[iter([IndexBatch([stale_record], [])]), iter([IndexBatch([fresh_record], [])])],
+        ),
     ):
         result = indexer.run([wf])
 
@@ -734,7 +792,7 @@ def test_soft_deleted_workflow_does_not_resurrect_rows() -> None:
         prepared = [_wf_record(wf_id, path, "value", "h_prepared")]
         with (
             patch.object(indexer, "_determine_changes", return_value=([("eid", MagicMock())], [], 0, {})),
-            patch.object(indexer, "_generate_upsert_batches", return_value=iter([prepared])),
+            patch.object(indexer, "_generate_upsert_batches", return_value=iter([IndexBatch(prepared, [])])),
         ):
             with Session(db.engine) as session, session.begin():
                 processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
@@ -800,7 +858,7 @@ def test_retry_dropped_begins_and_commits_when_it_owns_the_transaction() -> None
         indexer._dropped_entity_ids = {str(wf_id)}
 
         with Session(db.engine) as session:
-            with patch.object(indexer, "_generate_upsert_batches", return_value=iter([[fresh_record]])):
+            with patch.object(indexer, "_generate_upsert_batches", return_value=iter([IndexBatch([fresh_record], [])])):
                 processed, _identical = indexer._retry_dropped(session)
 
         assert processed == 1

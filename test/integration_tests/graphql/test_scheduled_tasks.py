@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import pytest
 
+from orchestrator.core.db import ProductTable, SubscriptionTable, db
 from orchestrator.core.schedules.scheduler import get_scheduler
 from orchestrator.core.schedules.service import index_schedule
 from orchestrator.core.services.workflows import get_workflow_by_name
@@ -390,10 +391,32 @@ def test_scheduled_tasks_invalid_sort(
 @pytest.mark.search
 @pytest.mark.usefixtures("committing_db_session")
 def test_scheduled_tasks_search_returns_the_matching_schedules(
-    test_client_graphql, clear_all_scheduler_jobs, create_schedules_via_api, product_type_1_subscription_factory
+    test_client_graphql, clear_all_scheduler_jobs, create_schedules_via_api
 ):
     clear_all_scheduler_jobs()
-    subscription_id = product_type_1_subscription_factory(description="Scheduled maintenance subscription")
+    # GraphQL's autouse domain fixtures were created in the rollback session,
+    # before this test switched to engine-bound real commits. Seed this search
+    # source in the committing session rather than reuse their invisible product.
+    product = ProductTable(
+        name=f"schedule-search-{uuid4()}",
+        description="Schedule search fixture",
+        product_type="Test",
+        tag="TEST",
+        status="active",
+    )
+    db.session.add(product)
+    db.session.flush()
+    subscription = SubscriptionTable(
+        product_id=product.product_id,
+        description="Scheduled maintenance subscription",
+        customer_id=str(uuid4()),
+        status="active",
+        insync=True,
+    )
+    db.session.add(subscription)
+    db.session.flush()
+    subscription_id = str(subscription.subscription_id)
+    db.session.commit()
     schedule_id = str(uuid4())
     create_schedules_via_api(job_name="Resume nightly", workflow_name=WORKFLOW_NAME, schedule_id=schedule_id)
     with get_scheduler() as scheduler:

@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionm
 
 from orchestrator.core.db.database import BaseModel, SearchQuery, WrappedSession
 from orchestrator.core.db.models import (
+    AiSearchEmbedding,
     AiSearchIndex,
     APSchedulerJobStoreModel,
     ProcessTable,
@@ -48,6 +49,7 @@ def committing_db_session(db_session) -> Iterator[None]:
     factory, scoped = database.session_factory, database.scoped_session
     cleanup_order = (
         AiSearchIndex,
+        AiSearchEmbedding,
         ProcessTable,
         SubscriptionTable,
         ProductTable,

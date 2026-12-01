@@ -114,8 +114,9 @@ flowchart LR
     A["Domain models<br/>Subscription, Product,<br/>Process, Workflow"] --> B["Traverse<br/>model to field paths"]
     B --> C["Diff<br/>content hash per field"]
     C --> D["Embed<br/>batched, distinct texts only"]
-    D --> G[("ai_search_embeddings<br/>one row per distinct text")]
-    D --> E[("ai_search_index<br/>one row per entity field")]
+    D --> L["Lock entity type<br/>and revalidate"]
+    L --> G[("ai_search_embeddings<br/>one row per distinct text")]
+    G --> E[("ai_search_index<br/>one row per entity field")]
     C -.->|unchanged| F["skipped"]
 ```
 
@@ -126,31 +127,43 @@ is still compared as a string when its value happens to look like a number.
 
 Each field is hashed. Only fields whose hash changed are written, and paths that traversal no
 longer produces are deleted, so re-indexing an unchanged entity does almost no work. Text values
-are embedded in batches sized against the embedding model's context window. Each distinct text is
+are embedded in batches sized against the embedding model's context window. In the normal case each distinct text is
 embedded once per run, however many fields carry it, and texts that already have a stored vector are
 not sent to the API at all, unless `--force-index` is given: it embeds every distinct text again and replaces
 the stored vectors. Everything that is not embeddable is stored with no embedding hash.
 
-**Retry.** The index row stores its embedding hash only when the vector is stored. When the embedding
-call failed or the API is disabled, the row is written without a hash, and a field with no stored hash is treated as changed
-on the next run. A plain re-index therefore embeds exactly the texts that are still missing, without
-`--force-index`. Rows whose text already has a vector are skipped.
+**Retry.** An index row stores its embedding hash only when a corresponding vector exists or is inserted in
+the same transaction. If an embedding call fails and there is no usable stored vector, the row is written
+without a hash. The failed text is not sent again during that run; a later run retries it when the API
+is enabled. A usable stored vector takes precedence over an earlier failure, including a failed force
+refresh, so a failed attempt cannot disconnect a successful repair by another writer.
+
+Prepared work can become stale while embedding calls run. After acquiring the write lock, the indexer
+checks the stored content and embedding hashes, verifies that source entities still exist, and cancels
+obsolete writes or deletes. Dropped entity work gets one fresh retry after the first pass, in new
+transactions; work dropped again is logged for a later reindex. Hash equality is not a source-version
+counter: changes that return to the baseline hashes during preparation cannot be distinguished from
+unchanged state.
 
 **Cleanup.** The vectors of a chunk are written in the same transaction as the index rows that
 reference them. At the end of a full run of one entity type, which is a run that is not limited to one
 entity, the indexer deletes the embeddings of that type that no index row references anymore, for
 example after a field changed or an entity was removed. Runs for a single entity, such as the
 re-index on process exit, do not clean up, and neither does `--dry-run`. Embeddings of other entity
-types are left alone. Embeddings written by the same run are safe. An orphan that a concurrent run
-reuses can be deleted by a full run before the concurrent run commits its index row. This heals
-itself, because the next run treats a hash without an embeddings row as changed and embeds the text
-again.
+types are left alone. Cleanup runs after the bounded retries and takes the same entity-type write lock.
+A chunk checks reused vectors under that lock before writing references to them. If cleanup removed a
+vector after unlocked planning, the affected work is dropped and its stale reuse-cache entry is
+invalidated, allowing the bounded retry to prepare a replacement outside the lock. This exceptional
+recovery can embed a previously successful text again. Generated vectors are retained even if their
+prepared index records are dropped, so later chunks can safely reuse them.
 
-**Concurrent runs.** The batches of a chunk are built, embedding calls included, before the chunk is written.
-New vectors of the whole chunk are then inserted in one statement with `ON CONFLICT DO NOTHING`, sorted by hash, before
-the index rows. Every run locks shared rows in the same order, so two runs that overlap in a hash cannot deadlock,
-whatever the embedding batch size. The chunk transaction stays open until the chunk commits, so a run waiting on a
-hash is delayed until then, not aborted.
+**Concurrent runs.** A chunk prepares all embedding batches before taking the write lock or deleting stale
+paths, so embedding latency is not spent holding index or path-trigger write locks. Transaction-scoped
+advisory locks serialize writes for the same entity type; other types can continue independently.
+Deleted-entity removal, process-index cleanup, and orphan-vector cleanup participate in the same locking
+protocol. New vectors are inserted in hash order before the index rows that reference them, keeping an
+additional consistent vector-lock order. Normal inserts use `ON CONFLICT DO NOTHING`; force refreshes
+replace existing vectors. Each chunk commits and releases its lock before another chunk or retry embeds.
 
 Indexing is triggered from four places:
 
@@ -308,8 +321,9 @@ the required PostgreSQL extensions. All settings are listed under
 ### Running without embeddings
 <!-- diataxis: reference -->
 
-`EMBEDDING_API_ENABLED` defaults to `False`. Indexing then stores every row with its embedding hash
-but creates no row in `ai_search_embeddings`, and searches use fuzzy and structured retrieval only,
+`EMBEDDING_API_ENABLED` defaults to `False`. Indexing then creates no new vectors and uses `NULL`
+embedding hashes for texts without a stored vector. Existing vectors can still be reused.
+Searches use fuzzy and structured retrieval only,
 so anything that would have been ranked semantically falls back to fuzzy. Once the API is enabled,
 the next index run embeds the texts that have no vector yet. Runtime embedding failures behave the
 same way, except when a request names `semantic` or `hybrid` explicitly: those return an error
@@ -433,7 +447,7 @@ one row.
 | `path`          | `LTREE NOT NULL`              | field path, e.g. `subscription.node.name`                     |
 | `value`         | `TEXT NOT NULL`               | the field value, stringified                                  |
 | `value_type`    | `field_type NOT NULL`         | how to interpret and compare `value`                          |
-| `embedding_hash` | `VARCHAR(64)`                | key of the vector in `ai_search_embeddings`, `NULL` when not embeddable |
+| `embedding_hash` | `VARCHAR(64)`                | key of the vector in `ai_search_embeddings`, `NULL` when no vector is available |
 | `content_hash`  | `VARCHAR(64) NOT NULL`        | SHA-256 of the field, for change detection                    |
 
 The primary key is `(entity_id, path)`. `value_type` is a PostgreSQL enum generated from
@@ -443,8 +457,9 @@ The primary key is `(entity_id, path)`. `value_type` is a PostgreSQL enum genera
 The content hash covers `path`, `value`, `value_type` **and** `entity_title`, so renaming an
 entity re-indexes all of its rows.
 
-`embedding_hash` is not a foreign key. It is stored even when embedding the text failed, which is how
-the indexer finds the rows to retry.
+`embedding_hash` is not a foreign key. The indexer validates vector existence while holding the
+entity-type write lock. Rows without a vector have a `NULL` hash and are eligible for a later
+embedding retry when the API is enabled.
 
 `ai_search_embeddings` holds the vectors, one row per distinct text of an entity type:
 

@@ -165,8 +165,8 @@ class Indexer:
           fields are already fully materialized by `determine_changes`.
         - Read queries use the passed session when available, otherwise the
           generic `db.session`.
-        - The batches of a chunk are written together, so the embedding calls of a
-          chunk happen before its writes and no lock is held across an API call.
+        - Embedding calls precede all index writes, including stale-path deletes.
+          No index write lock is held across an API call on run()-owned transactions.
 
     Workflow:
         1) Stream entities (yield_per=chunk_size) and accumulate into a chunk.
@@ -202,11 +202,10 @@ class Indexer:
         self.embedding_model = llm_settings.EMBEDDING_MODEL
         self.logger = logger.bind(entity_kind=config.entity_kind.value)
         self._entity_titles: dict[str, str] = {}
-        # Hashes of the texts that need no embedding call for the rest of this run: those that already have a stored
-        # vector, and those already sent to the API, also when the call failed. Reset per run, so a failed text is
-        # retried by the next run.
+        # Stored or already-attempted texts normally need no further call in this run.
+        # Under-lock checks invalidate disappeared successful vectors for bounded recovery.
         self._handled_embedding_hashes: set[str] = set()
-        # The sent texts that got no vector. Their rows are written without the hash.
+        # Failed texts get no hash unless a usable stored vector supersedes the failure.
         self._failed_embedding_hashes: set[str] = set()
         self._dropped_entity_ids: set[str] = set()
 
@@ -511,12 +510,24 @@ class Indexer:
         with cache_subscription_models(fresh=True):
             yield
 
+    def _reload_planning_entities(self, entity_ids: list[str], session: Session) -> list[DatabaseEntity]:
+        """Reload this attempt's source rows and report entities that disappeared."""
+        fresh = self._load_source_entities(entity_ids, session)
+        fresh_ids = {str(getattr(entity, self.config.pk_name)) for entity in fresh}
+        if len(fresh_ids) != len(entity_ids):
+            self.logger.info(
+                "Skipped entities that disappeared before planning",
+                entity_kind=self.config.entity_kind.value,
+                missing=len(set(entity_ids) - fresh_ids),
+            )
+        return fresh
+
     def _write_batches(self, batches: list[IndexBatch], session: Session | None) -> None:
         """Insert the new vectors of a chunk sorted by hash, then upsert the index rows of each batch.
 
-        Runs overlap, for example the hook of a finished process and `index all`. All of them insert their vectors
-        in hash order, so they lock shared rows in the same order and cannot deadlock. A run that waits for a hash
-        is delayed until the other chunk commits.
+        The caller holds the entity-type write lock for vector and path-trigger safety.
+        Hash order additionally keeps shared vector inserts consistent across batches;
+        vectors precede the index rows that reference them.
         """
         if self.dry_run:
             self._log_dry_run(batches)
@@ -574,15 +585,7 @@ class Indexer:
             # when the source root is freshly populated and the index never changes back.
             with self._planning_model_cache(session):
                 if session is not None and not self.dry_run:
-                    fresh = self._load_source_entities(entity_ids, read_session)
-                    fresh_ids = {str(getattr(entity, self.config.pk_name)) for entity in fresh}
-                    if len(fresh_ids) != len(entity_ids):
-                        self.logger.info(
-                            "Skipped entities that disappeared before planning",
-                            entity_kind=self.config.entity_kind.value,
-                            missing=len(set(entity_ids) - fresh_ids),
-                        )
-                    entities = fresh
+                    entities = self._reload_planning_entities(entity_ids, read_session)
 
                 fields_by_entity = self._extract_fields(entities)
                 titles = {
@@ -627,6 +630,7 @@ class Indexer:
         alive: set[str],
         stored: dict[str, dict[str, StoredHashes]],
         baseline_hashes: dict[str, dict[str, StoredHashes]],
+        missing_vectors: set[str],
     ) -> str | None:
         """Why this prepared upsert must not be written, or None when it is still valid.
 
@@ -657,6 +661,8 @@ class Indexer:
             # Include the pointer: a newer same-content embedding repair must
             # not be cleared by an older failed embedding attempt.
             return "overwritten_by_newer"
+        if record["embedding_hash"] in missing_vectors:
+            return "embedding_missing"
         return None
 
     def _revalidate_planned_writes(
@@ -697,9 +703,7 @@ class Indexer:
             kept_batch: list[IndexableRecord] = []
             for record in batch.records:
                 record = self._without_failed_hash(record)
-                reason = self._stale_upsert_reason(record, alive, stored, baseline_hashes) or (
-                    "embedding_missing" if record["embedding_hash"] in missing_vectors else None
-                )
+                reason = self._stale_upsert_reason(record, alive, stored, baseline_hashes, missing_vectors)
                 if reason is None:
                     kept_batch.append(record)
                 else:
@@ -710,13 +714,8 @@ class Indexer:
                 # payloads must be stored even when none of these records survive.
                 kept_batches.append(IndexBatch(kept_batch, batch.embeddings))
 
-        kept_deletes = []
-        delete_cancelled = 0
-        for entity_id, path in paths_to_delete:
-            if self._delete_was_cancelled(entity_id, str(path), baseline_hashes, stored):
-                delete_cancelled += 1
-            else:
-                kept_deletes.append((entity_id, path))
+        kept_deletes = self._revalidate_stale_deletes(paths_to_delete, baseline_hashes, stored)
+        delete_cancelled = len(paths_to_delete) - len(kept_deletes)
 
         if delete_cancelled or any(counts.values()):
             self.logger.info(
@@ -744,6 +743,19 @@ class Indexer:
         missing = reused - stored - self._failed_embedding_hashes
         self._handled_embedding_hashes.difference_update(missing)
         return missing
+
+    def _revalidate_stale_deletes(
+        self,
+        paths_to_delete: list[tuple[str, Ltree]],
+        baseline_hashes: dict[str, dict[str, StoredHashes]],
+        stored: dict[str, dict[str, StoredHashes]],
+    ) -> list[tuple[str, Ltree]]:
+        """Keep only deletes whose rows were not refreshed after the baseline."""
+        return [
+            (entity_id, path)
+            for entity_id, path in paths_to_delete
+            if not self._delete_was_cancelled(entity_id, str(path), baseline_hashes, stored)
+        ]
 
     @staticmethod
     def _delete_was_cancelled(
@@ -886,8 +898,8 @@ class Indexer:
     ) -> Generator[IndexBatch, None, None]:
         """Buffers the distinct unseen texts by token count and yields batches of records plus new vectors.
 
-        A text that is stored, buffered or sent earlier in this run is in `_handled_embedding_hashes` and costs no
-        API call.
+        Stored, buffered and already-attempted texts cost no call while their hashes
+        remain handled. A disappeared successful reuse hit can be invalidated for retry.
         """
         fields = list(fields_to_upsert)
 

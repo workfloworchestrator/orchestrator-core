@@ -17,16 +17,15 @@ Content hashing, text preparation, record creation, change detection,
 force index, token counting, dry run, batch generation, and error handling.
 """
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db import db
-from orchestrator.core.db.models import AiSearchEmbedding, AiSearchIndex
+from orchestrator.core.db.models import AiSearchEmbedding, AiSearchIndex, ProductTable, SubscriptionTable
 from orchestrator.core.search.core.types import EntityType, ExtractedField, FieldType
 from orchestrator.core.search.indexing.indexer import Indexer, StoredHashes
 from orchestrator.core.settings import llm_settings
@@ -378,8 +377,29 @@ def api_enabled():
 
 
 @pytest.fixture
-def embedding_api():
+def embedding_api(committing_db_session):
     """Stub litellm tokenization and the embedding API, which works until a test swaps its side effect."""
+    product = ProductTable(
+        name=f"dedupe-test-{uuid4()}",
+        description="Embedding test",
+        product_type="Test",
+        tag="TEST",
+        status="active",
+    )
+    db.session.add(product)
+    db.session.flush()
+    db.session.add_all(
+        SubscriptionTable(
+            subscription_id=entity_id,
+            product_id=product.product_id,
+            description=ENTITY_TITLE,
+            customer_id=str(uuid4()),
+            insync=True,
+            status="active",
+        )
+        for entity_id in ENTITY_UUIDS
+    )
+    db.session.commit()
     with (
         patch("litellm.utils.get_max_tokens", return_value=8191),
         patch("litellm.utils.encode", return_value=[1]),
@@ -401,15 +421,20 @@ def _index(
     """Index the same fields for each entity, for real, in the test database."""
     config = MagicMock()
     config.entity_kind = EntityType.SUBSCRIPTION
-    config.pk_name = "entity_id"
+    config.pk_name = "subscription_id"
+    config.table = SubscriptionTable
+    config.get_all_query.return_value = select(SubscriptionTable)
     config.root_name = "subscription"
     config.traverser.get_fields.return_value = fields
     config.get_title_from_fields.return_value = title
-    entities = [SimpleNamespace(entity_id=entity_id) for entity_id in entity_ids]
+    entities = list(
+        db.session.scalars(select(SubscriptionTable).where(SubscriptionTable.subscription_id.in_(entity_ids)))
+    )
+    db.session.commit()
     indexer = Indexer(
         config=config, dry_run=False, force_index=force_index, chunk_size=10, cleanup_orphans=cleanup_orphans
     )
-    return indexer.run(entities)  # type: ignore[arg-type]
+    return indexer.run(entities)
 
 
 def _stored_embedding_hashes() -> set[str]:
@@ -487,8 +512,8 @@ def test_failed_batch_retried(embedding_api):
 
 
 @pytest.mark.usefixtures("api_enabled")
-def test_vector_deleted_by_a_concurrent_run_is_embedded_on_the_next_run(embedding_api):
-    """A reused vector that a concurrent full run deletes before the commit heals on the next run."""
+def test_vector_deleted_outside_indexer_protocol_is_embedded_on_the_next_run(embedding_api):
+    """Manual deletion bypassing the write-lock protocol is repaired by the next run."""
     _index(_TEXT_FIELDS, title="Old title")
     embedding_api.reset_mock()
 
@@ -536,12 +561,13 @@ def test_force_index_keeps_the_stored_vector_when_the_text_fails(embedding_api):
     old_vectors = {row.embedding_hash: list(row.embedding) for row in db.session.scalars(select(AiSearchEmbedding))}
     embedding_api.side_effect = _failing_api
 
-    _index(_TEXT_FIELDS, force_index=True)
+    _index(_TEXT_FIELDS, force_index=True, cleanup_orphans=True)
 
     db.session.expire_all()
     assert {
         row.embedding_hash: list(row.embedding) for row in db.session.scalars(select(AiSearchEmbedding))
     } == old_vectors
+    assert {row.embedding_hash for row in _index_rows() if row.path != Ltree("insync")} == set(old_vectors)
 
 
 @pytest.mark.usefixtures("api_enabled")
