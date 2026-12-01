@@ -16,6 +16,7 @@
 from unittest.mock import patch
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from orchestrator.core.cli.search.index_llm import app
@@ -40,10 +41,13 @@ def test_all_command_defaults_to_memory_bounded_chunk_size():
 
 
 @pytest.mark.parametrize("bad_size", [pytest.param("0", id="zero"), pytest.param("-1", id="negative")])
-def test_all_command_rejects_nonpositive_chunk_size(bad_size):
+@pytest.mark.parametrize("force_terminal", [False, True], ids=["plain", "colored"])
+def test_all_command_rejects_nonpositive_chunk_size(bad_size, force_terminal, monkeypatch):
+    monkeypatch.setattr("typer.rich_utils.FORCE_TERMINAL", force_terminal)
+
     with patch(f"{MODULE}.run_indexing_for_all_entities") as mock_index:
         result = CliRunner().invoke(app, ["all", f"--chunk-size={bad_size}"], catch_exceptions=False)
 
     assert result.exit_code == 2
-    assert "--chunk-size" in result.output
+    assert "--chunk-size" in unstyle(result.output)
     mock_index.assert_not_called()
