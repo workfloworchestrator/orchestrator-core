@@ -649,11 +649,10 @@ class Indexer:
         if current is None and baseline is not None:
             # Its index row was removed since planning; do not resurrect it.
             return "row_removed_since_planning"
-        if current is not None and current.content_hash not in (
-            record["content_hash"],
-            baseline.content_hash if baseline is not None else None,
-        ):
-            # A third writer indexed a different, newer value in the meantime.
+        planned = StoredHashes(record["content_hash"], record["embedding_hash"])
+        if current is not None and current not in (planned, baseline):
+            # Include the pointer: a newer same-content embedding repair must
+            # not be cleared by an older failed embedding attempt.
             return "overwritten_by_newer"
         return None
 
@@ -688,13 +687,16 @@ class Indexer:
         for batch in batches:
             kept_batch: list[IndexableRecord] = []
             for record in batch.records:
+                record = self._without_failed_hash(record)
                 reason = self._stale_upsert_reason(record, alive, stored, baseline_hashes)
                 if reason is None:
                     kept_batch.append(record)
                 else:
                     dropped_entity_ids.add(record["entity_id"])
                     counts[reason] += 1
-            if kept_batch:
+            if kept_batch or batch.embeddings:
+                # Handled hashes survive across chunks/retries, so their vector
+                # payloads must be stored even when none of these records survive.
                 kept_batches.append(IndexBatch(kept_batch, batch.embeddings))
 
         kept_deletes = []

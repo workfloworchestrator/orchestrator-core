@@ -2388,3 +2388,75 @@ def test_run_does_not_carry_dropped_ids_into_the_next_run(mock_config: MagicMock
     retry.assert_not_called()  # ...but the next run must not silently reindex them
     assert result == 1
     assert idx._dropped_entity_ids == set()
+
+
+def test_stale_failed_embedding_does_not_clear_newer_repaired_hash(mock_config: MagicMock) -> None:
+    """Content-only validation would admit an older failure after a same-content repair."""
+    idx = _make_indexer(mock_config, dry_run=False)
+    record: IndexableRecord = {**_planned_record(ENTITY_ID, "root.note", "same-content"), "embedding_hash": "vector"}
+    idx._failed_embedding_hashes.add("vector")
+    baseline = {ENTITY_ID: {"root.note": StoredHashes("same-content", None)}}
+    repaired = {ENTITY_ID: {"root.note": StoredHashes("same-content", "vector")}}
+
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value=repaired),
+        patch.object(idx, "_fetch_alive_ids", return_value={ENTITY_ID}),
+    ):
+        batches, _, dropped = idx._revalidate_planned_writes([IndexBatch([record], [])], [], baseline, MagicMock())
+
+    assert [row for batch in batches for row in batch.records] == []
+    assert dropped == [ENTITY_ID]
+
+
+def test_revalidation_preserves_vectors_when_all_records_drop(mock_config: MagicMock) -> None:
+    """Discarding the batch payload would leave the next handled-text reuse without its vector."""
+    idx = _indexer_with_titles(mock_config, [ENTITY_ID, _OTHER_ENTITY_IDS[0]])
+    field = _embeddable_field("root.tag", "shared")
+    session = MagicMock()
+    with _embedding_api() as api:
+        prepared = list(idx._generate_upsert_batches([(ENTITY_ID, field)]))
+        with (
+            patch.object(idx, "_get_all_existing_hashes", return_value={}),
+            patch.object(idx, "_fetch_alive_ids", return_value=set()),
+        ):
+            kept, _, dropped = idx._revalidate_planned_writes(prepared, [], {}, session)
+        idx._write_batches(kept, session)
+        reused = list(idx._generate_upsert_batches([(_OTHER_ENTITY_IDS[0], field)]))
+
+    assert dropped == [ENTITY_ID]
+    assert [row for batch in kept for row in batch.records] == []
+    assert api.call_count == 1
+    assert reused[0].embeddings == []
+    inserted = [rows for table, rows in _statements(session) if table == "ai_search_embeddings"]
+    assert len(inserted) == 1
+    assert inserted[0][0]["embedding_hash"] == reused[0].records[0]["embedding_hash"]
+
+
+def test_force_index_reads_baseline_and_still_reembeds(
+    mock_config: MagicMock, mock_entity: MagicMock, mock_fields: list[ExtractedField]
+) -> None:
+    idx = Indexer(config=mock_config, dry_run=False, force_index=True)
+    stored = {
+        ENTITY_ID: {
+            field.path: StoredHashes(
+                Indexer._compute_content_hash(field.path, field.value, field.value_type, ENTITY_TITLE),
+                idx._embedding_hash(field) if field.value_type.is_embeddable(field.value) else None,
+            )
+            for field in mock_fields
+        }
+    }
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value=stored) as baseline_read,
+        patch.object(idx, "_load_source_entities", return_value=[mock_entity]),
+        _embedding_api() as api,
+    ):
+        fields, deletes, identical, baseline = idx._determine_changes([mock_entity], MagicMock())
+        batches = list(idx._generate_upsert_batches(fields))
+
+    baseline_read.assert_called_once()
+    assert baseline == stored
+    assert len(fields) == 3
+    assert deletes == []
+    assert identical == 0
+    assert sum(len(batch.embeddings) for batch in batches) == 2
+    assert api.call_args.args[0] == ["root.description: Some text value", "root.status: active"]
