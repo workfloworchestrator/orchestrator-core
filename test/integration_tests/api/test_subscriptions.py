@@ -1030,18 +1030,51 @@ def bulk_workflows(seed):
         yield
 
 
-@pytest.mark.parametrize("note", ["bulk note", None])
-def test_bulk_note(seed, test_client, reindex, note):
-    ids = [IP_PREFIX_SUBSCRIPTION_ID, PORT_A_SUBSCRIPTION_ID]
-    db.session.get(SubscriptionTable, ids[0]).note = "old"
+@pytest.fixture
+def bulk_note_workflow(seed, setup_base_workflows):
+    """Give the product of the IP prefix subscription the modify_note workflow."""
+    db.session.get(ProductTable, _product_id(IP_PREFIX_SUBSCRIPTION_ID)).workflows.append(setup_base_workflows)
     db.session.commit()
 
-    response = _bulk(test_client, "note", ids, note=note)
 
+@pytest.mark.parametrize("note, expected", [("bulk note", "bulk note"), (None, "")])
+def test_bulk_note_starts_modify_note(bulk_note_workflow, test_client, note, expected):
+    process_id = uuid4()
+    with mock.patch(BULK_START, return_value=process_id) as start:
+        response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID], note=note)
+
+    body = response.json()
     assert response.status_code == HTTPStatus.OK
-    assert response.json()["count"] == 2
-    assert [get_subscription(sid).note for sid in ids] == [note, note]
-    assert [call.args[1] for call in reindex.call_args_list] == ids
+    assert body["count"] == 1
+    assert body["results"][0]["process_ids"] == [str(process_id)]
+    start.assert_called_once()
+    assert start.call_args.args == (
+        "modify_note",
+        [{"subscription_id": IP_PREFIX_SUBSCRIPTION_ID}, {"note": expected}],
+    )
+
+
+def test_bulk_note_reports_missing_modify_note(bulk_note_workflow, test_client):
+    with mock.patch(BULK_START, return_value=uuid4()):
+        response = _bulk(test_client, "note", [PORT_A_SUBSCRIPTION_ID, IP_PREFIX_SUBSCRIPTION_ID], note="x")
+
+    body = response.json()
+    assert body["count"] == 1
+    missing, started = body["results"]
+    assert not missing["success"]
+    assert "No modify_note workflow for product 'PortAProduct'" in missing["error"]
+    assert started["success"]
+
+
+def test_bulk_note_runs_modify_note(bulk_note_workflow, test_client):
+    """Run the real workflow once, so the form pages passed by the endpoint are validated."""
+    db.session.get(SubscriptionTable, IP_PREFIX_SUBSCRIPTION_ID).note = "old"
+    db.session.commit()
+
+    response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID], note="new")
+
+    assert response.json()["results"][0]["success"], response.json()
+    assert get_subscription(IP_PREFIX_SUBSCRIPTION_ID).note == "new"
 
 
 def test_bulk_set_in_sync(seed, test_client, reindex):
@@ -1167,18 +1200,22 @@ def test_bulk_start_engine_locked(bulk_workflows, test_client):
     start.assert_not_called()
 
 
-def test_bulk_unknown_subscription(seed, test_client, reindex):
+def test_bulk_unknown_subscription(bulk_note_workflow, test_client):
     unknown = uuid4()
 
-    response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID, unknown], note="x")
+    with mock.patch(BULK_START) as start:
+        response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID, unknown], note="x")
 
     assert response.status_code == HTTPStatus.NOT_FOUND
     assert str(unknown) in response.json()["detail"]
-    assert get_subscription(IP_PREFIX_SUBSCRIPTION_ID).note != "x"
+    start.assert_not_called()
 
 
-def test_bulk_ignores_duplicates(seed, test_client, reindex):
-    response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID] * 3, note="x")
+def test_bulk_ignores_duplicates(bulk_note_workflow, test_client):
+    with mock.patch(BULK_START, return_value=uuid4()) as start:
+        response = _bulk(test_client, "note", [IP_PREFIX_SUBSCRIPTION_ID] * 3, note="x")
+
+    start.assert_called_once()
 
     assert response.json()["count"] == 1
     assert len(response.json()["results"]) == 1

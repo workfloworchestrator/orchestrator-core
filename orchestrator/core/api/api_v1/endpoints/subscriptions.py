@@ -14,7 +14,7 @@
 """Module that implements subscription related API endpoints."""
 
 import itertools
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 from http import HTTPStatus
 from operator import attrgetter
@@ -42,6 +42,7 @@ from orchestrator.core.db import (
     ProductTable,
     SubscriptionMetadataTable,
     SubscriptionTable,
+    WorkflowTable,
     db,
     get_async_session,
 )
@@ -77,6 +78,8 @@ from orchestrator.core.workflows import get_workflow
 router = APIRouter()
 
 logger = structlog.get_logger(__name__)
+
+MODIFY_NOTE = "modify_note"
 
 
 async def _apply_auth_reason(workflow_dict: dict[str, Any], current_user: OIDCUserModel | None) -> None:
@@ -288,13 +291,16 @@ async def _refresh_subscriptions(subscription_ids: list[UUID]) -> None:
 
 
 async def _startable_workflows(
-    subscription: SubscriptionTable, target: Target, user_model: OIDCUserModel | None
+    subscription: SubscriptionTable,
+    wanted: Callable[[WorkflowTable], bool],
+    label: str,
+    user_model: OIDCUserModel | None,
 ) -> tuple[list[str], str | None]:
-    """Return the names of the `target` workflows of the product that the user may start, or why there are none."""
-    workflows = {w.name: get_workflow(w.name) for w in subscription.product.workflows if w.target == target}
+    """Return the names of the `wanted` workflows of the product that the user may start, or why there are none."""
+    workflows = {w.name: get_workflow(w.name) for w in subscription.product.workflows if wanted(w)}
     registered = {name: workflow for name, workflow in workflows.items() if workflow is not None}
     if not registered:
-        return [], f"No {target.lower()} workflow for product '{subscription.product.name}'"
+        return [], f"No {label} workflow for product '{subscription.product.name}'"
 
     for name, workflow in registered.items():
         context = AuthContext(user=user_model, workflow=workflow, action="start_workflow")
@@ -303,20 +309,25 @@ async def _startable_workflows(
     return list(registered), None
 
 
-def _start_workflow(subscription_id: UUID, workflow_name: str, start: Callable[..., UUID]) -> UUID | Exception:
-    """Start one workflow for the subscription and return its process id, or the error when it fails to start."""
+def _start_workflow(
+    subscription_id: UUID, workflow_name: str, pages: list[dict[str, Any]], start: Callable[..., UUID]
+) -> UUID | Exception:
+    """Start one workflow for the subscription and return its process id, or the error when it fails to start.
+
+    The subscription id is the first form page, `pages` are the pages that follow it.
+    """
     try:
-        return start(workflow_name, [{"subscription_id": str(subscription_id)}])
+        return start(workflow_name, [{"subscription_id": str(subscription_id)}, *pages])
     except Exception as e:
         logger.exception("Bulk workflow start failed", subscription_id=subscription_id, workflow=workflow_name)
         return e
 
 
 def _start_workflows(
-    subscription_id: UUID, workflow_names: list[str], start: Callable[..., UUID]
+    subscription_id: UUID, workflow_names: list[str], pages: list[dict[str, Any]], start: Callable[..., UUID]
 ) -> SubscriptionBulkItemResult:
     """Start every workflow for the subscription; failures are reported on the item instead of raised."""
-    outcomes = [_start_workflow(subscription_id, name, start) for name in workflow_names]
+    outcomes = [_start_workflow(subscription_id, name, pages, start) for name in workflow_names]
     process_ids = [outcome for outcome in outcomes if isinstance(outcome, UUID)]
     errors = [str(outcome) for outcome in outcomes if isinstance(outcome, Exception)]
     return SubscriptionBulkItemResult(
@@ -327,19 +338,21 @@ def _start_workflows(
 async def _bulk_start_workflows(
     request: Request,
     subscriptions: dict[UUID, SubscriptionTable],
-    target: Target,
+    wanted: Callable[[WorkflowTable], bool],
+    label: str,
     user: str,
     user_model: OIDCUserModel | None,
+    pages: list[dict[str, Any]] | None = None,
 ) -> list[SubscriptionBulkItemResult]:
     await run_in_threadpool(check_global_lock)
 
-    startable = {sid: await _startable_workflows(sub, target, user_model) for sid, sub in subscriptions.items()}
+    startable = {sid: await _startable_workflows(sub, wanted, label, user_model) for sid, sub in subscriptions.items()}
     start = partial(start_process, user=user, user_model=user_model, broadcast_func=api_broadcast_process_data(request))
 
     def start_item(sid: UUID, names: list[str], error: str | None) -> SubscriptionBulkItemResult:
         if error is not None:
             return SubscriptionBulkItemResult(subscription_id=sid, success=False, error=error)
-        return _start_workflows(sid, names, start)
+        return _start_workflows(sid, names, pages or [], start)
 
     def run() -> list[SubscriptionBulkItemResult]:
         return [start_item(sid, names, error) for sid, (names, error) in startable.items()]
@@ -349,19 +362,19 @@ async def _bulk_start_workflows(
     return results
 
 
+async def _bulk_set_note(
+    note: str | None, start_workflows: Callable[..., Awaitable[list[SubscriptionBulkItemResult]]]
+) -> list[SubscriptionBulkItemResult]:
+    """Set the note of the subscriptions by starting the `modify_note` workflow for each of them."""
+    # The form does not accept `None`, so clearing the note means an empty one
+    return await start_workflows(lambda w: w.name == MODIFY_NOTE, MODIFY_NOTE, pages=[{"note": note or ""}])
+
+
 async def _update_subscriptions(subscription_ids: list[UUID], session: AsyncSession, **values: Any) -> None:
     """Set `values` on the subscriptions in a single committed update."""
     stmt = update(SubscriptionTable).where(SubscriptionTable.subscription_id.in_(subscription_ids)).values(**values)
     await session.execute(stmt)
     await session.commit()
-
-
-async def _bulk_set_note(
-    subscription_ids: list[UUID], note: str | None, session: AsyncSession
-) -> list[SubscriptionBulkItemResult]:
-    await _update_subscriptions(subscription_ids, session, note=note)
-    await _refresh_subscriptions(subscription_ids)
-    return [SubscriptionBulkItemResult(subscription_id=sid, success=True) for sid in subscription_ids]
 
 
 async def _bulk_set_in_sync(
@@ -393,24 +406,24 @@ async def bulk_subscription_action(
 ) -> SubscriptionBulkResultSchema:
     """Apply one action to many subscriptions.
 
-    The whole request is rejected when a subscription is unknown (404). `note` overwrites the note of every
-    subscription. `set_in_sync` skips subscriptions that still have failed processes and reports them per item.
-    `validate` and `reconcile` start every validate/reconcile workflow of the product of each subscription; a product
-    without such a workflow, an unauthorized user or a failing start is reported per item. The ids of the started
-    processes are returned per subscription.
+    The whole request is rejected when a subscription is unknown (404). `set_in_sync` skips subscriptions that still
+    have failed processes and reports them per item. `note` starts the `modify_note` workflow, `validate` and
+    `reconcile` start every validate/reconcile workflow of the product of each subscription; a product without such a
+    workflow, an unauthorized user or a failing start is reported per item. The ids of the started processes are
+    returned per subscription.
     """
     subscriptions = await _actionable_subscriptions(data.subscription_ids)
 
     start_workflows = partial(_bulk_start_workflows, request, subscriptions, user=user, user_model=user_model)
     match data.action:
         case SubscriptionBulkAction.NOTE:
-            results = await _bulk_set_note(list(subscriptions), data.note, session)
+            results = await _bulk_set_note(data.note, start_workflows)
         case SubscriptionBulkAction.SET_IN_SYNC:
             results = await _bulk_set_in_sync(subscriptions, session)
         case SubscriptionBulkAction.VALIDATE:
-            results = await start_workflows(target=Target.VALIDATE)
+            results = await start_workflows(lambda w: w.target == Target.VALIDATE, "validate")
         case SubscriptionBulkAction.RECONCILE:
-            results = await start_workflows(target=Target.RECONCILE)
+            results = await start_workflows(lambda w: w.target == Target.RECONCILE, "reconcile")
 
     count = sum(result.success for result in results)
     return SubscriptionBulkResultSchema(action=data.action, count=count, results=results)
