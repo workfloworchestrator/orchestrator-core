@@ -1,0 +1,23 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://llms.automation.surf.net"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(uv run ruff check *)",
+      "Bash(uv run mypy *)",
+      "Bash(uv run alembic history *)",
+      "Bash(uv run alembic current *)",
+      "Bash(uv run alembic show *)"
+    ],
+    "deny": [
+      "Read(./test/unit_tests/mock/data/**)",
+      "Read(./.env)",
+      "Read(./.env.*)"
+    ]
+  },
+  "enabledPlugins": {
+    "devkit@surf-claude-marketplace": true
+  },
+  "extraKnownMarketplaces": {}
+}
