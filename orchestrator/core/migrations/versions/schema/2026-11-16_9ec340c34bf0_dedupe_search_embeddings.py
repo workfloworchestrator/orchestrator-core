@@ -14,7 +14,7 @@
 """Move the vectors of ai_search_index into ai_search_embeddings, one row per distinct text.
 
 ai_search_index rows now point at their vector through embedding_hash, so identical text is stored once. The
-backfill runs in SQL and makes no embedding API calls. In one transaction, the upgrade:
+vectors are copied in SQL and no embedding API calls are made. In one transaction, the upgrade:
 
 1. Creates ai_search_embeddings table.
 2. Drops the old per-type HNSW indexes on ai_search_index.
@@ -23,8 +23,10 @@ backfill runs in SQL and makes no embedding API calls. In one transaction, the u
 5. Builds the per-type HNSW indexes on ai_search_embeddings.
 6. Drops the embedding column and indexes ai_search_index on (entity_type, embedding_hash).
 
-The hash is built over bytea because Postgres text cannot hold the NUL separator that the Python
-``compute_embedding_hash`` uses. The model id comes from ``EMBEDDING_MODEL`` at migration time, so the migration
+Distinct field texts are streamed in bounded batches and hashed in Python, using the same Unicode lowercase
+as ``compute_embedding_hash``. SQL lower() is locale-dependent and can produce incompatible hashes. A temporary
+map keyed by the original text's SHA-256 lets SQL update every referencing row without loading vectors into Python.
+The model id comes from ``EMBEDDING_MODEL`` at migration time, so the migration
 job must have it set, and the existing vectors are assumed to come from that model. The vector dimension is read
 from the existing column, so ``EMBEDDING_DIMENSION`` only matters when that column has none.
 
@@ -41,6 +43,8 @@ Revises: bfa6c728afd9
 Create Date: 2026-11-16 16:17:07.306301
 
 """
+
+import hashlib
 
 import sqlalchemy as sa
 from alembic import op
@@ -61,11 +65,9 @@ EMBEDDINGS_TABLE = "ai_search_embeddings"
 ENTITY_TYPES = ("SUBSCRIPTION", "PRODUCT", "WORKFLOW", "PROCESS")
 JOIN_INDEX = "ix_ai_search_index_entity_type_embedding_hash"
 
-# Same value as compute_embedding_hash(model, f"{path}: {value}"), see the module docstring for why bytea.
-HASH_SQL = (
-    "encode(sha256(convert_to(CAST(:model AS text), 'UTF8') || '\\x00'::bytea"
-    " || convert_to(lower(path::text || ': ' || value), 'UTF8')), 'hex')"
-)
+HASH_TABLE = "_ai_search_embedding_hashes"
+HASH_BATCH_SIZE = 1000
+TEXT_HASH_SQL = "encode(sha256(convert_to(path::text || ': ' || value, 'UTF8')), 'hex')"
 
 
 def _old_index_name(entity_type: str) -> str:
@@ -103,6 +105,44 @@ def _create_hnsw_index(name: str, table: str, predicate: str) -> None:
     )
 
 
+def _backfill_embedding_hashes(conn: sa.Connection) -> None:
+    """Hash distinct texts with Python normalization, keeping vector movement in SQL."""
+    conn.execute(
+        sa.text(
+            f"CREATE TEMPORARY TABLE {HASH_TABLE} "  # noqa: S608
+            "(text_hash VARCHAR(64) PRIMARY KEY, embedding_hash VARCHAR(64) NOT NULL) ON COMMIT DROP"
+        )
+    )
+    distinct_texts = sa.text(
+        f'SELECT DISTINCT path::text COLLATE "C" AS path, value COLLATE "C" AS value '  # noqa: S608
+        f"FROM {INDEX_TABLE} WHERE embedding IS NOT NULL"
+    ).execution_options(stream_results=True)
+    insert_hashes = sa.text(
+        f"INSERT INTO {HASH_TABLE} (text_hash, embedding_hash) VALUES (:text_hash, :embedding_hash)"  # noqa: S608
+    )
+    model = llm_settings.EMBEDDING_MODEL
+    with conn.execute(distinct_texts) as rows:
+        for batch in rows.partitions(HASH_BATCH_SIZE):
+            texts = [f"{row.path}: {row.value}" for row in batch]
+            conn.execute(
+                insert_hashes,
+                [
+                    {
+                        "text_hash": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+                        "embedding_hash": hashlib.sha256(f"{model}\x00{value.lower()}".encode("utf-8")).hexdigest(),
+                    }
+                    for value in texts
+                ],
+            )
+    conn.execute(
+        sa.text(
+            f"UPDATE {INDEX_TABLE} SET embedding_hash = hashes.embedding_hash "  # noqa: S608
+            f"FROM {HASH_TABLE} AS hashes WHERE embedding IS NOT NULL AND hashes.text_hash = {TEXT_HASH_SQL}"
+        )
+    )
+    conn.execute(sa.text(f"DROP TABLE {HASH_TABLE}"))
+
+
 def upgrade() -> None:
     conn = op.get_bind()
     dimension = _vector_dimension(conn, INDEX_TABLE, "embedding")
@@ -120,12 +160,7 @@ def upgrade() -> None:
     for entity_type in ENTITY_TYPES:
         op.drop_index(_old_index_name(entity_type), table_name=INDEX_TABLE, if_exists=True)
     op.add_column(INDEX_TABLE, sa.Column("embedding_hash", sa.String(64), nullable=True))
-    # The data statements stay SQL: the hash must match compute_embedding_hash byte for byte. The f-strings only
-    # interpolate the module constants above.
-    conn.execute(
-        sa.text(f"UPDATE {INDEX_TABLE} SET embedding_hash = {HASH_SQL} WHERE embedding IS NOT NULL"),  # noqa: S608
-        {"model": llm_settings.EMBEDDING_MODEL},
-    )
+    _backfill_embedding_hashes(conn)
     # DISTINCT ON without ORDER BY: any one vector per text will do, copies only differ by about 0.001 L2
     conn.execute(
         sa.text(

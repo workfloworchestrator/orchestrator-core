@@ -33,7 +33,7 @@ from orchestrator.core.cli.migrate_workflows import create_workflows_migration_w
 from orchestrator.core.cli.migration_helpers import create_migration_file
 from orchestrator.core.cli.search.index_llm import ForceIndex
 from orchestrator.core.db import db, init_database
-from orchestrator.core.db.models import AiSearchIndex, AiSearchPaths
+from orchestrator.core.db.models import AiSearchEmbedding, AiSearchIndex, AiSearchPaths
 from orchestrator.core.search.indexing import run_indexing_for_all_entities
 from orchestrator.core.settings import app_settings
 
@@ -70,7 +70,7 @@ def alembic_cfg() -> Config:
     return cfg
 
 
-SEARCH_TABLES = (AiSearchIndex.__tablename__, AiSearchPaths.__tablename__)
+SEARCH_TABLES = (AiSearchIndex.__tablename__, AiSearchPaths.__tablename__, AiSearchEmbedding.__tablename__)
 
 
 def _missing_search_tables() -> list[str]:

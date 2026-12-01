@@ -103,6 +103,10 @@ new model. The entity type is part of the key because each type has its own HNSW
 Storing a vector once per text is also what keeps the semantic search fast. The HNSW index is
 built over the distinct texts, a far smaller set than the fields.
 
+The migration hashes distinct texts in bounded Python batches so Unicode lowercase matches runtime
+hashing independently of the database collation. Vector copying and index-row updates remain in SQL;
+the migration makes no embedding API calls.
+
 ## How it works
 <!-- diataxis: mixed -->
 

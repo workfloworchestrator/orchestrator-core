@@ -63,13 +63,21 @@ class Scratch:
 
 
 @pytest.fixture
-def scratch(db_uri: str) -> Iterator[Scratch]:
+def scratch(db_uri: str, request: pytest.FixtureRequest) -> Iterator[Scratch]:
     url = make_url(db_uri)
     scratch_name = f"{url.database}-dedupe-migration"
     admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with closing(admin.connect()) as conn:
         conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch_name}"'))
-        conn.execute(text(f'CREATE DATABASE "{scratch_name}" TEMPLATE template0'))
+        locale = getattr(request, "param", None)
+        locale_sql = (
+            "LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'C'"
+            if locale == "C"
+            else f"LOCALE_PROVIDER icu ICU_LOCALE '{locale}'"
+            if locale
+            else ""
+        )
+        conn.execute(text(f'CREATE DATABASE "{scratch_name}" {locale_sql} TEMPLATE template0'))
     scratch_uri = url.set(database=scratch_name).render_as_string(hide_password=False)
     scratch_db = Scratch(scratch_uri, make_alembic_config(scratch_uri))
     try:
@@ -156,8 +164,8 @@ def test_backfill_dedupes_and_hashes(scratch: Scratch) -> None:
     )
 
 
-def test_sql_hash_matches_python_hash(scratch: Scratch) -> None:
-    """The backfill computes the hash in SQL, so a mismatch would silently re-embed every row."""
+def test_backfill_hash_matches_runtime_hash(scratch: Scratch) -> None:
+    """Backfill and runtime hashes must match or unchanged rows would be re-embedded."""
     _upgraded(scratch, [_old_row("SUBSCRIPTION", "subscription.description", "Coffee Grinder CG-2000", _vector(0.1))])
 
     stored = _scalar(scratch, "SELECT embedding_hash FROM ai_search_index")
@@ -165,6 +173,53 @@ def test_sql_hash_matches_python_hash(scratch: Scratch) -> None:
         llm_settings.EMBEDDING_MODEL, "subscription.description: Coffee Grinder CG-2000"
     )
     assert _scalar(scratch, "SELECT embedding_hash FROM ai_search_embeddings") == stored
+
+
+@pytest.mark.parametrize("scratch", ["C", "en-US", "tr-TR"], indirect=True)
+def test_backfill_unicode_hashes_match_runtime_independently_of_collation(scratch: Scratch) -> None:
+    values = ["ÉCOLE", "İSTANBUL", "ISTANBUL", "ΟΣ", "ẞ", "\U00010400"]
+    _upgraded(
+        scratch,
+        [_old_row("PROCESS", PROCESS_TEXT_PATH, value, _vector(0.1)) for value in values],
+    )
+
+    hashes = dict(_rows(scratch, "SELECT value, embedding_hash FROM ai_search_index"))
+    assert hashes == {
+        value: compute_embedding_hash(llm_settings.EMBEDDING_MODEL, f"{PROCESS_TEXT_PATH}: {value}") for value in values
+    }
+
+
+def test_backfill_streams_more_than_one_distinct_text_batch(scratch: Scratch) -> None:
+    scratch.migrate(PREVIOUS_REVISION)
+    with scratch.begin() as conn:
+        conn.execute(text("ALTER TABLE ai_search_index ALTER COLUMN embedding TYPE vector(1)"))
+        _insert_old_rows(
+            conn,
+            [_old_row("PROCESS", PROCESS_TEXT_PATH, f"text-{i}", "[0.1]") for i in range(1025)],
+        )
+    scratch.migrate(REVISION)
+
+    assert _scalar(scratch, "SELECT count(*) FROM ai_search_embeddings") == 1025
+    assert dict(_rows(scratch, "SELECT value, embedding_hash FROM ai_search_index")) == {
+        f"text-{i}": compute_embedding_hash(llm_settings.EMBEDDING_MODEL, f"{PROCESS_TEXT_PATH}: text-{i}")
+        for i in range(1025)
+    }
+
+
+def test_downgraded_schema_skips_post_migration_indexing(scratch: Scratch) -> None:
+    from orchestrator.core.cli.database import _index_search
+
+    _upgraded(scratch, [])
+    scratch.migrate(PREVIOUS_REVISION, downgrade=True)
+    with (
+        scratch.begin() as conn,
+        patch("orchestrator.core.cli.database.db") as database,
+        patch("orchestrator.core.cli.database.run_indexing_for_all_entities") as index_all,
+    ):
+        database.engine = conn.engine
+        _index_search(force_index=False)
+
+    index_all.assert_not_called()
 
 
 def test_same_text_two_entity_types_stored_twice(scratch: Scratch) -> None:

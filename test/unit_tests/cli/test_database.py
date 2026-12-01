@@ -71,3 +71,19 @@ def test_index_search_skips_when_search_tables_missing():
         _index_search(force_index=False)
 
     mock_index.assert_not_called()
+
+
+def test_downgrade_index_skips_schema_without_deduplicated_embeddings():
+    inspector = MagicMock()
+    inspector.has_table.side_effect = lambda name: name in {"ai_search_index", "ai_search_paths"}
+    with (
+        patch("orchestrator.core.cli.database.alembic_cfg"),
+        patch("orchestrator.core.cli.database.command.downgrade"),
+        patch("orchestrator.core.cli.database.db"),
+        patch("orchestrator.core.cli.database.inspect", return_value=inspector),
+        patch("orchestrator.core.cli.database.run_indexing_for_all_entities") as index_all,
+    ):
+        result = CliRunner().invoke(db_app, ["downgrade", "bfa6c728afd9", "--index"], catch_exceptions=False)
+
+    assert result.exit_code == 0
+    index_all.assert_not_called()
