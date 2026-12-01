@@ -115,7 +115,7 @@ docs = [
 dev = [
     "apache-license-check>=1.0.0",
     "blinker>=1.9.0",
-    "complexipy==8.3.0",
+    "complexipy==9.0.0",
     "deepdiff>=8.5.0",
     "dirty-equals>=0.9.0",
     "inline-snapshot>=0.32.4",
