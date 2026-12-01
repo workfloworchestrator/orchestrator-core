@@ -1794,7 +1794,7 @@ def test_determine_changes_traverses_reloaded_entities(mock_config: MagicMock, m
 def test_determine_changes_skips_missing_entities_without_planning(mock_config: MagicMock) -> None:
     """Entities that disappeared before planning are not planned; the baseline still returns."""
     idx = _make_indexer(mock_config, dry_run=False)
-    stored = {ENTITY_ID: {"root.gone": "h"}}
+    stored = {ENTITY_ID: {"root.gone": StoredHashes("h", None)}}
 
     with (
         patch.object(idx, "_get_all_existing_hashes", return_value=stored),
@@ -1837,10 +1837,11 @@ def test_determine_changes_force_mode_returns_real_baselines_but_forces_all_fiel
     idx = Indexer(config=mock_config, dry_run=False, force_index=True, chunk_size=10)
     stored = {
         ENTITY_ID: {
-            f.path: Indexer._compute_content_hash(f.path, f.value, f.value_type, ENTITY_TITLE) for f in mock_fields
+            f.path: StoredHashes(Indexer._compute_content_hash(f.path, f.value, f.value_type, ENTITY_TITLE), None)
+            for f in mock_fields
         }
     }
-    stored[ENTITY_ID]["root.gone"] = "h"
+    stored[ENTITY_ID]["root.gone"] = StoredHashes("h", None)
 
     with (
         patch.object(idx, "_get_all_existing_hashes", return_value=stored),
@@ -2460,3 +2461,171 @@ def test_force_index_reads_baseline_and_still_reembeds(
     assert identical == 0
     assert sum(len(batch.embeddings) for batch in batches) == 2
     assert api.call_args.args[0] == ["root.description: Some text value", "root.status: active"]
+
+
+def test_missing_reused_vector_drops_and_retries_outside_lock(mock_config: MagicMock, mock_entity: MagicMock) -> None:
+    """A pre-lock reuse hit cannot survive deletion unless the bounded retry regenerates it."""
+    field = _embeddable_field("root.tag", "shared")
+    mock_config.traverser.get_fields.return_value = [field]
+    idx = _make_indexer(mock_config, dry_run=False, chunk_size=1)
+    embedding_hash = idx._embedding_hash(field)
+    events: list[str] = []
+    state = {"transaction": False, "locked": False, "lookups": 0}
+    session = MagicMock()
+    session.in_transaction.side_effect = lambda: state["transaction"]
+
+    @contextmanager
+    def begin():
+        assert not state["transaction"]
+        state["transaction"] = True
+        try:
+            yield
+        finally:
+            events.append("commit")
+            state["transaction"] = state["locked"] = False
+
+    def execute(stmt, params=None):
+        if "pg_advisory_xact_lock" in str(stmt):
+            events.append("lock")
+            state["locked"] = True
+        elif getattr(stmt, "table", None) is not None:
+            events.append("vectors" if stmt.table.name == "ai_search_embeddings" else "rows")
+        return MagicMock()
+
+    def existing(hashes, _session):
+        state["lookups"] += 1
+        return {embedding_hash} if state["lookups"] == 1 else set()
+
+    def embed(texts, dry_run):
+        assert not state["locked"]
+        events.append("embed")
+        return [[0.1] for _ in texts]
+
+    session.begin.side_effect = begin
+    session.execute.side_effect = execute
+    database = MagicMock(session=session)
+    with (
+        patch("orchestrator.core.search.indexing.indexer.db") as mock_db,
+        patch.object(idx, "_get_all_existing_hashes", return_value={}),
+        patch.object(idx, "_load_source_entities", return_value=[mock_entity]),
+        patch.object(idx, "_fetch_alive_ids", return_value={ENTITY_ID}),
+        patch.object(idx, "_existing_embedding_hashes", side_effect=existing),
+        patch("litellm.utils.get_max_tokens", return_value=100),
+        patch("litellm.utils.encode", return_value=[1]),
+        patch(_API, side_effect=embed),
+    ):
+        mock_db.database_scope.return_value = _fake_database_scope(database)
+        processed = idx.run([mock_entity])
+
+    assert processed == 1
+    assert events == ["lock", "commit", "embed", "lock", "vectors", "rows", "commit"]
+    assert idx._dropped_entity_ids == set()
+
+
+def test_orphan_cleanup_takes_entity_type_lock(mock_config: MagicMock) -> None:
+    idx = _make_indexer(mock_config, dry_run=False)
+    idx.cleanup_orphans = True
+    session = MagicMock()
+    session.in_transaction.return_value = False
+    events: list[str] = []
+
+    def execute(stmt, params=None):
+        events.append("lock" if "pg_advisory_xact_lock" in str(stmt) else "delete")
+        return MagicMock(rowcount=1)
+
+    session.execute.side_effect = execute
+    idx._cleanup_orphan_embeddings(session)
+
+    assert events == ["lock", "delete"]
+    assert session.execute.call_args_list[0].args[1] == {"entity_type": "SUBSCRIPTION"}
+
+
+def test_retry_runs_before_orphan_cleanup(mock_config: MagicMock, mock_entity: MagicMock) -> None:
+    idx, database = _retry_setup(mock_config)
+    idx.cleanup_orphans = True
+    events: list[str] = []
+
+    def process(rows, session):
+        events.append("process")
+        return (0, 0, [ENTITY_ID]) if len(events) == 1 else (1, 0, [])
+
+    def cleanup(session):
+        events.append("cleanup")
+        return 0
+
+    with (
+        patch("orchestrator.core.search.indexing.indexer.db") as mock_db,
+        patch.object(idx, "_process_chunk", side_effect=process),
+        patch.object(idx, "_delete_orphan_embeddings", side_effect=cleanup),
+    ):
+        mock_db.database_scope.return_value = _fake_database_scope(database)
+        assert idx.run([mock_entity]) == 1
+
+    assert events == ["process", "process", "cleanup"]
+
+
+def test_failed_embedding_is_not_retried_within_run(mock_config: MagicMock, mock_entity: MagicMock) -> None:
+    field = _embeddable_field("root.tag", "shared")
+    mock_config.traverser.get_fields.return_value = [field]
+    idx = _make_indexer(mock_config, dry_run=False, chunk_size=1)
+    session = _write_session(alive_ids=[ENTITY_ID])
+    session.in_transaction.return_value = False
+    database = MagicMock(session=session)
+    with (
+        patch("orchestrator.core.search.indexing.indexer.db") as mock_db,
+        patch.object(idx, "_get_all_existing_hashes", return_value={}),
+        patch.object(idx, "_load_source_entities", return_value=[mock_entity]),
+        patch.object(idx, "_existing_embedding_hashes", return_value=set()),
+        patch("litellm.utils.get_max_tokens", return_value=100),
+        patch("litellm.utils.encode", return_value=[1]),
+        patch(_API, return_value=[[]]) as api,
+    ):
+        mock_db.database_scope.return_value = _fake_database_scope(database)
+        assert idx.run([mock_entity, mock_entity]) == 2
+
+    assert api.call_count == 1
+    rows = [
+        row
+        for call in session.execute.call_args_list
+        if getattr(call.args[0], "table", None) is not None and call.args[0].table.name == "ai_search_index"
+        for row in call.args[1]
+    ]
+    assert len(rows) == 2
+    assert all(row["embedding_hash"] is None for row in rows)
+
+
+@pytest.mark.parametrize("mode", ["REPEATABLE READ", "SERIALIZABLE", "AUTOCOMMIT", "borrowed"])
+def test_orphan_cleanup_rejects_unsafe_transaction(mock_config: MagicMock, mode: str) -> None:
+    idx = _make_indexer(mock_config, dry_run=False)
+    idx.cleanup_orphans = True
+    session = MagicMock()
+    session.in_transaction.return_value = mode == "borrowed"
+    session.connection.return_value.get_isolation_level.return_value = (
+        "READ COMMITTED" if mode == "AUTOCOMMIT" else mode
+    )
+    session.connection.return_value.connection.dbapi_connection.autocommit = mode == "AUTOCOMMIT"
+
+    with pytest.raises(RuntimeError):
+        idx._cleanup_orphan_embeddings(session)
+    session.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("force_index", [False, True])
+def test_retry_of_failed_work_reuses_a_repaired_vector(mock_config: MagicMock, force_index: bool) -> None:
+    """A retry/later chunk must not let run-wide failure state erase an already repaired pointer."""
+    idx = Indexer(config=mock_config, dry_run=False, force_index=force_index)
+    record: IndexableRecord = {**_planned_record(ENTITY_ID, "root.note", "same-content"), "embedding_hash": "vector"}
+    idx._failed_embedding_hashes.add("vector")
+    repaired = {ENTITY_ID: {"root.note": StoredHashes("same-content", "vector")}}
+    session = MagicMock()
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value=repaired),
+        patch.object(idx, "_fetch_alive_ids", return_value={ENTITY_ID}),
+        patch.object(idx, "_existing_embedding_hashes", return_value={"vector"}),
+        patch(_API) as api,
+    ):
+        batches, _, _ = idx._revalidate_planned_writes([IndexBatch([record], [])], [], repaired, session)
+        idx._write_batches(batches, session)
+
+    api.assert_not_called()
+    assert _statements(session) == [("ai_search_index", [record])]

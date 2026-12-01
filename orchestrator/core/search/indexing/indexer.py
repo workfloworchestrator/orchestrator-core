@@ -259,12 +259,12 @@ class Indexer:
                     if progress:
                         progress.update(len(chunk))
 
-            self._cleanup_orphan_embeddings(session)
-
             if session is not None and not self.dry_run and self._dropped_entity_ids:
                 retry_processed, retry_identical = self._retry_dropped(session)
                 total_records_processed += retry_processed
                 total_identical_records += retry_identical
+
+            self._cleanup_orphan_embeddings(session)
 
         final_log_message = (
             f"processed {total_records_processed} records and skipped {total_identical_records} identical records."
@@ -277,17 +277,20 @@ class Indexer:
         return total_records_processed
 
     def _cleanup_orphan_embeddings(self, session: Session | None) -> None:
-        if session is None or not self.cleanup_orphans:
+        if session is None or self.dry_run or not self.cleanup_orphans:
             return
-        with session.begin():
+        with _maybe_begin(session, allow_borrow=False):
+            self._ensure_statement_fresh_isolation(session)
+            acquire_search_index_write_lock(session, self.config.entity_kind)
             deleted = self._delete_orphan_embeddings(session)
         self.logger.debug(f"Deleted {deleted} orphan embeddings.")
 
     def _delete_orphan_embeddings(self, session: Session) -> int:
         """Delete the embeddings of this run's entity type that no index row references.
 
-        Scoped to the entity type because a run only sees the index rows of its own type. A concurrent run's reused
-        orphan can be deleted here, the next run heals it by embedding the text again.
+        The caller holds this entity type's write lock. Chunks revalidate reused
+        vector existence under the same lock, because cleanup can delete a vector
+        between a chunk's unlocked planning and its lock acquisition.
 
         Returns:
             The number of embeddings deleted.
@@ -680,15 +683,23 @@ class Indexer:
         )
         stored = self._get_all_existing_hashes(entity_ids, session)
         alive = self._fetch_alive_ids(entity_ids, session)
+        missing_vectors = self._missing_embedding_hashes(batches, session)
 
         dropped_entity_ids: set[str] = set()
-        counts: dict[str, int] = {"overwritten_by_newer": 0, "entity_deleted": 0, "row_removed_since_planning": 0}
+        counts: dict[str, int] = {
+            "overwritten_by_newer": 0,
+            "entity_deleted": 0,
+            "row_removed_since_planning": 0,
+            "embedding_missing": 0,
+        }
         kept_batches: list[IndexBatch] = []
         for batch in batches:
             kept_batch: list[IndexableRecord] = []
             for record in batch.records:
                 record = self._without_failed_hash(record)
-                reason = self._stale_upsert_reason(record, alive, stored, baseline_hashes)
+                reason = self._stale_upsert_reason(record, alive, stored, baseline_hashes) or (
+                    "embedding_missing" if record["embedding_hash"] in missing_vectors else None
+                )
                 if reason is None:
                     kept_batch.append(record)
                 else:
@@ -715,6 +726,24 @@ class Indexer:
                 **counts,
             )
         return kept_batches, kept_deletes, sorted(dropped_entity_ids)
+
+    def _missing_embedding_hashes(self, batches: list[IndexBatch], session: Session) -> set[str]:
+        """Refresh reuse/failure state under the lock before validating effective pointers."""
+        generated = {vector["embedding_hash"] for batch in batches for vector in batch.embeddings}
+        referenced = {
+            record["embedding_hash"]
+            for batch in batches
+            for record in batch.records
+            if record["embedding_hash"] is not None
+        }
+        reused = referenced - generated
+        stored = self._existing_embedding_hashes(reused, session) if reused else set()
+        # Another writer (or an earlier run) may have a usable vector despite this
+        # run's failed refresh. Never let failure bookkeeping erase that repair.
+        self._failed_embedding_hashes.difference_update(stored)
+        missing = reused - stored - self._failed_embedding_hashes
+        self._handled_embedding_hashes.difference_update(missing)
+        return missing
 
     @staticmethod
     def _delete_was_cancelled(
