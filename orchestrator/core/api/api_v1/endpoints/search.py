@@ -20,6 +20,7 @@ from uuid import UUID
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.core.db import SearchQueryTable, get_async_session
@@ -61,12 +62,13 @@ def search_errors_to_http(failure_message: str, **log_context: Any) -> Iterator[
     """Raise the errors of running a search as HTTPExceptions, shared by every search endpoint.
 
     Invalid input is a 422, a request that names nothing to search a 400 and a missing saved query a 404, all keeping
-    their message; an HTTPException raised inside passes through, anything else is logged with `log_context` and
-    reported as a 500 with `failure_message`.
+    their message; an HTTPException and a database connection timeout pass through (the latter is answered as a 503 by
+    the app's exception handler), anything else is logged with `log_context` and reported as a 500 with
+    `failure_message`.
     """
     try:
         yield
-    except HTTPException:
+    except (HTTPException, SQLAlchemyTimeoutError):
         raise
     except InvalidSearchPageError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
@@ -202,6 +204,19 @@ async def search_resource_types(
     )
 
 
+@router.post("/schedules", response_model=SearchResultsSchema[SearchResult])
+async def search_schedules(
+    request: SearchRequest,
+    cursor: str | None = None,
+    include_columns: bool = True,
+    session: AsyncSession = Depends(get_async_session),
+) -> SearchResultsSchema[SearchResult]:
+    """Search the schedules made through the API or `load_schedules`."""
+    return await _perform_search_and_fetch(
+        session, EntityType.SCHEDULE, request, cursor, include_columns=include_columns
+    )
+
+
 class SearchExportEntity(str, Enum):
     """Entity path segments that support `POST /search/{entity}/export`."""
 
@@ -211,6 +226,7 @@ class SearchExportEntity(str, Enum):
     PROCESSES = "processes"
     PRODUCT_BLOCKS = "product_blocks"
     RESOURCE_TYPES = "resource_types"
+    SCHEDULES = "schedules"
 
 
 EXPORT_ENTITY_TYPES: dict[SearchExportEntity, EntityType] = {
@@ -220,6 +236,7 @@ EXPORT_ENTITY_TYPES: dict[SearchExportEntity, EntityType] = {
     SearchExportEntity.PROCESSES: EntityType.PROCESS,
     SearchExportEntity.PRODUCT_BLOCKS: EntityType.PRODUCT_BLOCK,
     SearchExportEntity.RESOURCE_TYPES: EntityType.RESOURCE_TYPE,
+    SearchExportEntity.SCHEDULES: EntityType.SCHEDULE,
 }
 
 

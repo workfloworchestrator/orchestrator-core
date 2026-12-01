@@ -23,14 +23,31 @@ from unittest import mock
 from uuid import uuid4
 
 import pytest
-from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, JobExecutionEvent
+from apscheduler.events import (
+    EVENT_JOB_EXECUTED,
+    EVENT_JOB_MISSED,
+    EVENT_JOB_SUBMITTED,
+    JobExecutionEvent,
+    JobSubmissionEvent,
+)
 from apscheduler.executors.pool import ThreadPoolExecutor
+from apscheduler.job import Job
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from structlog.testing import capture_logs
 
-from orchestrator.core.schedules.scheduler import job_defaults, log_missed_job
-from orchestrator.core.schedules.service import _add_scheduled_task, _update_scheduled_task
-from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobUpdate
+from orchestrator.core.schedules.scheduler import (
+    broadcast_executed_schedule,
+    get_scheduler_tasks,
+    index_submitted_schedule,
+    job_defaults,
+    log_missed_job,
+    scheduled_task_inputs,
+    scheduled_tasks_from_jobs,
+)
+from orchestrator.core.schedules.service import _add_scheduled_task, _delete_scheduled_task, _update_scheduled_task
+from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobDelete, APSchedulerJobUpdate
+from orchestrator.core.websocket import broadcast_schedule_update_to_websocket
 
 JOB_COUNT = 25
 # Roughly the time start_process takes; with one thread, JOB_COUNT jobs take ~2.5s, far beyond the 1s default grace.
@@ -45,6 +62,13 @@ def create_payload(**options) -> APSchedulerJobCreate:
         trigger_kwargs={"hours": 1},
         **options,
     )
+
+
+@pytest.fixture(autouse=True)
+def mock_submit_schedule_index() -> Iterator[mock.Mock]:
+    """Keep the search index out of these tests; schedule changes would otherwise reach for the database."""
+    with mock.patch("orchestrator.core.schedules.service.submit_schedule_index") as mock_submit:
+        yield mock_submit
 
 
 @pytest.fixture
@@ -98,6 +122,42 @@ def test_update_scheduled_task_modifies_only_set_job_options(options, expected):
     job.modify.assert_called_once_with(**expected)
 
 
+def test_add_scheduled_task_broadcasts_the_new_schedule(known_workflow, mock_submit_schedule_index):
+    scheduler_connection = mock.Mock()
+
+    with mock.patch("orchestrator.core.schedules.service.broadcast_relay") as relay:
+        _add_scheduled_task(create_payload(), scheduler_connection)
+
+    schedule_id = scheduler_connection.add_job.call_args.kwargs["id"]
+    relay.submit.assert_called_once_with(broadcast_schedule_update_to_websocket, schedule_id)
+    # Only queueing here means a failed broadcast cannot skip the index update.
+    mock_submit_schedule_index.assert_called_once_with(schedule_id)
+
+
+def test_update_scheduled_task_broadcasts_the_schedule():
+    schedule_id = uuid4()
+    scheduler_connection = mock.Mock(get_job=mock.Mock(return_value=mock.Mock()))
+
+    with mock.patch("orchestrator.core.schedules.service.broadcast_relay") as relay:
+        _update_scheduled_task(APSchedulerJobUpdate(schedule_id=schedule_id), scheduler_connection)
+
+    relay.submit.assert_called_once_with(broadcast_schedule_update_to_websocket, str(schedule_id))
+
+
+def test_delete_scheduled_task_broadcasts_the_schedule():
+    schedule_id = uuid4()
+    payload = APSchedulerJobDelete(workflow_id=uuid4(), schedule_id=schedule_id)
+    scheduler_connection = mock.Mock()
+
+    with (
+        mock.patch("orchestrator.core.schedules.service._delete_linker_entry"),
+        mock.patch("orchestrator.core.schedules.service.broadcast_relay") as relay,
+    ):
+        _delete_scheduled_task(payload, scheduler_connection)
+
+    relay.submit.assert_called_once_with(broadcast_schedule_update_to_websocket, str(schedule_id))
+
+
 def test_job_options_are_applied_to_the_apscheduler_job(known_workflow):
     scheduler_connection = BackgroundScheduler(job_defaults=job_defaults)
 
@@ -114,6 +174,72 @@ def test_job_options_are_applied_to_the_apscheduler_job(known_workflow):
     assert (default.misfire_grace_time, default.coalesce) == (1, True)
 
 
+def _create_schedule(scheduler_connection: mock.Mock) -> str:
+    _add_scheduled_task(create_payload(), scheduler_connection)
+    return scheduler_connection.add_job.call_args.kwargs["id"]
+
+
+def _update_schedule(scheduler_connection: mock.Mock) -> str:
+    schedule_id = uuid4()
+    _update_scheduled_task(APSchedulerJobUpdate(schedule_id=schedule_id, name="Renamed"), scheduler_connection)
+    return str(schedule_id)
+
+
+def _delete_schedule(scheduler_connection: mock.Mock) -> str:
+    schedule_id = uuid4()
+    with mock.patch("orchestrator.core.schedules.service._delete_linker_entry"):
+        _delete_scheduled_task(APSchedulerJobDelete(workflow_id=uuid4(), schedule_id=schedule_id), scheduler_connection)
+    return str(schedule_id)
+
+
+@pytest.mark.parametrize(
+    "change_schedule",
+    [
+        pytest.param(_create_schedule, id="create"),
+        pytest.param(_update_schedule, id="update"),
+        pytest.param(_delete_schedule, id="delete"),
+    ],
+)
+def test_schedule_changes_queue_a_search_index_update(known_workflow, mock_submit_schedule_index, change_schedule):
+    schedule_id = change_schedule(mock.Mock())
+
+    mock_submit_schedule_index.assert_called_once_with(schedule_id)
+
+
+@pytest.mark.parametrize(
+    ("trigger", "trigger_kwargs", "job_remains"),
+    [
+        pytest.param("interval", {"seconds": 1}, True, id="recurring-job-has-its-next-run-time"),
+        pytest.param("date", {}, False, id="job-without-further-runs-is-removed"),
+    ],
+)
+def test_schedule_is_indexed_after_the_scheduler_stored_the_outcome_of_a_run(trigger, trigger_kwargs, job_remains):
+    """index_submitted_schedule relies on the job store being up to date when APScheduler reports a submission."""
+    scheduler_connection = BackgroundScheduler()
+    scheduler_connection.add_listener(index_submitted_schedule, EVENT_JOB_SUBMITTED)
+    stored_jobs: list[Any] = []
+    indexed = threading.Event()
+
+    def record_stored_job(schedule_id: str) -> None:
+        stored_jobs.append(scheduler_connection.get_job(schedule_id))
+        indexed.set()
+
+    scheduled_at = datetime.now(timezone.utc)
+    with mock.patch("orchestrator.core.schedules.scheduler.submit_schedule_index", side_effect=record_stored_job):
+        scheduler_connection.add_job(
+            lambda: None, trigger, id="schedule-1", next_run_time=scheduled_at, misfire_grace_time=60, **trigger_kwargs
+        )
+        scheduler_connection.start()
+        try:
+            assert indexed.wait(timeout=10), "the schedule was not indexed"
+        finally:
+            scheduler_connection.shutdown()
+
+    (stored_job,) = stored_jobs[:1]
+    assert (stored_job is not None) == job_remains
+    assert not job_remains or stored_job.next_run_time > scheduled_at
+
+
 def test_log_missed_job_logs_an_error_with_the_event_data():
     run_time = datetime(2026, 10, 5, 11, tzinfo=timezone.utc)
 
@@ -128,6 +254,16 @@ def test_log_missed_job_logs_an_error_with_the_event_data():
             "scheduled_run_time": run_time,
         }
     ]
+
+
+def test_broadcast_executed_schedule_broadcasts_the_schedule_id():
+    schedule_id = "schedule-1"
+    event = JobSubmissionEvent(EVENT_JOB_SUBMITTED, schedule_id, "default", [datetime.now(timezone.utc)])
+
+    with mock.patch("orchestrator.core.schedules.scheduler.broadcast_relay") as relay:
+        broadcast_executed_schedule(event)
+
+    relay.submit.assert_called_once_with(broadcast_schedule_update_to_websocket, schedule_id)
 
 
 def run_simultaneous_jobs(threads: int, **options) -> tuple[list[str], list[str], list[MutableMapping[str, Any]]]:
@@ -195,3 +331,142 @@ def test_jobs_missed_with_default_grace_time_are_reported(known_workflow):
     assert missed, "with a single thread and the 1s default grace time some jobs should be missed"
     assert len(executed) + len(missed) == JOB_COUNT
     assert sorted(log["schedule_id"] for log in error_logs) == sorted(missed)
+
+
+# The jobs are built against a scheduler that is never started: Job only holds its reference.
+_SCHEDULER = BackgroundScheduler()
+
+
+def _noop(**_: Any) -> None:
+    """Stand-in for the scheduled callable. Job validates the job's kwargs against this signature."""
+
+
+def _job(id: str = "job-1", name: str = "Job", **kwargs: Any) -> Job:
+    """A job as it is read back from the store. Nothing here schedules a run, so none has a next run time."""
+    return Job(
+        _SCHEDULER,
+        id=id,
+        name=name,
+        func=_noop,
+        args=(),
+        trigger=IntervalTrigger(hours=1),
+        kwargs=kwargs,
+        next_run_time=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "job,expected",
+    [
+        pytest.param(_job(), (None, []), id="added-without-kwargs-by-the-decorator"),
+        pytest.param(_job(user_inputs={}), (None, []), id="not-a-list-of-inputs"),
+        pytest.param(
+            _job(user_inputs=[{"subscription_id": "abc"}, "not-a-dict", {"b": 2}]),
+            ("abc", [{"subscription_id": "abc"}, {"b": 2}]),
+            id="first-dict-entry-supplies-the-id-and-non-dicts-are-dropped",
+        ),
+        pytest.param(
+            _job(user_inputs=[{"subscription_id": ""}]),
+            (None, [{"subscription_id": ""}]),
+            id="empty-id",
+        ),
+    ],
+)
+def test_scheduled_task_inputs(job, expected):
+    assert scheduled_task_inputs(job) == expected
+
+
+def test_scheduled_tasks_from_jobs_populates_inputs():
+    mock_linker = mock.patch(
+        "orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids",
+        return_value=[SimpleNamespace(schedule_id="job-1", workflow_id=uuid4())],
+    )
+    job = _job(workflow_name="wf", user_inputs=[{"subscription_id": "abc"}])
+
+    with mock_linker:
+        (task,) = scheduled_tasks_from_jobs([job])
+
+    assert task.subscription_id == "abc"
+    assert task.form_inputs == [{"subscription_id": "abc"}]
+
+
+@mock.patch("orchestrator.core.schedules.scheduler.get_all_scheduler_tasks")
+@mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")
+def test_get_scheduler_tasks_only_builds_the_tasks_of_the_page(mock_linker, mock_all):
+    """Describing a task costs a query, so tasks are built after paging: the page plus the one deciding hasNextPage."""
+    mock_all.return_value = [_job_with_inputs(f"job-{index}", f"sub-{index}") for index in range(5)]
+    mock_linker.return_value = [SimpleNamespace(schedule_id=f"job-{index}", workflow_id=uuid4()) for index in range(5)]
+    get_subscription = mock.Mock(side_effect=lambda subscription_id: SimpleNamespace(description=subscription_id))
+
+    with mock.patch("orchestrator.core.schedules.scheduler.get_subscription", get_subscription):
+        tasks, total = get_scheduler_tasks(first=2, after=1)
+
+    assert total == 5
+    assert [(task.id, task.subscription_description) for task in tasks] == [
+        ("job-1", "sub-1"),
+        ("job-2", "sub-2"),
+        ("job-3", "sub-3"),
+    ]
+    assert [call.args for call in get_subscription.call_args_list] == [("sub-1",), ("sub-2",), ("sub-3",)]
+
+
+@mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")
+def test_scheduled_tasks_from_jobs_keeps_decorator_jobs_when_included(mock_linker):
+    mock_linker.return_value = [SimpleNamespace(schedule_id="job-1", workflow_id="wf-id")]
+    jobs = [_job_with_inputs("job-1"), _job_with_inputs("decorator")]
+
+    tasks = scheduled_tasks_from_jobs(jobs, include_decorator_scheduled_tasks=True)
+
+    assert [(task.id, task.workflow_id) for task in tasks] == [("job-1", "wf-id"), ("decorator", None)]
+
+
+def _job_with_inputs(job_id: str, subscription_id: str | None = None) -> Job:
+    user_inputs = [{"subscription_id": subscription_id}] if subscription_id else []
+    return _job(id=job_id, name=job_id.title(), workflow_name="wf", user_inputs=user_inputs)
+
+
+@mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")
+@mock.patch("orchestrator.core.schedules.scheduler.get_all_scheduler_tasks")
+def test_get_scheduler_tasks_returns_api_managed_tasks_with_their_inputs(mock_all, mock_linker):
+    """Decorator-only jobs are left out of both the page and the total, and the page keeps its linker workflow_id."""
+    workflow_ids = {job_id: uuid4() for job_id in ("job-1", "job-2", "job-3")}
+    mock_all.return_value = [
+        _job_with_inputs("job-1", "sub-1"),
+        _job_with_inputs("decorator-only"),
+        _job_with_inputs("job-2"),
+        _job_with_inputs("job-3", "sub-3"),
+    ]
+    mock_linker.return_value = [
+        SimpleNamespace(schedule_id=job_id, workflow_id=workflow_id) for job_id, workflow_id in workflow_ids.items()
+    ]
+
+    tasks, total = get_scheduler_tasks(first=2)
+
+    assert total == 3
+    assert [task.id for task in tasks] == ["job-1", "job-2", "job-3"]
+    assert [task.workflow_id for task in tasks] == [str(workflow_ids[job_id]) for job_id in ("job-1", "job-2", "job-3")]
+    assert [task.subscription_id for task in tasks] == ["sub-1", None, "sub-3"]
+
+
+@mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")
+@mock.patch("orchestrator.core.schedules.scheduler.get_all_scheduler_tasks")
+def test_get_scheduler_tasks_reads_the_linker_table_once(mock_all, mock_linker):
+    """The page is built from the linker rows already read, so a page fetch costs one query."""
+    mock_all.return_value = [_job_with_inputs("job-1"), _job_with_inputs("job-2")]
+    mock_linker.return_value = [SimpleNamespace(schedule_id="job-1", workflow_id=uuid4())]
+
+    get_scheduler_tasks()
+
+    mock_linker.assert_called_once()
+
+
+@mock.patch("orchestrator.core.schedules.scheduler.get_linker_entries_by_schedule_ids")
+@mock.patch("orchestrator.core.schedules.scheduler.get_all_scheduler_tasks")
+def test_get_scheduler_tasks_paginates_the_api_managed_tasks(mock_all, mock_linker):
+    mock_all.return_value = [_job_with_inputs(f"job-{index}") for index in range(5)]
+    mock_linker.return_value = [SimpleNamespace(schedule_id=f"job-{index}", workflow_id=uuid4()) for index in range(5)]
+
+    task_ids, total = get_scheduler_tasks(first=2, after=2)
+
+    assert total == 5
+    assert [task.id for task in task_ids] == ["job-2", "job-3", "job-4"]

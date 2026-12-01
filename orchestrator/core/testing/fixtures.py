@@ -40,7 +40,6 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -55,7 +54,7 @@ from urllib3_mock import Responses
 
 from orchestrator.core.app import OrchestratorCore
 from orchestrator.core.db import db, get_async_session, warn_db_uri_scheme, wrapped_db
-from orchestrator.core.db.database import ENGINE_ARGUMENTS, SESSION_ARGUMENTS, BaseModel, Database, SearchQuery
+from orchestrator.core.db.database import SESSION_ARGUMENTS, BaseModel, Database, SearchQuery, make_engine_arguments
 from orchestrator.core.settings import SecretPostgresDsn, app_settings
 from orchestrator.core.testing.services import ServiceURIs, patch_app_settings, provide_services
 from orchestrator.core.utils.json import json_dumps
@@ -128,20 +127,23 @@ def run_migrations(db_uri: str, alembic_cfg: Config | None = None) -> None:
 class JsonTestClient(TestClient):
     """Starlette test client that serializes ``json=`` with the orchestrator JSON encoder (UUIDs, datetimes, ...)."""
 
+    # Typed as Any: starlette's TestClient builds on httpx2 when installed and falls back to httpx, so neither
+    # library's types can be named here.
     def request(
         self,
         method: str,
-        url: httpx._types.URLTypes,
-        data: Any | None = None,
-        headers: dict[str, str] | None = None,
+        url: Any,
+        data: Any = None,
+        headers: Any = None,
         json: Any = None,
+        content: Any = None,
         **kwargs: Any,
-    ) -> httpx.Response:
+    ) -> Any:
         if json is None:
-            return super().request(method, url, data=data, headers=headers, **kwargs)
+            return super().request(method, url, content=content, data=data, headers=headers, **kwargs)
 
         json_headers = {**(headers or {}), "Content-Type": "application/json"}
-        return super().request(method, url, data=json_dumps(json).encode(), headers=json_headers, **kwargs)  # type: ignore[arg-type]
+        return super().request(method, url, content=json_dumps(json).encode(), headers=json_headers, **kwargs)
 
 
 @contextmanager
@@ -254,19 +256,19 @@ def alembic_config(db_uri: str) -> Config:
 @pytest.fixture(scope="session")
 def database(db_uri: str, alembic_config: Config) -> Iterator[None]:
     """Create the test database, run the migrations, and drop the database at the end of the session."""
-    wrapped_db.update(Database(db_uri))
+    wrapped_db.update(Database(db_uri, app_settings))
     url = make_url(db_uri)
     db_to_create = url.database
     engine = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with closing(engine.connect()) as conn:
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{db_to_create}";'))
+        conn.execute(text(f'DROP DATABASE IF EXISTS "{db_to_create}" WITH (FORCE);'))
         conn.execute(
             text(f'CREATE DATABASE "{db_to_create}" LOCALE_PROVIDER icu ICU_LOCALE "en-US" TEMPLATE template0;')
         )
 
     run_migrations(db_uri, alembic_config)
     test_database = _wrapped_database()
-    test_database.engine = create_engine(db_uri, **ENGINE_ARGUMENTS)
+    test_database.engine = create_engine(db_uri, **make_engine_arguments(app_settings))
 
     try:
         yield

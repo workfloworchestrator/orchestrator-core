@@ -468,38 +468,42 @@ class Indexer:
     def _price_fields(
         self, fields: list[tuple[str, ExtractedField]], max_ctx: int
     ) -> Iterator[tuple[str, ExtractedField, str | None, int | None]]:
-        """Yields `(entity_id, field, embedding_hash, tokens)` and drops fields that cannot be embedded.
+        """Yields `(entity_id, field, embedding_hash, tokens)` and drops fields that cannot be tokenized.
 
         `tokens` is None when no new vector is needed. A text joins `_handled_embedding_hashes` when its first field
-        is yielded, so a failed request is not retried later in the same run.
+        is yielded, so a failed request is not retried later in the same run. A field that exceeds the context window
+        is yielded without embedding hash, so it stays text-searchable.
         """
         for entity_id, field in fields:
             embedding_hash = self._embedding_hash(field) if field.value_type.is_embeddable(field.value) else None
             if embedding_hash is None or embedding_hash in self._handled_embedding_hashes:
                 yield entity_id, field, embedding_hash, None
             else:
-                item_tokens = self._count_tokens(field, max_ctx)
-                if item_tokens is not None:
+                item_tokens = self._count_tokens(field)
+                if item_tokens is None:
+                    pass
+                elif item_tokens > max_ctx:
+                    self.logger.warning(
+                        "Field exceeds context; indexing without embedding.",
+                        path=field.path,
+                        tokens=item_tokens,
+                        max_ctx=max_ctx,
+                    )
+                    yield entity_id, field, None, None
+                else:
                     self._handled_embedding_hashes.add(embedding_hash)
                     yield entity_id, field, embedding_hash, item_tokens
 
-    def _count_tokens(self, field: ExtractedField, max_ctx: int) -> int | None:
-        """The token count of the text of a field, or None when the field cannot be embedded and is skipped."""
+    def _count_tokens(self, field: ExtractedField) -> int | None:
+        """The token count of the text of a field, or None when tokenization fails and the field is skipped."""
         # Imported lazily because importing litellm is expensive (multiple seconds).
         from litellm.utils import encode
 
         try:
-            item_tokens = len(encode(model=self.embedding_model, text=self._prepare_text_for_embedding(field)))
+            return len(encode(model=self.embedding_model, text=self._prepare_text_for_embedding(field)))
         except Exception as e:
             self.logger.warning("Tokenization failed; skipping.", path=field.path, err=str(e))
             return None
-
-        if item_tokens > max_ctx:
-            self.logger.warning(
-                "Field exceeds context; skipping.", path=field.path, tokens=item_tokens, max_ctx=max_ctx
-            )
-            return None
-        return item_tokens
 
     def _flush_buffer(self, pending_texts: dict[str, str], records: list[IndexableRecord]) -> IndexBatch:
         """Embeds the buffered texts and combines them with the buffered records into one batch.
