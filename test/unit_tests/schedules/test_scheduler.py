@@ -42,7 +42,7 @@ from orchestrator.core.schedules.scheduler import (
     index_submitted_schedule,
     job_defaults,
     log_missed_job,
-    scheduled_task_inputs,
+    scheduled_task_kwargs,
     scheduled_tasks_from_jobs,
 )
 from orchestrator.core.schedules.service import _add_scheduled_task, _delete_scheduled_task, _update_scheduled_task
@@ -358,22 +358,22 @@ def _job(id: str = "job-1", name: str = "Job", **kwargs: Any) -> Job:
 @pytest.mark.parametrize(
     "job,expected",
     [
-        pytest.param(_job(), (None, []), id="added-without-kwargs-by-the-decorator"),
-        pytest.param(_job(user_inputs={}), (None, []), id="not-a-list-of-inputs"),
+        pytest.param(_job(), (None, None, []), id="added-without-kwargs-by-the-decorator"),
+        pytest.param(_job(user_inputs={}), (None, None, []), id="not-a-list-of-inputs"),
         pytest.param(
-            _job(user_inputs=[{"subscription_id": "abc"}, "not-a-dict", {"b": 2}]),
-            ("abc", [{"subscription_id": "abc"}, {"b": 2}]),
+            _job(workflow_name="wf", user_inputs=[{"subscription_id": "abc"}, "not-a-dict", {"b": 2}]),
+            ("abc", "wf", [{"subscription_id": "abc"}, {"b": 2}]),
             id="first-dict-entry-supplies-the-id-and-non-dicts-are-dropped",
         ),
         pytest.param(
-            _job(user_inputs=[{"subscription_id": ""}]),
-            (None, [{"subscription_id": ""}]),
+            _job(workflow_name="wf", user_inputs=[{"subscription_id": ""}]),
+            (None, "wf", [{"subscription_id": ""}]),
             id="empty-id",
         ),
     ],
 )
-def test_scheduled_task_inputs(job, expected):
-    assert scheduled_task_inputs(job) == expected
+def test_scheduled_task_kwargs(job, expected):
+    assert scheduled_task_kwargs(job) == expected
 
 
 def test_scheduled_tasks_from_jobs_populates_inputs():
@@ -386,6 +386,7 @@ def test_scheduled_tasks_from_jobs_populates_inputs():
     with mock_linker:
         (task,) = scheduled_tasks_from_jobs([job])
 
+    assert task.workflow_name == "wf"
     assert task.subscription_id == "abc"
     assert task.form_inputs == [{"subscription_id": "abc"}]
 
