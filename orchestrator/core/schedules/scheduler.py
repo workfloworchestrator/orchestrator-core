@@ -162,6 +162,7 @@ def get_scheduler(paused: bool = False) -> Generator[BackgroundScheduler, Any, N
 class ScheduledTask(BaseModel):
     id: str
     workflow_id: str | None = None
+    workflow_name: str | None = None
     name: str | None = None
     next_run_time: datetime | None = None
     trigger: str
@@ -170,7 +171,13 @@ class ScheduledTask(BaseModel):
     form_inputs: list[State] = Field(default_factory=list)
 
 
-SCHEDULED_TASK_NON_FILTERABLE_KEYS: set[str] = {"subscription_id", "subscription_description", "form_inputs"}
+SCHEDULED_TASK_NON_FILTERABLE_KEYS: set[str] = {
+    "subscription_id",
+    "subscription_description",
+    "form_inputs",
+    # Displayed only: the name lives in the job kwargs and API-managed jobs always have one.
+    "workflow_name",
+}
 scheduled_task_keys = set(ScheduledTask.model_fields.keys()) - SCHEDULED_TASK_NON_FILTERABLE_KEYS
 scheduled_task_filter_keys = sorted(scheduled_task_keys | {to_camel(key) for key in scheduled_task_keys})
 scheduled_task_sort_keys = scheduled_task_filter_keys
@@ -263,8 +270,8 @@ def _workflow_ids_by_job_id(jobs: list[Job]) -> dict[str, str]:
     }
 
 
-def scheduled_task_inputs(job: Job) -> tuple[str | None, list[State]]:
-    """Derive the subscription and form inputs a scheduled job will run with.
+def scheduled_task_kwargs(job: Job) -> tuple[str | None, str | None, list[State]]:
+    """Derive the workflow, subscription and form inputs a scheduled job will run with.
 
     The inputs live in the job's kwargs, under ``user_inputs``: the same list ``run_start_workflow_scheduler_task``
     posts as the workflow's form. Jobs added without kwargs (by the decorator) or with inputs of another shape have
@@ -274,14 +281,20 @@ def scheduled_task_inputs(job: Job) -> tuple[str | None, list[State]]:
         job: The APScheduler job, or any object exposing ``kwargs``.
 
     Returns:
-        The ``subscription_id`` of the first input when it is a non-empty string, and the input states.
+        - subscription_id: the ``subscription_id`` of the first input or None
+        - workflow_name: the ``workflow_name`` of the job or None for a job added by the decorator
+        - inputs: the input states, with everything that is not a dict dropped
     """
-    user_inputs = (getattr(job, "kwargs", None) or {}).get("user_inputs")
+    kwargs = getattr(job, "kwargs", None) or {}
+    workflow_name = kwargs.get("workflow_name")
+    user_inputs = kwargs.get("user_inputs")
     if not isinstance(user_inputs, list):
-        return None, []
+        return None, workflow_name, []
     inputs = [item for item in user_inputs if isinstance(item, dict)]
     subscription_id = inputs[0].get("subscription_id") if inputs else None
-    return (subscription_id if isinstance(subscription_id, str) and subscription_id else None), inputs
+    if not isinstance(subscription_id, str) or not subscription_id:
+        subscription_id = None
+    return subscription_id, workflow_name, inputs
 
 
 def _get_subscription_description(subscription_id: str | None) -> str | None:
@@ -315,10 +328,11 @@ def _scheduled_task_from_job(task: Job, workflow_id: str | None) -> ScheduledTas
     Returns:
         The task as the query reports it.
     """
-    subscription_id, form_inputs = scheduled_task_inputs(task)
+    subscription_id, workflow_name, form_inputs = scheduled_task_kwargs(task)
     return ScheduledTask(
         id=task.id,
         workflow_id=workflow_id,
+        workflow_name=workflow_name,
         name=task.name,
         next_run_time=task.next_run_time,
         trigger=str(task.trigger),
