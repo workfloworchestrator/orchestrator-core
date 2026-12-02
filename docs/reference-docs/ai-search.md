@@ -148,9 +148,10 @@ again.
 
 **Concurrent runs.** The batches of a chunk are built, embedding calls included, before the chunk is written.
 New vectors of the whole chunk are then inserted in one statement with `ON CONFLICT DO NOTHING`, sorted by hash, before
-the index rows. Every run locks shared rows in the same order, so two runs that overlap in a hash cannot deadlock,
-whatever the embedding batch size. The chunk transaction stays open until the chunk commits, so a run waiting on a
-hash is delayed until then, not aborted.
+the index rows. Sorting gives concurrent vector inserts a consistent order, whatever the embedding batch size. A run
+that needs a vector being inserted by another chunk waits until that chunk commits or rolls back. This ordering covers
+only vectors. Index-row deletes and upserts can still deadlock, causing PostgreSQL to abort one chunk transaction with
+SQLSTATE `40P01`.
 
 Indexing is triggered from four places:
 

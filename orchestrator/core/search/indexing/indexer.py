@@ -252,9 +252,10 @@ class Indexer:
     def _write_batches(self, batches: list[IndexBatch], session: Session | None) -> None:
         """Insert the new vectors of a chunk sorted by hash, then upsert the index rows of each batch.
 
-        Runs overlap, for example the hook of a finished process and `index all`. All of them insert their vectors
-        in hash order, so they lock shared rows in the same order and cannot deadlock. A run that waits for a hash
-        is delayed until the other chunk commits.
+        Concurrent runs, such as a process-exit hook and `index all`, can insert the same vectors. Sorting by hash
+        gives those inserts a consistent order. A run that needs a vector being inserted by another chunk waits until
+        that chunk commits or rolls back. This ordering covers only vectors. Index-row deletes and upserts can still
+        deadlock, causing PostgreSQL to abort one chunk transaction with SQLSTATE 40P01.
         """
         if self.dry_run:
             self._log_dry_run(batches)
