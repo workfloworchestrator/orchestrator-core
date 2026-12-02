@@ -174,7 +174,7 @@ def upgrade() -> None:
     for entity_type in ENTITY_TYPES:
         _create_hnsw_index(_new_index_name(entity_type), EMBEDDINGS_TABLE, f"entity_type = '{entity_type}'")
     op.drop_column(INDEX_TABLE, "embedding")
-    op.create_index(JOIN_INDEX, INDEX_TABLE, ["entity_type", "embedding_hash"])
+    op.create_index(JOIN_INDEX, INDEX_TABLE, ["entity_type", "embedding_hash", "entity_id", "path"])
 
 
 def downgrade() -> None:

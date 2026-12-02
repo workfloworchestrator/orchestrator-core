@@ -136,29 +136,43 @@ class SemanticRetriever(Retriever):
             select(AiSearchEmbedding.embedding_hash, distance.label("semantic_distance"))
             .where(
                 AiSearchEmbedding.entity_type == entity_type,
-                self._restrict_to_candidates(rows_with_text, candidate_query).correlate(AiSearchEmbedding).exists(),
+                self._restrict_to_candidates(rows_with_text, candidate_query)
+                .correlate(AiSearchEmbedding)
+                .limit(1)
+                .scalar_subquery()
+                .is_not(None),
             )
             .order_by(distance.asc())
             .limit(llm_settings.SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT)
             .subquery("semantic_texts")
         )
-        stmt = select(
-            AiSearchIndex.entity_id,
-            AiSearchIndex.entity_title,
-            AiSearchIndex.path,
-            AiSearchIndex.value,
-            nearest_texts.c.semantic_distance,
-        ).join_from(
-            AiSearchIndex,
-            nearest_texts,
-            and_(
-                AiSearchIndex.entity_type == entity_type,
-                AiSearchIndex.embedding_hash == nearest_texts.c.embedding_hash,
-            ),
+        matching_rows = (
+            self._restrict_to_candidates(
+                select(
+                    AiSearchIndex.entity_id, AiSearchIndex.entity_title, AiSearchIndex.path, AiSearchIndex.value
+                ).where(
+                    AiSearchIndex.entity_type == entity_type,
+                    AiSearchIndex.embedding_hash == nearest_texts.c.embedding_hash,
+                ),
+                candidate_query,
+            )
+            .order_by(AiSearchIndex.entity_id.asc(), AiSearchIndex.path.asc())
+            .limit(self.candidates_limit)
+            .correlate(nearest_texts)
+            .lateral("matching_rows")
         )
         return (
-            self._restrict_to_candidates(stmt, candidate_query)
-            .order_by(nearest_texts.c.semantic_distance.asc(), AiSearchIndex.entity_id.asc(), AiSearchIndex.path.asc())
+            select(
+                matching_rows.c.entity_id,
+                matching_rows.c.entity_title,
+                matching_rows.c.path,
+                matching_rows.c.value,
+                nearest_texts.c.semantic_distance,
+            )
+            .select_from(nearest_texts.join(matching_rows, literal(True)))
+            .order_by(
+                nearest_texts.c.semantic_distance.asc(), matching_rows.c.entity_id.asc(), matching_rows.c.path.asc()
+            )
             .limit(self.candidates_limit)
         )
 

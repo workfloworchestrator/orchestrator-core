@@ -18,7 +18,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import aliased
 
 from orchestrator.core.db import db
@@ -147,6 +147,47 @@ def test_bounded_and_exhaustive_plans_agree(indexed_vectors):
     exhaustive = SemanticRetriever(_basis_vector(0), None, candidates_limit=None)
 
     assert _run(bounded, query) == _run(exhaustive, query) == [str(i) for i in indexed_vectors]
+
+
+def test_shared_text_expansion_reads_a_bounded_number_of_rows(monkeypatch):
+    """A shared vector must not require sorting all of its referencing index rows."""
+    monkeypatch.setattr(llm_settings, "SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT", 1)
+    first = UUID(int=1)
+    _add_row(first, "subscription.description", "shared", "shared", _basis_vector(0))
+    db.session.flush()
+    db.session.execute(
+        text(
+            """INSERT INTO ai_search_index
+               (entity_type, entity_id, entity_title, path, value, value_type, content_hash, embedding_hash)
+               SELECT 'SUBSCRIPTION', md5(n::text)::uuid, 'shared', path, value, value_type, content_hash, embedding_hash
+               FROM ai_search_index CROSS JOIN generate_series(1, 10000) AS n
+               WHERE entity_id = :entity_id"""
+        ),
+        {"entity_id": first},
+    )
+    db.session.execute(text("ANALYZE ai_search_index"))
+    retriever = SemanticRetriever(_basis_vector(0), None, EntityType.SUBSCRIPTION, candidates_limit=10)
+    stmt = retriever.apply(build_candidate_query(_semantic_query()))
+    plans = []
+    connection = db.session.connection()
+
+    def explain(_conn, cursor, statement, parameters, _context, _executemany):
+        cursor.execute(f"EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) {statement}", parameters)
+        plans.append(cursor.fetchone()[0][0]["Plan"])
+
+    event.listen(connection, "before_cursor_execute", explain)
+    try:
+        rows = connection.execute(stmt).all()
+    finally:
+        event.remove(connection, "before_cursor_execute", explain)
+
+    assert len(rows) == 10
+    reads = sum(
+        node["Actual Rows"] * node["Actual Loops"]
+        for node in plan_nodes(plans[0])
+        if node.get("Relation Name") == "ai_search_index"
+    )
+    assert reads < 100, f"shared text expansion read {reads} index rows"
 
 
 def test_filtered_candidate_query_uses_bounded_plan(indexed_vectors):
