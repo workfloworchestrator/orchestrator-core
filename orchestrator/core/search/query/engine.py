@@ -90,8 +90,9 @@ async def _execute_search(
     Returns:
         SearchResponse with results and embedding (for internal use).
     """
-    # An id scope alone is a criterion: it returns those entities.
-    if not query.query_text and not query.filters and entity_ids is None and query.entity_ids is None:
+    # The query's own `entity_ids` (the MCP tools) are a criterion on their own: they return those entities. The
+    # server-side `entity_ids` argument (GraphQL `entityIds` and relation fields) only narrows a search, as it always did.
+    if not query.query_text and not query.filters and query.entity_ids is None:
         logger.warning("No search criteria provided (query_text, filters or entity_ids).")
         return SearchResponse(results=[], metadata=SearchMetadata.empty())
 

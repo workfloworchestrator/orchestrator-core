@@ -220,18 +220,10 @@ def _id_scopes(stmt: Select) -> list[list[UUID]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query_ids,scope_ids",
-    [
-        pytest.param(_IDS, None, id="saved-with-the-query"),
-        pytest.param(None, _IDS, id="server-scope"),
-    ],
-)
-async def test_execute_search_entity_ids_alone_are_a_criterion(
-    query_ids: list[UUID] | None, scope_ids: list[UUID] | None
-):
-    """Ids without text or filters run the search instead of returning the empty no-criteria response."""
-    query = SelectQuery(entity_type=EntityType.PROCESS, entity_ids=query_ids)
+@pytest.mark.parametrize("scope_ids", [pytest.param(None, id="unscoped"), pytest.param(_OTHER_IDS, id="server-scope")])
+async def test_execute_search_query_entity_ids_alone_are_a_criterion(scope_ids: list[UUID] | None):
+    """The query's own ids (the MCP tools) run the search instead of returning the empty no-criteria response."""
+    query = SelectQuery(entity_type=EntityType.PROCESS, entity_ids=_IDS)
 
     with (
         patch("orchestrator.core.search.query.engine.build_candidate_query", side_effect=_SearchedError) as mock_build,
@@ -240,6 +232,18 @@ async def test_execute_search_entity_ids_alone_are_a_criterion(
         await execute_search(query, db_session=MagicMock(), entity_ids=scope_ids)
 
     mock_build.assert_called_once_with(query, scope_ids)
+
+
+@pytest.mark.asyncio
+async def test_execute_search_server_scope_alone_is_not_a_criterion():
+    """GraphQL's `entityIds` and a relation field's ids only narrow a search: without text or filters it returns nothing."""
+    query = SelectQuery(entity_type=EntityType.PROCESS)
+
+    with patch("orchestrator.core.search.query.engine.build_candidate_query") as mock_build:
+        response = await execute_search(query, db_session=MagicMock(), entity_ids=_IDS)
+
+    assert response.results == []
+    mock_build.assert_not_called()
 
 
 @pytest.mark.asyncio
