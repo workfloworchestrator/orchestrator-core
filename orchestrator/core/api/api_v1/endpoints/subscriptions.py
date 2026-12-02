@@ -370,20 +370,15 @@ async def _bulk_set_note(
     return await start_workflows(lambda w: w.name == MODIFY_NOTE, MODIFY_NOTE, pages=[{"note": note or ""}])
 
 
-async def _update_subscriptions(subscription_ids: list[UUID], session: AsyncSession, **values: Any) -> None:
-    """Set `values` on the subscriptions in a single committed update."""
-    stmt = update(SubscriptionTable).where(SubscriptionTable.subscription_id.in_(subscription_ids)).values(**values)
-    await session.execute(stmt)
-    await session.commit()
-
-
 async def _bulk_set_in_sync(
     subscriptions: dict[UUID, SubscriptionTable], session: AsyncSession
 ) -> list[SubscriptionBulkItemResult]:
     failed = await _failed_processes_by_subscription(list(subscriptions), session)
     to_sync = [sid for sid, sub in subscriptions.items() if not sub.insync and sid not in failed]
     if to_sync:
-        await _update_subscriptions(to_sync, session, insync=True)
+        stmt = update(SubscriptionTable).where(SubscriptionTable.subscription_id.in_(to_sync)).values(insync=True)
+        await session.execute(stmt)
+        await session.commit()
         await _refresh_subscriptions(to_sync)
 
     return [
@@ -406,11 +401,15 @@ async def bulk_subscription_action(
 ) -> SubscriptionBulkResultSchema:
     """Apply one action to many subscriptions.
 
-    The whole request is rejected when a subscription is unknown (404). `set_in_sync` skips subscriptions that still
-    have failed processes and reports them per item. `note` starts the `modify_note` workflow, `validate` and
-    `reconcile` start every validate/reconcile workflow of the product of each subscription; a product without such a
-    workflow, an unauthorized user or a failing start is reported per item. The ids of the started processes are
-    returned per subscription.
+    The whole request is rejected when a subscription is unknown (404). Per action:
+
+    - `set_in_sync`: skips subscriptions that still have failed processes and reports them per item.
+    - `note`: starts the `modify_note` workflow.
+    - `validate`: starts every validate workflow of the product of each subscription.
+    - `reconcile`: starts every reconcile workflow of the product of each subscription.
+
+    A product without such a workflow, an unauthorized user or a failing start is reported per item. The ids of the
+    started processes are returned per subscription.
     """
     subscriptions = await _actionable_subscriptions(data.subscription_ids)
 
