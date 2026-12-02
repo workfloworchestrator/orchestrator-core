@@ -83,6 +83,7 @@ class StoredHashes(NamedTuple):
 
     content_hash: str
     embedding_hash: str | None
+    embedding_rejection_hash: str | None = None
 
 
 @contextmanager
@@ -656,7 +657,7 @@ class Indexer:
         if current is None and baseline is not None:
             # Its index row was removed since planning; do not resurrect it.
             return "row_removed_since_planning"
-        planned = StoredHashes(record["content_hash"], record["embedding_hash"])
+        planned = StoredHashes(record["content_hash"], record["embedding_hash"], record.get("embedding_rejection_hash"))
         if current is not None and current not in (planned, baseline):
             # Include the pointer: a newer same-content embedding repair must
             # not be cleared by an older failed embedding attempt.
@@ -839,6 +840,9 @@ class Indexer:
         if stored_embedding_hashes is None or not field.value_type.is_embeddable(field.value):
             return False
         current = self._embedding_hash(field)
+        if current not in stored_embedding_hashes and stored.embedding_rejection_hash is not None:
+            if stored.embedding_rejection_hash == self._rejection_hash(field, self._get_max_tokens()):
+                return False
         return stored.embedding_hash != current or current not in stored_embedding_hashes
 
     def _execute_batched_deletes(self, paths_to_delete: list[tuple[str, Ltree]], session: Session) -> None:
@@ -860,7 +864,11 @@ class Indexer:
 
         results = session.execute(
             select(
-                AiSearchIndex.entity_id, AiSearchIndex.path, AiSearchIndex.content_hash, AiSearchIndex.embedding_hash
+                AiSearchIndex.entity_id,
+                AiSearchIndex.path,
+                AiSearchIndex.content_hash,
+                AiSearchIndex.embedding_hash,
+                AiSearchIndex.embedding_rejection_hash,
             ).where(
                 AiSearchIndex.entity_id.in_(entity_ids),
                 # Keep the scan scoped to this indexer's entity type: rows of other types
@@ -870,13 +878,16 @@ class Indexer:
         ).all()
 
         hashes_by_entity: dict[str, dict[str, StoredHashes]] = {eid: {} for eid in entity_ids}
-        for entity_id, path, content_hash, embedding_hash in results:
-            hashes_by_entity[str(entity_id)][str(path)] = StoredHashes(content_hash, embedding_hash)
+        for entity_id, path, content_hash, embedding_hash, rejection_hash in results:
+            hashes_by_entity[str(entity_id)][str(path)] = StoredHashes(content_hash, embedding_hash, rejection_hash)
         return hashes_by_entity
 
     def _embedding_hash(self, field: ExtractedField) -> str:
         """The hash that identifies the vector of an embeddable field."""
         return compute_embedding_hash(self.embedding_model, self._prepare_text_for_embedding(field))
+
+    def _rejection_hash(self, field: ExtractedField, max_ctx: int) -> str:
+        return hashlib.sha256(f"{self._embedding_hash(field)}:{max_ctx}".encode()).hexdigest()
 
     def _existing_embedding_hashes(self, hashes: set[str], session: Session) -> set[str]:
         """The subset of `hashes` that has a stored vector for this entity type."""
@@ -915,7 +926,10 @@ class Indexer:
 
         for entity_id, field, embedding_hash, item_tokens in self._price_fields(fields, max_ctx):
             if item_tokens is None:
-                records.append(self._make_indexable_record(field, entity_id, embedding_hash))
+                record = self._make_indexable_record(field, entity_id, embedding_hash)
+                if embedding_hash is None and field.value_type.is_embeddable(field.value):
+                    record["embedding_rejection_hash"] = self._rejection_hash(field, max_ctx)
+                records.append(record)
             else:
                 if pending_texts and (
                     current_tokens + item_tokens > token_budget
@@ -1045,6 +1059,7 @@ class Indexer:
             value_type=field.value_type,
             content_hash=self._compute_content_hash(field.path, field.value, field.value_type, entity_title),
             embedding_hash=embedding_hash,
+            embedding_rejection_hash=None,
         )
 
     @staticmethod
@@ -1059,6 +1074,7 @@ class Indexer:
                 AiSearchIndex.value_type: stmt.excluded.value_type,
                 AiSearchIndex.content_hash: stmt.excluded.content_hash,
                 AiSearchIndex.embedding_hash: stmt.excluded.embedding_hash,
+                AiSearchIndex.embedding_rejection_hash: stmt.excluded.embedding_rejection_hash,
             },
         )
 

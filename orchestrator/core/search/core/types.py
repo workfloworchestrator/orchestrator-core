@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum, IntEnum
-from typing import Annotated, Any, Literal, NamedTuple, TypeAlias, TypedDict, get_args, get_origin
+from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypeAlias, TypedDict, get_args, get_origin
 from uuid import UUID
 
 from sqlalchemy.orm.attributes import InstrumentedAttribute
@@ -356,6 +356,7 @@ class IndexableRecord(TypedDict):
     value_type: Any
     content_hash: str
     embedding_hash: str | None
+    embedding_rejection_hash: NotRequired[str | None]
 
 
 class EmbeddingRecord(TypedDict):

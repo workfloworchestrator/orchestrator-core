@@ -512,6 +512,32 @@ def test_failed_batch_retried(embedding_api):
 
 
 @pytest.mark.usefixtures("api_enabled")
+@pytest.mark.parametrize("change", ["unchanged", "context", "model", "force"])
+def test_oversized_field_is_reconsidered_only_when_needed(embedding_api, change):
+    fields = [ExtractedField(path="description", value="oversized", value_type=FieldType.STRING)]
+    with patch("litellm.utils.encode", return_value=[1] * 200) as encode:
+        with patch("litellm.utils.get_max_tokens", return_value=100):
+            assert _index(fields, entity_ids=ENTITY_UUIDS[:1]) == 1
+            assert _index_rows()[0].embedding_hash is None
+            encode.reset_mock()
+            if change == "unchanged":
+                assert _index(fields, entity_ids=ENTITY_UUIDS[:1]) == 0
+                encode.assert_not_called()
+            elif change == "force":
+                assert _index(fields, entity_ids=ENTITY_UUIDS[:1], force_index=True) == 1
+                assert encode.called
+            elif change == "model":
+                with patch.object(llm_settings, "EMBEDDING_MODEL", "another/embedding-model"):
+                    assert _index(fields, entity_ids=ENTITY_UUIDS[:1]) == 1
+                assert encode.called
+        if change == "context":
+            with patch("litellm.utils.get_max_tokens", return_value=300):
+                assert _index(fields, entity_ids=ENTITY_UUIDS[:1]) == 1
+            assert encode.called
+            assert _index_rows()[0].embedding_hash is not None
+
+
+@pytest.mark.usefixtures("api_enabled")
 def test_vector_deleted_outside_indexer_protocol_is_embedded_on_the_next_run(embedding_api):
     """Manual deletion bypassing the write-lock protocol is repaired by the next run."""
     _index(_TEXT_FIELDS, title="Old title")

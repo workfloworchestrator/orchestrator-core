@@ -878,9 +878,11 @@ class AiSearchIndex(BaseModel):
     # SHA-256
     content_hash = mapped_column(String(64), nullable=False, index=True)
 
-    # No foreign key to ai_search_embeddings: rows keep their hash when embedding failed, and the retry finds
-    # them by the missing embeddings row.
+    # Failed embeddings leave embedding_hash NULL so a later enabled run can retry them.
+    # Vector existence is checked under the entity-type write lock, without a foreign key.
     embedding_hash = mapped_column(String(64), nullable=True)
+    # A model- and context-specific fingerprint distinguishes oversized text from a retryable failure.
+    embedding_rejection_hash = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         PrimaryKeyConstraint("entity_id", "path", name="pk_ai_search_index"),

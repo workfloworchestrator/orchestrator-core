@@ -650,9 +650,9 @@ _ENTITY_ID_1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 _ENTITY_ID_2 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 _HASH_DB_ROWS = [
-    (_ENTITY_ID_1, "root.name", "hash_name_1", "emb_name_1"),
-    (_ENTITY_ID_1, "root.status", "hash_status_1", None),
-    (_ENTITY_ID_2, "root.name", "hash_name_2", "emb_name_2"),
+    (_ENTITY_ID_1, "root.name", "hash_name_1", "emb_name_1", None),
+    (_ENTITY_ID_1, "root.status", "hash_status_1", None, None),
+    (_ENTITY_ID_2, "root.name", "hash_name_2", "emb_name_2", None),
 ]
 
 
@@ -686,7 +686,7 @@ def test_get_all_existing_hashes_path_values_are_stringified(indexer: Indexer) -
     ltree_path = Ltree("root.description")
 
     mock_session.execute.return_value.all.return_value = [
-        (ENTITY_ID, ltree_path, "hash123", "emb123"),
+        (ENTITY_ID, ltree_path, "hash123", "emb123", None),
     ]
 
     result = indexer._get_all_existing_hashes([ENTITY_ID], mock_session)
@@ -1430,7 +1430,7 @@ def _revalidate(indexer: Indexer, records, deletes, baseline, t1_rows, alive_ids
     """
     session = MagicMock()
     hashes_result = MagicMock()
-    hashes_result.all.return_value = [(*row, None) for row in t1_rows]
+    hashes_result.all.return_value = [(*row, None, None) for row in t1_rows]
     session.execute.return_value = hashes_result
     with patch.object(Indexer, "_fetch_alive_ids", return_value=set(alive_ids)):
         kept_batches, kept_deletes, dropped_ids = indexer._revalidate_planned_writes(
@@ -1458,7 +1458,7 @@ def _write_session(hash_rows: Sequence[tuple[str, str, str]] = (), alive_ids: li
         text_ = str(stmt).lstrip().upper()
         result = MagicMock()
         if text_.startswith("SELECT") and "CONTENT_HASH" in text_:
-            result.all.return_value = [(*row, None) for row in hash_rows]
+            result.all.return_value = [(*row, None, None) for row in hash_rows]
         elif text_.startswith("SELECT"):
             result.all.return_value = [(a,) for a in alive_ids]
         return result
@@ -2406,6 +2406,25 @@ def test_stale_failed_embedding_does_not_clear_newer_repaired_hash(mock_config: 
         batches, _, dropped = idx._revalidate_planned_writes([IndexBatch([record], [])], [], baseline, MagicMock())
 
     assert [row for batch in batches for row in batch.records] == []
+    assert dropped == [ENTITY_ID]
+
+
+def test_stale_rejection_does_not_overwrite_newer_rejection(mock_config: MagicMock) -> None:
+    idx = _make_indexer(mock_config, dry_run=False)
+    record: IndexableRecord = {
+        **_planned_record(ENTITY_ID, "root.note", "same-content"),
+        "embedding_hash": None,
+        "embedding_rejection_hash": "older",
+    }
+    baseline = {ENTITY_ID: {"root.note": StoredHashes("same-content", None)}}
+    newer = {ENTITY_ID: {"root.note": StoredHashes("same-content", None, "newer")}}
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value=newer),
+        patch.object(idx, "_fetch_alive_ids", return_value={ENTITY_ID}),
+    ):
+        batches, _, dropped = idx._revalidate_planned_writes([IndexBatch([record], [])], [], baseline, MagicMock())
+
+    assert not batches
     assert dropped == [ENTITY_ID]
 
 
