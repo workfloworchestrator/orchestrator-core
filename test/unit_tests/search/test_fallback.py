@@ -14,6 +14,7 @@
 """Unit tests for the empty-result broadening waterfall (``execute_search_with_fallback``)."""
 
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import UUID
 
 import pytest
 
@@ -110,3 +111,41 @@ async def test_broadening_runs_up_to_two_passes():
     # A fallback pass changes the filters only: same retriever, and the query text is not embedded again.
     assert all(call.args[0].retriever == RetrieverType.FUZZY for call in fallback_passes)
     assert all(call.kwargs["query_embedding"] == _EMBEDDING for call in fallback_passes)
+
+
+_ENTITY_IDS = [UUID("7f0e0b5c-2a3e-4b6a-9a59-1c3c6e9e4a01"), UUID("0d9b1d2e-8f4c-4c1a-b2a7-5e6f7a8b9c02")]
+
+
+async def test_entity_ids_scope_the_exact_and_every_broadening_pass():
+    with _patch(_resp(0), _resp(0), _resp(0)) as m:
+        _resp_out, query, fb = await execute_search_with_fallback(query_text="node", entity_ids=_ENTITY_IDS, **_BASE)
+    assert fb is False
+    assert m.await_count == 3  # exact + 2 broadening passes, none may leave the scope
+    assert all(call.args[0].entity_ids == _ENTITY_IDS for call in m.await_args_list)
+    assert query.entity_ids == _ENTITY_IDS
+
+
+async def test_broadened_query_keeps_the_entity_ids_scope():
+    with _patch(_resp(0), _resp(2)) as m:
+        _resp_out, query, fb = await execute_search_with_fallback(query_text="node", entity_ids=_ENTITY_IDS, **_BASE)
+    assert fb is True
+    assert m.await_count == 2
+    assert query.filters == _HIGH_SIGNAL_ONLY
+    assert query.entity_ids == _ENTITY_IDS  # the query saved for export keeps the scope
+
+
+async def test_entity_ids_alone_run_one_pass():
+    with _patch(_resp(2)) as m:
+        resp, query, fb = await execute_search_with_fallback(
+            query_text=None, entity_ids=_ENTITY_IDS, **{**_BASE, "filters": None}
+        )
+    assert fb is False
+    assert len(resp.results) == 2
+    assert m.await_count == 1
+    assert query.entity_ids == _ENTITY_IDS
+
+
+async def test_without_entity_ids_the_query_is_not_scoped():
+    with _patch(_resp(1)) as m:
+        await execute_search_with_fallback(query_text="node", **_BASE)
+    assert m.await_args.args[0].entity_ids is None

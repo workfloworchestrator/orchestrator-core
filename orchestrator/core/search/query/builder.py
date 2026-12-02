@@ -76,8 +76,10 @@ def build_candidate_query(query: Query, entity_ids: Sequence[UUID] | None = None
 
     Args:
         query: Any query type (SelectQuery, CountQuery, AggregateQuery) containing entity type and optional filters.
+            Its own `entity_ids`, when set, also restrict the candidates; they are saved with the query.
         entity_ids: When given, only these entities are candidates. Set by the server (e.g. the related
-            subscriptions of a relation field), never by the client, so it is not part of the query itself.
+            subscriptions of a relation field), so it is not part of the query itself. When both scopes are given,
+            only entities in both are candidates.
 
     Returns:
         Select: The SQLAlchemy `Select` object representing the query.
@@ -91,6 +93,9 @@ def build_candidate_query(query: Query, entity_ids: Sequence[UUID] | None = None
 
     if entity_ids is not None:
         stmt = stmt.where(AiSearchIndex.entity_id.in_(entity_ids))
+
+    if query.entity_ids is not None:
+        stmt = stmt.where(AiSearchIndex.entity_id.in_(query.entity_ids))
 
     if query.filters is not None:
         entity_id_col = AiSearchIndex.entity_id

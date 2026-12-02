@@ -90,8 +90,9 @@ async def _execute_search(
     Returns:
         SearchResponse with results and embedding (for internal use).
     """
-    if not query.query_text and not query.filters:
-        logger.warning("No search criteria provided (query_text or filters).")
+    # An id scope alone is a criterion: it returns those entities.
+    if not query.query_text and not query.filters and entity_ids is None and query.entity_ids is None:
+        logger.warning("No search criteria provided (query_text, filters or entity_ids).")
         return SearchResponse(results=[], metadata=SearchMetadata.empty())
 
     candidate_query = build_candidate_query(query, entity_ids)

@@ -372,6 +372,7 @@ async def resolve_search_query_export(
         export_query = ExportQuery(
             entity_type=query_state.query.entity_type,
             filters=query_state.query.filters,
+            entity_ids=query_state.query.entity_ids,
             query_text=query_state.query.query_text,
         )
 

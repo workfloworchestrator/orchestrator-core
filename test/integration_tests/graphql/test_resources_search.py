@@ -323,6 +323,17 @@ def test_search_entity_ids_restricts_hits(test_client_graphql, indexed_subscript
     assert sorted(edge_ids) == wanted
 
 
+def test_search_entity_ids_alone_return_those_entities(test_client_graphql, indexed_subscription_ids):
+    """Ids are a search criterion on their own: without query text or filters they return exactly those entities."""
+    wanted = indexed_subscription_ids[:2]
+
+    result = _post(test_client_graphql, SUBSCRIPTIONS_SEARCH_QUERY, search={"entityIds": wanted})
+
+    assert "errors" not in result
+    edge_ids = [edge["node"]["subscriptionId"] for edge in result["data"]["subscriptions"]["searchEdges"]]
+    assert edge_ids == wanted
+
+
 def test_without_search_the_search_fields_are_empty(test_client_graphql, indexed_subscription_ids):
     result = _post(test_client_graphql, SUBSCRIPTIONS_SEARCH_QUERY, first=2)
 
