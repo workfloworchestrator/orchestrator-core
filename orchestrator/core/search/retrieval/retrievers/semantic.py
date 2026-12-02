@@ -126,6 +126,11 @@ class SemanticRetriever(Retriever):
         # A literal, so the planner can prove the predicate of that type's partial HNSW index.
         entity_type = literal(self.entity_type.value, literal_execute=True)  # type: ignore[union-attr]
         distance = AiSearchEmbedding.embedding.l2_distance(self.vector_query)
+        if not all(
+            criterion.compare(AiSearchIndex.entity_type == self.entity_type.value)  # type: ignore[union-attr]
+            for criterion in candidate_query._where_criteria
+        ):
+            return self._filtered_candidate_window(candidate_query, entity_type, distance)
         rows_with_text = select(AiSearchIndex.entity_id).where(
             AiSearchIndex.entity_type == AiSearchEmbedding.entity_type,
             AiSearchIndex.embedding_hash == AiSearchEmbedding.embedding_hash,
@@ -144,7 +149,8 @@ class SemanticRetriever(Retriever):
             )
             .order_by(distance.asc())
             .limit(llm_settings.SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT)
-            .subquery("semantic_texts")
+            .cte("semantic_texts")
+            .prefix_with("MATERIALIZED")
         )
         matching_rows = (
             self._restrict_to_candidates(
@@ -173,6 +179,41 @@ class SemanticRetriever(Retriever):
             .order_by(
                 nearest_texts.c.semantic_distance.asc(), matching_rows.c.entity_id.asc(), matching_rows.c.path.asc()
             )
+            .limit(self.candidates_limit)
+        )
+
+    def _filtered_candidate_window(
+        self, candidate_query: Select, entity_type: ColumnElement, distance: ColumnElement
+    ) -> Select:
+        """Drive filtered searches from eligible entities, not the global approximate vector scan."""
+        candidates = candidate_query.subquery("eligible_entities")
+        rows = (
+            select(
+                AiSearchIndex.entity_id,
+                AiSearchIndex.entity_title,
+                AiSearchIndex.path,
+                AiSearchIndex.value,
+                AiSearchIndex.embedding_hash,
+            )
+            .join(candidates, candidates.c.entity_id == AiSearchIndex.entity_id)
+            .where(AiSearchIndex.entity_type == entity_type, AiSearchIndex.embedding_hash.is_not(None))
+            .cte("eligible_rows")
+            .prefix_with("MATERIALIZED")
+        )
+        hashes = select(rows.c.embedding_hash).distinct().subquery("eligible_hashes")
+        texts = (
+            select(AiSearchEmbedding.embedding_hash, distance.label("semantic_distance"))
+            .join(hashes, hashes.c.embedding_hash == AiSearchEmbedding.embedding_hash)
+            .where(AiSearchEmbedding.entity_type == entity_type)
+            .order_by(distance.asc())
+            .limit(llm_settings.SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT)
+            .cte("semantic_texts")
+            .prefix_with("MATERIALIZED")
+        )
+        return (
+            select(rows.c.entity_id, rows.c.entity_title, rows.c.path, rows.c.value, texts.c.semantic_distance)
+            .join(texts, texts.c.embedding_hash == rows.c.embedding_hash)
+            .order_by(texts.c.semantic_distance.asc(), rows.c.entity_id.asc(), rows.c.path.asc())
             .limit(self.candidates_limit)
         )
 

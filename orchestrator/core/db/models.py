@@ -886,7 +886,7 @@ class AiSearchIndex(BaseModel):
 
     __table_args__ = (
         PrimaryKeyConstraint("entity_id", "path", name="pk_ai_search_index"),
-        Index("ix_ai_search_index_entity_type_embedding_hash", "entity_type", "embedding_hash", "entity_id", "path"),
+        Index("ix_ai_search_index_entity_type_embedding_hash", "entity_type", "embedding_hash", "entity_id"),
     )
 
 

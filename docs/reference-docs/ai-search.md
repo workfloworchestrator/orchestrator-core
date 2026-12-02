@@ -452,6 +452,7 @@ one row.
 | `value`         | `TEXT NOT NULL`               | the field value, stringified                                  |
 | `value_type`    | `field_type NOT NULL`         | how to interpret and compare `value`                          |
 | `embedding_hash` | `VARCHAR(64)`                | key of the vector in `ai_search_embeddings`, `NULL` when no vector is available |
+| `embedding_rejection_hash` | `VARCHAR(64)`       | fingerprint of a text rejected for exceeding the model context limit |
 | `content_hash`  | `VARCHAR(64) NOT NULL`        | SHA-256 of the field, for change detection                    |
 
 The primary key is `(entity_id, path)`. `value_type` is a PostgreSQL enum generated from
@@ -462,8 +463,9 @@ The content hash covers `path`, `value`, `value_type` **and** `entity_title`, so
 entity re-indexes all of its rows.
 
 `embedding_hash` is not a foreign key. The indexer validates vector existence while holding the
-entity-type write lock. Rows without a vector have a `NULL` hash and are eligible for a later
-embedding retry when the API is enabled.
+entity-type write lock. API failures leave both embedding and rejection hashes `NULL`, so a later
+enabled run retries. An oversized text retains a rejection fingerprint and is reconsidered when the
+text, model, or context limit changes, or indexing is forced.
 
 `ai_search_embeddings` holds the vectors, one row per distinct text of an entity type:
 
@@ -494,7 +496,7 @@ Each index serves one match type:
 | Index                            | Definition                                                        | Serves                                     |
 |----------------------------------|-------------------------------------------------------------------|--------------------------------------------|
 | `ix_ai_search_embeddings_hnsw_<entity type>` | on `ai_search_embeddings`: `HNSW (embedding vector_l2_ops) WITH (m=16, ef_construction=64)`, partial on one `entity_type` | nearest-neighbour search by L2 distance (`<->`) |
-| `ix_ai_search_index_entity_type_embedding_hash` | `btree (entity_type, embedding_hash)` | joining index rows to their vectors, and the orphan cleanup |
+| `ix_ai_search_index_entity_type_embedding_hash` | `btree (entity_type, embedding_hash, entity_id)` | joining index rows to their vectors, and the orphan cleanup |
 | `ix_flat_value_trgm`             | `GIN (value gin_trgm_ops)`                                        | trigram similarity (`<%`, `word_similarity`) |
 | `ix_flat_path_gist`              | `GIST (path gist_ltree_ops)`                                      | `ltree` matching (`~`, `@>`, `<@`)          |
 | `ix_flat_path_btree`             | `btree (path)`                                                    | exact path equality, used by the EAV pivot  |
@@ -532,14 +534,15 @@ joining the candidate set, so `ix_flat_value_trgm` drives the plan even under a 
 `1 / (1 + min(embedding <-> query_vector))`, so a smaller distance gives a higher score, bounded
 to `[0, 1]`.
 
-It runs one of two plans. Interactive searches take the `SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT` distinct texts
-nearest the query embedding straight from the entity type's partial HNSW index on
-`ai_search_embeddings`, join them to the index rows that carry them, apply the structured filters,
-and rank the `SEARCH_SEMANTIC_CANDIDATE_LIMIT` nearest of those rows. A text that many entities share
+Interactive searches use a bounded plan. Unfiltered searches take the `SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT`
+distinct texts nearest the query embedding from the entity type's partial HNSW index on
+`ai_search_embeddings`. Searches restricted by entity IDs or structured filters first select eligible
+entities and their distinct texts, then select the nearest texts from that set. Both plans rank at most
+`SEARCH_SEMANTIC_CANDIDATE_LIMIT` nearest rows. A text that many entities share
 takes one place in the text window, and every matching field with that text is a candidate for the
-row window, but the row cap keeps a common text from making the ranking grow with the number of
-entities that carry it. Ranking within the window is exact, only which texts and rows enter the
-window is approximate, and the window bounds how deep pagination can reach. Exports keep the
+row window. Unfiltered searches bound each text's ordered lookup before the global row cap;
+filtered searches instead scan the eligible rows. Ranking within the window is exact; unfiltered text
+selection is approximate, and the window bounds how deep pagination can reach. Exports keep the
 exhaustive plan, which scores every embedded field of every candidate and
 needs a sequential scan: an export is a single query, without a cursor, for up to `SEARCH_MAX_EXPORT_LIMIT`
 (default 1000) entities, and bounded windows of texts and rows cannot guarantee that many distinct entities.

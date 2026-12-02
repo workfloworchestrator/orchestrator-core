@@ -149,6 +149,17 @@ def test_bounded_and_exhaustive_plans_agree(indexed_vectors):
     assert _run(bounded, query) == _run(exhaustive, query) == [str(i) for i in indexed_vectors]
 
 
+def test_text_window_is_materialized_before_the_row_cap(indexed_vectors, monkeypatch):
+    """Relaxed HNSW ordering must not be trusted as exact ordering by the row limit."""
+    monkeypatch.setattr(llm_settings, "SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT", 4)
+    retriever = SemanticRetriever(_basis_vector(0), None, EntityType.SUBSCRIPTION, candidates_limit=3)
+    stmt = retriever._candidate_window(build_candidate_query(_semantic_query()))
+    plan = plan_of_statement(stmt)
+    assert any(node.get("Subplan Name") == "CTE semantic_texts" for node in plan_nodes(plan))
+    rows = db.session.execute(stmt).all()
+    assert [row.entity_id for row in rows] == indexed_vectors[:3]
+
+
 def test_shared_text_expansion_reads_a_bounded_number_of_rows(monkeypatch):
     """A shared vector must not require sorting all of its referencing index rows."""
     monkeypatch.setattr(llm_settings, "SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT", 1)
@@ -183,7 +194,8 @@ def test_shared_text_expansion_reads_a_bounded_number_of_rows(monkeypatch):
 
     assert len(rows) == 10
     reads = sum(
-        node["Actual Rows"] * node["Actual Loops"]
+        (node["Actual Rows"] + node.get("Rows Removed by Filter", 0) + node.get("Rows Removed by Index Recheck", 0))
+        * node["Actual Loops"]
         for node in plan_nodes(plans[0])
         if node.get("Relation Name") == "ai_search_index"
     )
@@ -200,6 +212,68 @@ def test_filtered_candidate_query_uses_bounded_plan(indexed_vectors):
 
     assert "semantic_candidates" in str(stmt)
     assert [row.entity_id for row in results] == [indexed_vectors[1]]
+
+
+def test_selective_entity_ids_reach_a_distant_vector(monkeypatch):
+    """A filtered candidate beyond the HNSW scan budget must remain searchable."""
+    monkeypatch.setattr(llm_settings, "SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT", 1)
+    target = uuid4()
+    for i in range(10):
+        vector = _basis_vector(0)
+        vector[1] = i / 1000
+        _add_row(uuid4(), "subscription.description", f"near {i}", "near", vector)
+    _add_row(target, "subscription.description", "distant", "distant", _basis_vector(1))
+    db.session.commit()
+    candidate = build_candidate_query(_semantic_query(), entity_ids=[target])
+    retriever = SemanticRetriever(_basis_vector(0), None, EntityType.SUBSCRIPTION, candidates_limit=10)
+    db.session.execute(text(HNSW_ITERATIVE_SCAN.statement))
+    db.session.execute(text("SET LOCAL enable_seqscan = off"))
+    db.session.execute(text("SET LOCAL hnsw.max_scan_tuples = 1"))
+    db.session.execute(text("SET LOCAL hnsw.ef_search = 1"))
+    rows = db.session.execute(retriever.apply(candidate)).all()
+    assert [row.entity_id for row in rows] == [target]
+
+
+def test_shared_text_with_selective_filter_avoids_expanding_every_reference(monkeypatch):
+    monkeypatch.setattr(llm_settings, "SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT", 1)
+    target = UUID(int=1)
+    _add_row(target, "subscription.status", "shared", "target", _basis_vector(0))
+    _add_row(target, "subscription.description", "unique candidate", "target", None)
+    db.session.flush()
+    db.session.execute(
+        text(
+            """INSERT INTO ai_search_index
+               (entity_type, entity_id, entity_title, path, value, value_type, content_hash, embedding_hash)
+               SELECT 'SUBSCRIPTION', md5(n::text)::uuid, 'shared', path, value, value_type, content_hash, embedding_hash
+               FROM ai_search_index CROSS JOIN generate_series(1, 10000) AS n
+               WHERE entity_id = :entity_id AND path = 'subscription.status'::ltree"""
+        ),
+        {"entity_id": target},
+    )
+    db.session.execute(text("ANALYZE ai_search_index"))
+    retriever = SemanticRetriever(_basis_vector(0), None, EntityType.SUBSCRIPTION, candidates_limit=10)
+    candidate = build_candidate_query(_semantic_query(filters=_description_is("unique candidate")))
+    stmt = retriever.apply(candidate)
+    plans = []
+    connection = db.session.connection()
+
+    def explain(_conn, cursor, statement, parameters, _context, _executemany):
+        cursor.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) {statement}", parameters)
+        plans.append(cursor.fetchone()[0][0]["Plan"])
+
+    event.listen(connection, "before_cursor_execute", explain)
+    try:
+        rows = connection.execute(stmt).all()
+    finally:
+        event.remove(connection, "before_cursor_execute", explain)
+
+    assert [row.entity_id for row in rows] == [target]
+    reads = sum(
+        (node["Actual Rows"] + node.get("Rows Removed by Filter", 0)) * node["Actual Loops"]
+        for node in plan_nodes(plans[0])
+        if node.get("Relation Name") == "ai_search_index"
+    )
+    assert reads < 1000, f"selective filter read {reads} index rows"
 
 
 def test_joined_candidate_query_uses_exhaustive_plan(indexed_vectors):

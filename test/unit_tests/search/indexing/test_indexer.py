@@ -100,6 +100,42 @@ def _non_embeddable_field(path: str = "root.insync", value: str = "true") -> Ext
     return ExtractedField(path=path, value=value, value_type=FieldType.BOOLEAN)
 
 
+@pytest.mark.parametrize("value", ["PostgreSQL " * 4100, "INTERNATIONALLY " * 4100])
+def test_token_count_matches_lowercase_api_input(indexer: Indexer, value: str) -> None:
+    from litellm.utils import encode
+
+    field = _embeddable_field("description", value)
+    expected = len(encode(model=indexer.embedding_model, text=f"description: {value}".lower()))
+    assert indexer._count_tokens(field) == expected
+
+
+def test_unchanged_rejections_resolve_context_once(indexer: Indexer) -> None:
+    fields = [_embeddable_field(f"root.field{i}", "too long") for i in range(10)]
+    with patch.object(indexer, "_get_max_tokens", return_value=100) as context:
+        for field in fields:
+            stored = StoredHashes(
+                indexer._compute_content_hash(field.path, field.value, field.value_type, ENTITY_TITLE),
+                None,
+                indexer._rejection_hash(field, 100),
+            )
+            assert not indexer._is_changed(field, ENTITY_TITLE, stored, set())
+        assert context.call_count == 1
+
+
+def test_old_tokenization_rejection_is_reconsidered(indexer: Indexer) -> None:
+    import hashlib
+
+    field = _embeddable_field("description", "INTERNATIONALLY " * 4100)
+    old_rejection = hashlib.sha256(f"{indexer._embedding_hash(field)}:8191".encode()).hexdigest()
+    stored = StoredHashes(
+        indexer._compute_content_hash(field.path, field.value, field.value_type, ENTITY_TITLE),
+        None,
+        old_rejection,
+    )
+    with patch.object(indexer, "_get_max_tokens", return_value=8191):
+        assert indexer._is_changed(field, ENTITY_TITLE, stored, set())
+
+
 def _record(entity_id: str, embedding_hash: str | None) -> IndexableRecord:
     return {
         "entity_id": entity_id,

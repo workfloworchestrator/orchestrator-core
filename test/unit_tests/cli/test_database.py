@@ -56,8 +56,11 @@ def test_migration_indexes_afterwards(alembic_command, cli_args, flags, expected
 def test_index_search_runs_indexing():
     with (
         patch("orchestrator.core.cli.database._missing_search_tables", return_value=[]),
+        patch("orchestrator.core.cli.database.db"),
+        patch("orchestrator.core.cli.database.inspect") as inspect_db,
         patch("orchestrator.core.cli.database.run_indexing_for_all_entities") as mock_index,
     ):
+        inspect_db.return_value.get_columns.return_value = [{"name": "embedding_rejection_hash"}]
         _index_search(force_index=True)
 
     mock_index.assert_called_once_with(force_index=True)

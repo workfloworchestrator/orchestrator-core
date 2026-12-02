@@ -160,7 +160,6 @@ def upgrade() -> None:
     for entity_type in ENTITY_TYPES:
         op.drop_index(_old_index_name(entity_type), table_name=INDEX_TABLE, if_exists=True)
     op.add_column(INDEX_TABLE, sa.Column("embedding_hash", sa.String(64), nullable=True))
-    op.add_column(INDEX_TABLE, sa.Column("embedding_rejection_hash", sa.String(64), nullable=True))
     _backfill_embedding_hashes(conn)
     # DISTINCT ON without ORDER BY: any one vector per text will do, copies only differ by about 0.001 L2
     conn.execute(
@@ -175,7 +174,7 @@ def upgrade() -> None:
     for entity_type in ENTITY_TYPES:
         _create_hnsw_index(_new_index_name(entity_type), EMBEDDINGS_TABLE, f"entity_type = '{entity_type}'")
     op.drop_column(INDEX_TABLE, "embedding")
-    op.create_index(JOIN_INDEX, INDEX_TABLE, ["entity_type", "embedding_hash", "entity_id", "path"])
+    op.create_index(JOIN_INDEX, INDEX_TABLE, ["entity_type", "embedding_hash"])
 
 
 def downgrade() -> None:
@@ -194,6 +193,5 @@ def downgrade() -> None:
             _old_index_name(entity_type), INDEX_TABLE, f"entity_type = '{entity_type}' AND embedding IS NOT NULL"
         )
     op.drop_index(JOIN_INDEX, table_name=INDEX_TABLE, if_exists=True)
-    op.drop_column(INDEX_TABLE, "embedding_rejection_hash")
     op.drop_column(INDEX_TABLE, "embedding_hash")
     op.drop_table(EMBEDDINGS_TABLE)

@@ -144,7 +144,7 @@ class Indexer:
 
     Each flush (or end-of-chunk) emits an `IndexBatch`. All batches of a chunk are built before any is written. The
     new vectors of the chunk are then inserted in one pass sorted by hash, before the rows that reference them, in the
-    same chunk transaction. A text without a vector is written without its hash, so the next run embeds it again.
+    same chunk transaction. Failed embeddings remain retryable; oversized texts retain a rejection fingerprint.
 
     Args:
         config (EntityConfig): Registry config describing the entity kind,
@@ -209,6 +209,7 @@ class Indexer:
         # Failed texts get no hash unless a usable stored vector supersedes the failure.
         self._failed_embedding_hashes: set[str] = set()
         self._dropped_entity_ids: set[str] = set()
+        self._resolved_max_tokens: int | None = None
 
     def run(self, entities: Iterable[DatabaseEntity]) -> int:
         """Orchestrates the entire indexing process.
@@ -228,6 +229,7 @@ class Indexer:
         total_identical_records = 0
         self._handled_embedding_hashes = set()
         self._failed_embedding_hashes = set()
+        self._resolved_max_tokens = None
 
         write_scope = db.database_scope() if not self.dry_run else nullcontext()
 
@@ -859,7 +861,7 @@ class Indexer:
             return False
         current = self._embedding_hash(field)
         if current not in stored_embedding_hashes and stored.embedding_rejection_hash is not None:
-            if stored.embedding_rejection_hash == self._rejection_hash(field, self._get_max_tokens()):
+            if stored.embedding_rejection_hash == self._rejection_hash(field, self._context_limit()):
                 return False
         return stored.embedding_hash != current or current not in stored_embedding_hashes
 
@@ -905,7 +907,7 @@ class Indexer:
         return compute_embedding_hash(self.embedding_model, self._prepare_text_for_embedding(field))
 
     def _rejection_hash(self, field: ExtractedField, max_ctx: int) -> str:
-        return hashlib.sha256(f"{self._embedding_hash(field)}:{max_ctx}".encode()).hexdigest()
+        return hashlib.sha256(f"lowercase-v1:{self._embedding_hash(field)}:{max_ctx}".encode()).hexdigest()
 
     def _existing_embedding_hashes(self, hashes: set[str], session: Session) -> set[str]:
         """The subset of `hashes` that has a stored vector for this entity type."""
@@ -936,7 +938,7 @@ class Indexer:
         records: list[IndexableRecord] = []
         current_tokens = 0
 
-        max_ctx = self._get_max_tokens()
+        max_ctx = self._context_limit()
         safe_margin = int(max_ctx * llm_settings.EMBEDDING_SAFE_MARGIN_PERCENT)
         token_budget = max(1, max_ctx - safe_margin)
 
@@ -1005,7 +1007,7 @@ class Indexer:
         from litellm.utils import encode
 
         try:
-            return len(encode(model=self.embedding_model, text=self._prepare_text_for_embedding(field)))
+            return len(encode(model=self.embedding_model, text=self._prepare_text_for_embedding(field).lower()))
         except Exception as e:
             self.logger.warning("Tokenization failed; skipping.", path=field.path, err=str(e))
             return None
@@ -1039,6 +1041,11 @@ class Indexer:
             for key, vector in zip(texts_by_hash, vectors)
             if vector
         ]
+
+    def _context_limit(self) -> int:
+        if self._resolved_max_tokens is None:
+            self._resolved_max_tokens = self._get_max_tokens()
+        return self._resolved_max_tokens
 
     def _get_max_tokens(self) -> int:
         """Gets max tokens, using a fallback from settings if necessary."""

@@ -175,6 +175,44 @@ def test_backfill_hash_matches_runtime_hash(scratch: Scratch) -> None:
     assert _scalar(scratch, "SELECT embedding_hash FROM ai_search_embeddings") == stored
 
 
+def test_upgrade_accepts_long_existing_ltree_paths(scratch: Scratch) -> None:
+    long_path = ".".join(uuid4().hex for _ in range(66))
+    scratch.migrate(PREVIOUS_REVISION)
+    with scratch.begin() as conn:
+        _insert_old_rows(conn, [_old_row("PROCESS", long_path, "value", _vector(0.1))])
+    scratch.migrate("heads")
+    assert _scalar(scratch, "SELECT count(*) FROM ai_search_index WHERE embedding_hash IS NOT NULL") == 1
+
+
+@pytest.mark.parametrize("branch_shape", ["original", "amended"])
+def test_successor_upgrades_previously_applied_dedupe_revision(scratch: Scratch, branch_shape: str) -> None:
+    scratch.migrate(REVISION)
+    with scratch.begin() as conn:
+        conn.execute(text("ALTER TABLE ai_search_index DROP COLUMN IF EXISTS embedding_rejection_hash"))
+        conn.execute(text("DROP INDEX ix_ai_search_index_entity_type_embedding_hash"))
+        columns = (
+            "entity_type, embedding_hash, entity_id, path"
+            if branch_shape == "amended"
+            else "entity_type, embedding_hash"
+        )
+        conn.execute(text(f"CREATE INDEX ix_ai_search_index_entity_type_embedding_hash ON ai_search_index ({columns})"))
+        if branch_shape == "amended":
+            conn.execute(text("ALTER TABLE ai_search_index ADD COLUMN embedding_rejection_hash varchar(64)"))
+    scratch.migrate("heads")
+    assert (
+        _scalar(
+            scratch,
+            "SELECT count(*) FROM information_schema.columns WHERE table_name = 'ai_search_index' "
+            "AND column_name = 'embedding_rejection_hash'",
+        )
+        == 1
+    )
+    index = _scalar(
+        scratch, "SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_ai_search_index_entity_type_embedding_hash'"
+    )
+    assert "(entity_type, embedding_hash, entity_id)" in index
+
+
 @pytest.mark.parametrize("scratch", ["C", "en-US", "tr-TR"], indirect=True)
 def test_backfill_unicode_hashes_match_runtime_independently_of_collation(scratch: Scratch) -> None:
     values = ["ÉCOLE", "İSTANBUL", "ISTANBUL", "ΟΣ", "ẞ", "\U00010400"]
@@ -219,6 +257,21 @@ def test_downgraded_schema_skips_post_migration_indexing(scratch: Scratch) -> No
         database.engine = conn.engine
         _index_search(force_index=False)
 
+    index_all.assert_not_called()
+
+
+def test_downgrade_to_dedupe_revision_skips_indexing_without_rejection_column(scratch: Scratch) -> None:
+    from orchestrator.core.cli.database import _index_search
+
+    scratch.migrate("heads")
+    scratch.migrate(REVISION, downgrade=True)
+    with (
+        scratch.begin() as conn,
+        patch("orchestrator.core.cli.database.db") as database,
+        patch("orchestrator.core.cli.database.run_indexing_for_all_entities") as index_all,
+    ):
+        database.engine = conn.engine
+        _index_search(force_index=False)
     index_all.assert_not_called()
 
 

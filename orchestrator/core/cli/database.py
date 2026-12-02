@@ -84,6 +84,11 @@ def _index_search(force_index: bool) -> None:
         logger.warning("Skipping search indexing, search tables are missing", missing_tables=missing)
         return
 
+    columns = {column["name"] for column in inspect(db.engine).get_columns(AiSearchIndex.__tablename__)}
+    if "embedding_rejection_hash" not in columns:
+        logger.warning("Skipping search indexing, search index schema is outdated")
+        return
+
     run_indexing_for_all_entities(force_index=force_index)
 
 
