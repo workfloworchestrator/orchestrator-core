@@ -286,8 +286,13 @@ async def _actionable_subscriptions(subscription_ids: list[UUID]) -> dict[UUID, 
 async def _refresh_subscriptions(subscription_ids: list[UUID]) -> None:
     """Re-index changed subscriptions (note and insync are part of the search index) and invalidate their caches."""
     for subscription_id in subscription_ids:
-        await reindex_entity(EntityType.SUBSCRIPTION, subscription_id)
-        await invalidate_subscription_cache(subscription_id, invalidate_all=False)
+        try:
+            await reindex_entity(EntityType.SUBSCRIPTION, subscription_id)
+            await invalidate_subscription_cache(subscription_id, invalidate_all=False)
+        except Exception:  # noqa: S110
+            # The change is already committed: never fail the request on indexing or cache errors, not even when
+            # llm_settings.SEARCH_INDEXING_STRICT is set. Indexing failures are logged by reindex_entity.
+            pass
 
 
 async def _startable_workflows(
