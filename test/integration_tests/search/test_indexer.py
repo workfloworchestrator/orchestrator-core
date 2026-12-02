@@ -538,6 +538,17 @@ def test_oversized_field_is_reconsidered_only_when_needed(embedding_api, change)
 
 
 @pytest.mark.usefixtures("api_enabled")
+def test_oversized_force_refresh_keeps_a_usable_stored_vector(embedding_api):
+    fields = [ExtractedField(path="description", value="existing vector", value_type=FieldType.STRING)]
+    assert _index(fields, entity_ids=ENTITY_UUIDS[:1]) == 1
+    before = _index_rows()[0].embedding_hash
+    with patch("litellm.utils.encode", return_value=[1] * 200), patch("litellm.utils.get_max_tokens", return_value=100):
+        assert _index(fields, entity_ids=ENTITY_UUIDS[:1], force_index=True) == 1
+    db.session.expire_all()
+    assert _index_rows()[0].embedding_hash == before
+
+
+@pytest.mark.usefixtures("api_enabled")
 def test_vector_deleted_outside_indexer_protocol_is_embedded_on_the_next_run(embedding_api):
     """Manual deletion bypassing the write-lock protocol is repaired by the next run."""
     _index(_TEXT_FIELDS, title="Old title")

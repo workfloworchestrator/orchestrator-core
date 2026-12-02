@@ -729,6 +729,7 @@ class Indexer:
 
     def _missing_embedding_hashes(self, batches: list[IndexBatch], session: Session) -> set[str]:
         """Refresh reuse/failure state under the lock before validating effective pointers."""
+        self._reuse_rejected_vectors(batches, session)
         generated = {vector["embedding_hash"] for batch in batches for vector in batch.embeddings}
         referenced = {
             record["embedding_hash"]
@@ -744,6 +745,23 @@ class Indexer:
         missing = reused - stored - self._failed_embedding_hashes
         self._handled_embedding_hashes.difference_update(missing)
         return missing
+
+    def _reuse_rejected_vectors(self, batches: list[IndexBatch], session: Session) -> None:
+        rejected = [
+            record
+            for batch in batches
+            for record in batch.records
+            if record.get("embedding_rejection_hash") is not None
+        ]
+        hashes = {
+            compute_embedding_hash(self.embedding_model, f"{record['path']}: {record['value']}") for record in rejected
+        }
+        stored = self._existing_embedding_hashes(hashes, session) if hashes else set()
+        for record in rejected:
+            embedding_hash = compute_embedding_hash(self.embedding_model, f"{record['path']}: {record['value']}")
+            if embedding_hash in stored:
+                record["embedding_hash"] = embedding_hash
+                record["embedding_rejection_hash"] = None
 
     def _revalidate_stale_deletes(
         self,
@@ -926,10 +944,7 @@ class Indexer:
 
         for entity_id, field, embedding_hash, item_tokens in self._price_fields(fields, max_ctx):
             if item_tokens is None:
-                record = self._make_indexable_record(field, entity_id, embedding_hash)
-                if embedding_hash is None and field.value_type.is_embeddable(field.value):
-                    record["embedding_rejection_hash"] = self._rejection_hash(field, max_ctx)
-                records.append(record)
+                records.append(self._make_unembedded_record(field, entity_id, embedding_hash, max_ctx))
             else:
                 if pending_texts and (
                     current_tokens + item_tokens > token_budget
@@ -946,6 +961,14 @@ class Indexer:
 
         if pending_texts or records:
             yield self._flush_buffer(pending_texts, records)
+
+    def _make_unembedded_record(
+        self, field: ExtractedField, entity_id: str, embedding_hash: str | None, max_ctx: int
+    ) -> IndexableRecord:
+        record = self._make_indexable_record(field, entity_id, embedding_hash)
+        if embedding_hash is None and field.value_type.is_embeddable(field.value):
+            record["embedding_rejection_hash"] = self._rejection_hash(field, max_ctx)
+        return record
 
     def _price_fields(
         self, fields: list[tuple[str, ExtractedField]], max_ctx: int

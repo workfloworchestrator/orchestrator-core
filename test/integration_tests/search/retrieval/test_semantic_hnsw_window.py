@@ -265,6 +265,8 @@ def _scores(candidates_limit: int | None, query_text: str) -> list[tuple[str, fl
         entity_type=EntityType.SUBSCRIPTION, query_text=query_text, retriever=RetrieverType.SEMANTIC, limit=100
     )
     retriever = SemanticRetriever(embed(query_text), None, EntityType.SUBSCRIPTION, candidates_limit=candidates_limit)
+    if retriever.is_bounded:
+        db.session.execute(text(HNSW_ITERATIVE_SCAN.statement))
     rows = db.session.execute(retriever.apply(build_candidate_query(query))).mappings().all()
     return [(str(row["entity_id"]), float(row["score"])) for row in rows]
 
