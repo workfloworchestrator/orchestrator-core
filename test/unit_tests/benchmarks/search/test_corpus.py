@@ -13,10 +13,14 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
 
+from orchestrator.core.db import SubscriptionTable
+from orchestrator.core.search.indexing.traverse import BaseTraverser
+from test.benchmarks.search import corpus as corpus_module
 from test.benchmarks.search.corpus import CUSTOMER, build_corpus
 from test.benchmarks.search.profiles import network_services
 from test.benchmarks.search.profiles.network_services import IP_PEERING, NetworkServicesProfile, ServicePortBlock
@@ -115,3 +119,28 @@ class _Clashing:
 def test_duplicate_entities_raise(attribute):
     with pytest.raises(ValueError, match=f"duplicate entity {attribute}s"):
         build_corpus(_Clashing(attribute), 1, 0)
+
+
+def test_real_source_traversal_preserves_synthetic_fields():
+    corpus = build_corpus(NetworkServicesProfile(), 1, 0)
+    config = corpus_module.corpus_entity_config(corpus)
+    assert config.table is SubscriptionTable
+    assert config.pk_name == "subscription_id"
+    for entity in corpus.entities:
+        source = SubscriptionTable(subscription_id=entity.entity_id)
+        assert config.traverser.get_fields(source, config.pk_name, config.root_name) == sorted(
+            BaseTraverser.traverse(entity.model, "subscription"), key=lambda field: field.path
+        )
+
+
+def test_source_traversers_are_bound_to_their_own_corpus():
+    corpus = build_corpus(NetworkServicesProfile(), 1, 0)
+    entity = corpus.entities[0]
+    changed = replace(entity, model=entity.model.model_copy(update={"description": "changed description"}))
+    other = replace(corpus, entities=(changed,))
+    first, second = map(corpus_module.corpus_entity_config, (corpus, other))
+    source = SubscriptionTable(subscription_id=entity.entity_id)
+    assert first.traverser._load_model(source) is entity.model
+    assert second.traverser._load_model(source) is changed.model
+    with pytest.raises(KeyError):
+        first.traverser._load_model(SubscriptionTable(subscription_id=uuid4()))

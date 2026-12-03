@@ -117,19 +117,20 @@ def build_corpus(profile: Profile, seed: int, size: int) -> Corpus:
     return Corpus(profile=profile.name, seed=seed, entities=entities)
 
 
-class CorpusTraverser(BaseTraverser):
-    """Traverses a `CorpusEntity`'s model with the same field handling as a subscription."""
+def corpus_entity_config(corpus: Corpus) -> EntityConfig[SubscriptionTable]:
+    """Reload real source roots while traversing this corpus's unchanged synthetic models."""
+    models = {entity.entity_id: entity.model for entity in corpus.entities}
 
-    @classmethod
-    def _load_model(cls, entity: CorpusEntity) -> BaseModel:
-        return entity.model
+    class SourceTraverser(BaseTraverser):
+        @classmethod
+        def _load_model(cls, entity: SubscriptionTable) -> BaseModel:
+            return models[entity.subscription_id]
 
-
-CORPUS_ENTITY_CONFIG = EntityConfig(
-    entity_kind=EntityType.SUBSCRIPTION,
-    table=SubscriptionTable,
-    traverser=CorpusTraverser,
-    pk_name="entity_id",
-    root_name="subscription",
-    title_paths=["subscription.description"],
-)
+    return EntityConfig(
+        entity_kind=EntityType.SUBSCRIPTION,
+        table=SubscriptionTable,
+        traverser=SourceTraverser,
+        pk_name="subscription_id",
+        root_name="subscription",
+        title_paths=["subscription.description"],
+    )
