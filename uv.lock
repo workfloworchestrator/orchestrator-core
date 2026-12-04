@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11, <3.16"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -14,10 +14,10 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P3D"
 
 [options.exclude-newer-package]
+pydantic-forms = false
 certifi = false
 nwa-stdlib = false
 oauth2-lib = false
-pydantic-forms = false
 
 [[package]]
 name = "aiofile"
@@ -3602,7 +3602,7 @@ requires-dist = [
     { name = "prometheus-client", specifier = "==0.25.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.3" },
     { name = "pydantic", extras = ["email"], specifier = "~=2.14.2" },
-    { name = "pydantic-forms", specifier = ">=2.10.1" },
+    { name = "pydantic-forms", specifier = ">=2.10.2" },
     { name = "pydantic-settings", specifier = "~=2.16.0" },
     { name = "pytest", marker = "extra == 'testing'", specifier = ">=8.0" },
     { name = "python-dateutil", marker = "python_full_version < '3.15'", specifier = "==4.0.0" },
@@ -4393,16 +4393,16 @@ wheels = [
 
 [[package]]
 name = "pydantic-forms"
-version = "2.10.1"
+version = "2.10.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "more-itertools" },
     { name = "pydantic", extra = ["email"] },
     { name = "pydantic-i18n" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/79/3fc567fd93fd6e2338a71b9955da462345e57c518d47cc1cd81324024789/pydantic_forms-2.10.1.tar.gz", hash = "sha256:b563a49d9ccb12845dbbc82fb0ec4acd12361627039e843130d64fec3ff85a8b", size = 70705, upload-time = "2026-11-20T12:50:16.556Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ef/32/ccc32e0ef480d1d97957f3a5e5beb6f6a1e341c1a378172cbbe71c36cffe/pydantic_forms-2.10.2.tar.gz", hash = "sha256:614cbdae4f380cd68480c8442e07a2b467cdeb747fc3ec29ff508674b1f792ed", size = 70552, upload-time = "2026-12-04T08:04:08.491Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/fa/323cae3e2d46d21f98dabe53df047df7706849a8032cc7d880ecfc96aa0a/pydantic_forms-2.10.1-py3-none-any.whl", hash = "sha256:61599613a480ad960051bfd65554c8932244052db93c295a8d9c255c1c959405", size = 63589, upload-time = "2026-11-20T12:50:15.202Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/d1/cedab44b1365da9653b85895ac9f69699aa282c769b9c7e16f8df19ab62e/pydantic_forms-2.10.2-py3-none-any.whl", hash = "sha256:af1d37e45b11dbd32ff87d83626bf17923afbe74a57a70b5eba092e9e5ce1de9", size = 63341, upload-time = "2026-12-04T08:04:07.321Z" },
 ]
 
 [[package]]
