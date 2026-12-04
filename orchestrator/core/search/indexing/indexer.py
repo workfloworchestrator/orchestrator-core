@@ -544,7 +544,7 @@ class Indexer:
             return set()
         # with_only_columns keeps the config query's FROM and filters (soft-delete included)
         # while projecting just the pk column object itself — so ids bind with the column's own
-        # type (no UUID coercion for string schedule ids) and synonym-named pks (process pid)
+        # column type (no UUID coercion for string schedule ids) and synonym-named pks (process pid)
         # resolve to their real column.
         pk_column = getattr(self.config.table, self.config.pk_name)
         stmt = self.config.get_all_query(None).with_only_columns(pk_column).where(pk_column.in_(entity_ids))
