@@ -1276,6 +1276,78 @@ def test_retry_skipped_when_nothing_dropped_or_dry_run(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("force_index", [False, True], ids=["normal", "force"])
+@pytest.mark.parametrize("has_fields", [False, True], ids=["empty", "mixed"])
+def test_determine_entity_changes_classifies_fields(
+    mock_config: MagicMock,
+    mock_entity: MagicMock,
+    mock_fields: list[ExtractedField],
+    force_index: bool,
+    has_fields: bool,
+) -> None:
+    """Matching, changed, new, and removed paths stay distinct, including in force mode."""
+    idx = Indexer(config=mock_config, dry_run=False, force_index=force_index)
+    fields = mock_fields if has_fields else []
+    mock_config.traverser.get_fields.return_value = fields
+    stored = {
+        ENTITY_ID: {
+            # SHA-256 of root.description:Some text value:FieldType.STRING:Test Entity.
+            "root.description": "4e6201a5b5a7412fe8be6c10b6359e7d8bcc9610598a501fd0e337ae2a89eca2",
+            "root.status": "previous-status-hash",
+            "root.gone": "removed-field-hash",
+        }
+    }
+
+    upserts, deletes, identical = idx._determine_entity_changes(mock_entity, stored)
+
+    changed = fields if force_index else fields[1:]
+    stale = {"root.gone"} if has_fields else {"root.description", "root.status", "root.gone"}
+    assert upserts == [(ENTITY_ID, field) for field in changed]
+    assert set(deletes) == (set() if force_index else {(ENTITY_ID, Ltree(path)) for path in stale})
+    assert identical == (1 if has_fields and not force_index else 0)
+    assert idx._entity_titles[ENTITY_ID] == ENTITY_TITLE
+
+
+def test_determine_changes_aggregates_entities_independently(
+    mock_config: MagicMock, mock_entity: MagicMock, mock_fields: list[ExtractedField]
+) -> None:
+    """Per-entity results retain their order, titles, baseline, and identical counts."""
+    idx = _make_indexer(mock_config, dry_run=False)
+    second_id = "00000000-0000-0000-0000-000000000002"
+    second = MagicMock()
+    second.subscription_id = UUID(second_id)
+    second_fields = [_embeddable_field(value="Second entity")]
+    mock_config.traverser.get_fields.side_effect = lambda entity, **_: (
+        mock_fields if entity is mock_entity else second_fields
+    )
+    mock_config.get_title_from_fields.side_effect = lambda fields: (
+        ENTITY_TITLE if fields is mock_fields else "Second title"
+    )
+    stored = {
+        ENTITY_ID: {
+            "root.description": "4e6201a5b5a7412fe8be6c10b6359e7d8bcc9610598a501fd0e337ae2a89eca2",
+            "root.gone": "first-removed-field-hash",
+        },
+        second_id: {"root.gone": "second-removed-field-hash"},
+    }
+
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value=stored),
+        patch.object(idx, "_load_source_entities", return_value=[mock_entity, second]),
+    ):
+        upserts, deletes, identical, baseline = idx._determine_changes([mock_entity, second], session=MagicMock())
+
+    assert upserts == [
+        (ENTITY_ID, mock_fields[1]),
+        (ENTITY_ID, mock_fields[2]),
+        (second_id, second_fields[0]),
+    ]
+    assert deletes == [(ENTITY_ID, Ltree("root.gone")), (second_id, Ltree("root.gone"))]
+    assert identical == 1
+    assert baseline is stored
+    assert idx._entity_titles == {ENTITY_ID: ENTITY_TITLE, second_id: "Second title"}
+
+
 def test_determine_changes_reads_baselines_before_reloading(mock_config: MagicMock, mock_entity: MagicMock) -> None:
     """The ordering IS the fix: baseline first, then the fresh source read."""
     idx = _make_indexer(mock_config, dry_run=False)

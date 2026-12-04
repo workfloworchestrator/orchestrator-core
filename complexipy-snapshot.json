@@ -150,10 +150,6 @@
       {
         "name": "Indexer::_process_chunk",
         "complexity": 22
-      },
-      {
-        "name": "Indexer::_determine_changes",
-        "complexity": 24
       }
     ]
   },

@@ -460,6 +460,44 @@ class Indexer:
         with cache_subscription_models(fresh=True):
             yield
 
+    def _reload_entities_for_planning(self, entity_ids: list[str], session: Session) -> list[DatabaseEntity]:
+        """Reload source entities and report any that disappeared before planning."""
+        entities = self._load_source_entities(entity_ids, session)
+        fresh_ids = {str(getattr(entity, self.config.pk_name)) for entity in entities}
+        if len(fresh_ids) != len(entity_ids):
+            self.logger.info(
+                "Skipped entities that disappeared before planning",
+                entity_kind=self.config.entity_kind.value,
+                missing=len(set(entity_ids) - fresh_ids),
+            )
+        return entities
+
+    def _determine_entity_changes(
+        self, entity: DatabaseEntity, existing_hashes: dict[str, dict[str, str]]
+    ) -> tuple[list[tuple[str, ExtractedField]], list[tuple[str, Ltree]], int]:
+        """Compare one entity's fields with its baseline and remember its title."""
+        entity_id = str(getattr(entity, self.config.pk_name))
+        current_fields = self.config.traverser.get_fields(
+            entity, pk_name=self.config.pk_name, root_name=self.config.root_name
+        )
+        entity_title = self.config.get_title_from_fields(current_fields)
+        self._entity_titles[entity_id] = entity_title
+        entity_hashes = existing_hashes.get(entity_id, {})
+
+        fields_to_upsert = [
+            (entity_id, field)
+            for field in current_fields
+            if self.force_index
+            or entity_hashes.get(field.path)
+            != self._compute_content_hash(field.path, field.value, field.value_type, entity_title)
+        ]
+        current_paths = {field.path for field in current_fields}
+        # Force mode rebuilds values; removing paths stays a plain-reindex behavior.
+        paths_to_delete = (
+            [] if self.force_index else [(entity_id, Ltree(path)) for path in entity_hashes.keys() - current_paths]
+        )
+        return fields_to_upsert, paths_to_delete, len(current_fields) - len(fields_to_upsert)
+
     def _determine_changes(
         self, entities: list[DatabaseEntity], session: Session | None = None
     ) -> tuple[list[tuple[str, ExtractedField]], list[tuple[str, Ltree]], int, dict[str, dict[str, str]]]:
@@ -485,53 +523,15 @@ class Indexer:
             # when the source root is freshly populated and the index never changes back.
             with self._planning_model_cache(session):
                 if session is not None and not self.dry_run:
-                    fresh = self._load_source_entities(entity_ids, read_session)
-                    fresh_ids = {str(getattr(entity, self.config.pk_name)) for entity in fresh}
-                    if len(fresh_ids) != len(entity_ids):
-                        self.logger.info(
-                            "Skipped entities that disappeared before planning",
-                            entity_kind=self.config.entity_kind.value,
-                            missing=len(set(entity_ids) - fresh_ids),
-                        )
-                    entities = fresh
+                    entities = self._reload_entities_for_planning(entity_ids, read_session)
+                changes = [self._determine_entity_changes(entity, existing_hashes) for entity in entities]
 
-                fields_to_upsert: list[tuple[str, ExtractedField]] = []
-                paths_to_delete: list[tuple[str, Ltree]] = []
-                identical_records_count = 0
-
-                for entity in entities:
-                    entity_id = str(getattr(entity, self.config.pk_name))
-                    current_fields = self.config.traverser.get_fields(
-                        entity, pk_name=self.config.pk_name, root_name=self.config.root_name
-                    )
-
-                    entity_title = self.config.get_title_from_fields(current_fields)
-                    self._entity_titles[entity_id] = entity_title
-
-                    entity_hashes = existing_hashes.get(entity_id, {})
-                    current_paths = set()
-
-                    for field in current_fields:
-                        current_paths.add(field.path)
-                        current_hash = self._compute_content_hash(
-                            field.path, field.value, field.value_type, entity_title
-                        )
-                        if (
-                            self.force_index
-                            or field.path not in entity_hashes
-                            or entity_hashes[field.path] != current_hash
-                        ):
-                            fields_to_upsert.append((entity_id, field))
-                        else:
-                            identical_records_count += 1
-
-                    if not self.force_index:
-                        # Force mode rebuilds values; removing index rows for paths the entity no
-                        # longer exposes stays a plain-reindex behavior.
-                        stale_paths = set(entity_hashes.keys()) - current_paths
-                        paths_to_delete.extend([(entity_id, Ltree(p)) for p in stale_paths])
-
-                return fields_to_upsert, paths_to_delete, identical_records_count, existing_hashes
+        return (
+            [field for fields, _, _ in changes for field in fields],
+            [path for _, paths, _ in changes for path in paths],
+            sum(identical for _, _, identical in changes),
+            existing_hashes,
+        )
 
     def _fetch_alive_ids(self, entity_ids: list[str], session: Session) -> set[str]:
         """Return the subset of ``entity_ids`` that is still indexable in the source.
