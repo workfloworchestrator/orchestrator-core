@@ -681,8 +681,8 @@ class Indexer:
         results = session.execute(
             select(AiSearchIndex.entity_id, AiSearchIndex.path, AiSearchIndex.content_hash).where(
                 AiSearchIndex.entity_id.in_(entity_ids),
-                # Keep the scan scoped to this indexer's entity type: rows of other types
-                # would be misread as stale paths and deleted without their type's lock.
+                # Defensively scope the hash lookup to this indexer's entity type,
+                # consistent with the per-type write lock and delete query.
                 AiSearchIndex.entity_type == self.config.entity_kind.value,
             )
         ).all()
