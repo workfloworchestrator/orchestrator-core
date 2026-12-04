@@ -126,7 +126,7 @@ def upgrade() -> None:
         sa.text(f"UPDATE {INDEX_TABLE} SET embedding_hash = {HASH_SQL} WHERE embedding IS NOT NULL"),  # noqa: S608
         {"model": llm_settings.EMBEDDING_MODEL},
     )
-    # DISTINCT ON without ORDER BY: any one vector per text will do, copies only differ by about 0.001 L2
+
     conn.execute(
         sa.text(
             f"INSERT INTO {EMBEDDINGS_TABLE} (entity_type, embedding_hash, embedding)"  # noqa: S608

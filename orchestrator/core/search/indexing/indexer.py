@@ -16,7 +16,6 @@ from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from itertools import chain
-from operator import attrgetter
 from typing import Any, NamedTuple
 
 import structlog
@@ -280,8 +279,9 @@ class Indexer:
 
     def _upsert_rows(self, batches: list[IndexBatch], session: Session) -> None:
         upsert_stmt = self._get_upsert_statement()
-        for batch in filter(attrgetter("records"), batches):
-            session.execute(upsert_stmt, [self._without_failed_hash(record) for record in batch.records])
+        batches_with_records = (batch.records for batch in batches if batch.records)
+        for batch_records in batches_with_records:
+            session.execute(upsert_stmt, [self._without_failed_hash(record) for record in batch_records])
 
     def _without_failed_hash(self, record: IndexableRecord) -> IndexableRecord:
         if record["embedding_hash"] in self._failed_embedding_hashes:
@@ -474,9 +474,14 @@ class Indexer:
         `tokens` is None when no new vector is needed. A text joins `_handled_embedding_hashes` when its first field
         is yielded, so a failed request is not retried later in the same run. A field that exceeds the context window
         is yielded without embedding hash, so it stays text-searchable.
+
+        When `EMBEDDING_API_ENABLED` is off no vector can be created, so no text is hashed or tokenized and the row
+        is written without an embedding hash.
         """
+        api_enabled = llm_settings.EMBEDDING_API_ENABLED
         for entity_id, field in fields:
-            embedding_hash = self._embedding_hash(field) if field.value_type.is_embeddable(field.value) else None
+            is_embeddable = api_enabled and field.value_type.is_embeddable(field.value)
+            embedding_hash = self._embedding_hash(field) if is_embeddable else None
             if embedding_hash is None or embedding_hash in self._handled_embedding_hashes:
                 yield entity_id, field, embedding_hash, None
             else:

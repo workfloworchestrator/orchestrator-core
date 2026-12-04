@@ -694,7 +694,7 @@ All embedding settings live in `LLMSettings` (`orchestrator/core/settings.py`).
 | `LLM_MAX_RETRIES` / `LLM_TIMEOUT`       | `3` / `30`                       | LiteLLM retry and timeout, used during indexing             |
 | `LLM_FORCE_EXTENSION_MIGRATION`         | `False`                          | force `CREATE EXTENSION` in the search migration            |
 | `SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT`  | `100`                            | distinct texts the semantic retriever, and the hybrid retriever's semantic source, read from the HNSW index per search (see below) |
-| `SEARCH_SEMANTIC_CANDIDATE_LIMIT`       | `2000`                           | index rows those texts may rank per search, nearest first (see below), which also bounds how deep pagination reaches |
+| `SEARCH_SEMANTIC_CANDIDATE_LIMIT`       | `2000`                           | index rows that carry the `SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT` texts may rank per search, nearest first (see below), which also bounds how deep pagination reaches |
 | `SEARCH_MAX_EXPORT_LIMIT`               | `1000`                           | maximum and default `limit` of an export (`POST /{entity}/export`, saved-query export); normal search stays capped at 100 |
 
 `SEARCH_SEMANTIC_CANDIDATE_TEXT_LIMIT` counts distinct texts, not index rows. The default limits scan

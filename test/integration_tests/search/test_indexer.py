@@ -276,6 +276,7 @@ def test_generate_upsert_batches(indexer, field_path, field_value, field_type):
 
     if should_have_embedding:
         with (
+            patch.object(llm_settings, "EMBEDDING_API_ENABLED", True),
             patch("litellm.utils.encode", return_value=[1, 2, 3, 4, 5]),
             patch(
                 "orchestrator.core.search.core.embedding.EmbeddingIndexer.get_embeddings_from_api_batch",
@@ -303,7 +304,10 @@ def test_tokenization_failure_skips_field(indexer):
         (ENTITY_ID, ExtractedField(path="description", value="Text", value_type=FieldType.STRING)),
     ]
 
-    with patch("litellm.utils.encode", side_effect=Exception("Tokenization error")):
+    with (
+        patch.object(llm_settings, "EMBEDDING_API_ENABLED", True),
+        patch("litellm.utils.encode", side_effect=Exception("Tokenization error")),
+    ):
         batches = list(indexer._generate_upsert_batches(fields_to_upsert))
 
     assert batches == []
@@ -317,6 +321,7 @@ def test_field_exceeds_context_window_is_indexed_without_embedding(indexer):
     ]
 
     with (
+        patch.object(llm_settings, "EMBEDDING_API_ENABLED", True),
         patch("litellm.utils.encode", return_value=[1] * 10000),
         patch.object(indexer, "_get_max_tokens", return_value=8191),
         patch.object(indexer.logger, "warning") as warning,

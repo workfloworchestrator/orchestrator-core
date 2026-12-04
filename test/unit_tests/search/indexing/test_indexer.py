@@ -841,6 +841,7 @@ def test_stored_vector_costs_no_api_call_and_force_index_embeds_it_again(
         idx = Indexer(config=mock_config, dry_run=False, force_index=force_index, chunk_size=10)
         stored = {idx._embedding_hash(field)}
         with (
+            patch("orchestrator.core.search.indexing.indexer.llm_settings.EMBEDDING_API_ENABLED", True),
             patch("litellm.utils.get_max_tokens", return_value=100),
             patch("litellm.utils.encode", return_value=[1]),
             patch.object(idx, "_get_all_existing_hashes", return_value={}),
@@ -1103,8 +1104,12 @@ _OTHER_ENTITY_IDS = [f"00000000-0000-0000-0000-00000000000{i}" for i in range(1,
 
 @contextmanager
 def _embedding_api():
-    """Stub litellm and the embedding API, which answers one vector per text."""
+    """Stub litellm and the embedding API, which answers one vector per text.
+
+    Enables the embedding API because the tests that use this helper are about vectors.
+    """
     with (
+        patch("orchestrator.core.search.indexing.indexer.llm_settings.EMBEDDING_API_ENABLED", True),
         patch("litellm.utils.get_max_tokens", return_value=8191),
         patch("litellm.utils.encode", return_value=[1, 2]),
         patch(
@@ -1184,6 +1189,38 @@ def test_only_known_hashes_never_calls_the_api(mock_config: MagicMock) -> None:
     api.assert_not_called()
     assert batches == [IndexBatch(batches[0].records, [])]
     assert len(batches[0].records) == 1
+
+
+def test_api_disabled_fields_are_priced_without_a_hash_or_tokens(mock_config: MagicMock) -> None:
+    """With the API disabled no vector is created, so no text is tokenized or batched for embedding.
+
+    The batch still owns the rows, written with a null embedding hash.
+    """
+    idx = _indexer_with_titles(mock_config, [ENTITY_ID])
+    fields = [
+        (ENTITY_ID, _embeddable_field("root.description", "Hello world")),
+        (ENTITY_ID, _non_embeddable_field()),
+    ]
+
+    with (
+        patch("orchestrator.core.search.indexing.indexer.llm_settings.EMBEDDING_API_ENABLED", False),
+        patch("litellm.utils.get_max_tokens", return_value=8191),
+        patch("litellm.utils.encode", return_value=[1, 2]) as encode,
+        patch(
+            "orchestrator.core.search.core.embedding.EmbeddingIndexer.get_embeddings_from_api_batch",
+            return_value=[],
+        ) as api,
+    ):
+        batches = list(idx._generate_upsert_batches(fields))
+
+    encode.assert_not_called()
+    api.assert_not_called()
+    assert len(batches) == 1
+    assert batches[0].embeddings == []
+    assert [(record["path"], record["embedding_hash"]) for record in batches[0].records] == [
+        (Ltree("root.description"), None),
+        (Ltree("root.insync"), None),
+    ]
 
 
 def test_text_is_not_embedded_again_in_a_later_batch(mock_config: MagicMock) -> None:
@@ -1306,9 +1343,9 @@ def test_embedding_hash_uses_the_model_captured_at_init(
 ) -> None:
     field = _embeddable_field("root.tag", "NOC")
     with patch.object(indexer, "embedding_model", model_id):
-        first = indexer._embedding_hash(field)
+        first_hash = indexer._embedding_hash(field)
     with patch.object(indexer, "embedding_model", other_model_id):
-        second = indexer._embedding_hash(field)
+        second_hash = indexer._embedding_hash(field)
 
-    assert first == compute_embedding_hash(model_id, "root.tag: NOC")
-    assert (first == second) is same
+    assert first_hash == compute_embedding_hash(model_id, "root.tag: NOC")
+    assert (first_hash == second_hash) is same
