@@ -332,7 +332,8 @@ class Indexer:
         # The revalidation's correctness (and the delete/resurrection guards) depend on each
         # statement seeing the latest committed data; fixed-snapshot isolation levels defeat
         # it silently. Reject such sessions before spending embedding calls or taking locks.
-        if session is not None and not self.dry_run and (fields_to_upsert or paths_to_delete):
+        write_work_planned = bool(fields_to_upsert or paths_to_delete)
+        if session is not None and not self.dry_run and write_work_planned:
             self._ensure_statement_fresh_isolation(session)
 
         # Build all batches (embedding API calls happen here) before the lock so external
@@ -341,7 +342,7 @@ class Indexer:
         batches = list(self._generate_upsert_batches(fields_to_upsert)) if fields_to_upsert else []
 
         dropped_entity_ids: list[str] = []
-        if session is not None and not self.dry_run and (fields_to_upsert or paths_to_delete):
+        if session is not None and not self.dry_run and write_work_planned:
             acquire_search_index_write_lock(session, self.config.entity_kind)
             # Prepared work may have gone stale while it was being embedded: a concurrent
             # indexer may have written newer values, or a removal may have deleted rows.
@@ -350,23 +351,32 @@ class Indexer:
                 batches, paths_to_delete, baseline_hashes, session
             )
 
-        if paths_to_delete and session is not None:
-            if self.dry_run:
-                self.logger.debug(f"Dry Run: would have deleted {len(paths_to_delete)} stale records.")
-            else:
-                self.logger.debug(f"Deleting {len(paths_to_delete)} stale records in chunk.")
-                self._execute_batched_deletes(paths_to_delete, session)
-
-        if batches:
-            upsert_stmt = self._get_upsert_statement()
-
-            for batch in batches:
-                if self.dry_run:
-                    self.logger.debug(f"Dry Run: Would upsert {len(batch)} records.")
-                elif batch and session:
-                    session.execute(upsert_stmt, batch)
+        self._delete_stale_records(paths_to_delete, session)
+        self._execute_upsert_batches(batches, session)
 
         return sum(len(batch) for batch in batches), identical_count, dropped_entity_ids
+
+    def _delete_stale_records(self, paths_to_delete: list[tuple[str, Ltree]], session: Session | None) -> None:
+        """Delete planned stale index rows, or log them instead in dry-run mode."""
+        if not paths_to_delete or session is None:
+            return
+        if self.dry_run:
+            self.logger.debug(f"Dry Run: would have deleted {len(paths_to_delete)} stale records.")
+        else:
+            self.logger.debug(f"Deleting {len(paths_to_delete)} stale records in chunk.")
+            self._execute_batched_deletes(paths_to_delete, session)
+
+    def _execute_upsert_batches(self, batches: list[list[IndexableRecord]], session: Session | None) -> None:
+        """Execute prepared upsert batches, or log them instead in dry-run mode."""
+        if not batches:
+            return
+        upsert_stmt = self._get_upsert_statement()
+
+        for batch in batches:
+            if self.dry_run:
+                self.logger.debug(f"Dry Run: Would upsert {len(batch)} records.")
+            elif batch and session:
+                session.execute(upsert_stmt, batch)
 
     @staticmethod
     def _reject_pending_changes(session: Session) -> None:
@@ -594,6 +604,26 @@ class Indexer:
         stored = self._get_all_existing_hashes(entity_ids, session)
         alive = self._fetch_alive_ids(entity_ids, session)
 
+        kept_batches, dropped_entity_ids, counts = self._filter_stale_batches(batches, alive, stored, baseline_hashes)
+        kept_deletes, delete_cancelled = self._filter_cancelled_deletes(paths_to_delete, baseline_hashes, stored)
+
+        if delete_cancelled or any(counts.values()):
+            self.logger.info(
+                "Dropped stale index work under lock",
+                entity_kind=self.config.entity_kind.value,
+                delete_cancelled=delete_cancelled,
+                **counts,
+            )
+        return kept_batches, kept_deletes, sorted(dropped_entity_ids)
+
+    def _filter_stale_batches(
+        self,
+        batches: list[list[IndexableRecord]],
+        alive: set[str],
+        stored: dict[str, dict[str, str]],
+        baseline_hashes: dict[str, dict[str, str]],
+    ) -> tuple[list[list[IndexableRecord]], set[str], dict[str, int]]:
+        """Drop upsert records that went stale under the lock; return kept batches, dropped ids, per-reason counts."""
         dropped_entity_ids: set[str] = set()
         counts: dict[str, int] = {"overwritten_by_newer": 0, "entity_deleted": 0, "row_removed_since_planning": 0}
         kept_batches: list[list[IndexableRecord]] = []
@@ -608,23 +638,23 @@ class Indexer:
                     counts[reason] += 1
             if kept_batch:
                 kept_batches.append(kept_batch)
+        return kept_batches, dropped_entity_ids, counts
 
-        kept_deletes = []
+    def _filter_cancelled_deletes(
+        self,
+        paths_to_delete: list[tuple[str, Ltree]],
+        baseline_hashes: dict[str, dict[str, str]],
+        stored: dict[str, dict[str, str]],
+    ) -> tuple[list[tuple[str, Ltree]], int]:
+        """Cancel planned deletes whose paths were re-indexed to a changed hash after planning."""
+        kept_deletes: list[tuple[str, Ltree]] = []
         delete_cancelled = 0
         for entity_id, path in paths_to_delete:
             if self._delete_was_cancelled(entity_id, str(path), baseline_hashes, stored):
                 delete_cancelled += 1
             else:
                 kept_deletes.append((entity_id, path))
-
-        if delete_cancelled or any(counts.values()):
-            self.logger.info(
-                "Dropped stale index work under lock",
-                entity_kind=self.config.entity_kind.value,
-                delete_cancelled=delete_cancelled,
-                **counts,
-            )
-        return kept_batches, kept_deletes, sorted(dropped_entity_ids)
+        return kept_deletes, delete_cancelled
 
     @staticmethod
     def _delete_was_cancelled(
