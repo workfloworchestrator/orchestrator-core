@@ -33,6 +33,11 @@ def cache_subscription_models() -> Iterator:
     The primary usecase is to improve performance of `@computed_field` properties on product blocks
     which load other subscriptions.
 
+    Search index planning relies on this scope being the only cache: every planning
+    attempt opens one and assumes no cache is active on entry. Do not trigger
+    indexing from inside an active scope — the GraphQL ModelCacheExtension therefore
+    caches query operations only.
+
     Example usage:
         subscription = SubscriptionModel.from_subscription("...")
         with cache_subscription_models():
