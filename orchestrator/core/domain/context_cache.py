@@ -11,7 +11,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
-from collections.abc import Iterable
 from contextvars import ContextVar
 from typing import Iterator
 from uuid import UUID
@@ -25,7 +24,7 @@ __subscription_model_cache: ContextVar[dict[UUID, SubscriptionModel] | None] = C
 
 
 @contextlib.contextmanager
-def cache_subscription_models(*, fresh: bool = False) -> Iterator:
+def cache_subscription_models() -> Iterator:
     """Caches SubscriptionModels for the duration of the context.
 
     Inside this context, calling SubscriptionModel.from_subscription() twice with the same
@@ -34,17 +33,17 @@ def cache_subscription_models(*, fresh: bool = False) -> Iterator:
     The primary usecase is to improve performance of `@computed_field` properties on product blocks
     which load other subscriptions.
 
-    By default nested scopes reuse the active cache. ``fresh=True`` instead starts
-    an empty cache for this scope and restores the outer cache untouched on exit.
-    This isolates an index planning attempt from models loaded before its baseline.
-    It does not refresh SQLAlchemy's identity map; the planner handles ORM freshness.
+    Search index planning relies on this scope being the only cache: every planning
+    attempt opens one and assumes no cache is active on entry. Do not trigger
+    indexing from inside an active scope — the GraphQL ModelCacheExtension therefore
+    caches query operations only.
 
     Example usage:
         subscription = SubscriptionModel.from_subscription("...")
         with cache_subscription_models():
            subscription_dict = subscription.model_dump()
     """
-    if not fresh and __subscription_model_cache.get() is not None:
+    if __subscription_model_cache.get() is not None:
         # If it's already active in the current context, we do nothing.
         # This makes the contextmanager reentrant.
         # The outermost contextmanager will eventually reset the context.
@@ -56,41 +55,6 @@ def cache_subscription_models(*, fresh: bool = False) -> Iterator:
         yield
     finally:
         __subscription_model_cache.reset(before)
-
-
-@contextlib.contextmanager
-def no_subscription_model_cache() -> Iterator:
-    """Disables the SubscriptionModel cache for the duration of the context.
-
-    Inside this context, SubscriptionModel.from_subscription() does not reuse a domain
-    model from an enclosing cache. Its ORM loader can still reuse SQLAlchemy identity-map
-    state: this helper alone does not force a SQL query or fresh database values.
-    Retry planning separately refreshes ORM state and creates an attempt-local cache.
-
-    Writes inside the context are not cached either; on exit the previously active
-    cache (if any) is restored untouched.
-    """
-    before = __subscription_model_cache.set(None)
-    try:
-        yield
-    finally:
-        __subscription_model_cache.reset(before)
-
-
-def evict_from_cache(subscription_ids: Iterable[UUID | UUIDstr]) -> None:
-    """Remove the given subscriptions from the active model cache, if one is active.
-
-    Used by index passes that just re-read a subscription's row and are about to plan
-    from it: without eviction ``from_subscription()`` would return a model cached earlier
-    in the run instead of the freshly read state. Inert outside a cache scope (and inside
-    a ``no_subscription_model_cache()`` bypass), where there is nothing to evict.
-    """
-    if (cache := __subscription_model_cache.get()) is None:
-        return
-
-    for subscription_id in subscription_ids:
-        id_ = subscription_id if isinstance(subscription_id, UUID) else UUID(subscription_id)
-        cache.pop(id_, None)
 
 
 def get_from_cache(subscription_id: UUID | UUIDstr) -> SubscriptionModel | None:
