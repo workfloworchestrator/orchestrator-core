@@ -140,16 +140,8 @@
     "file_name": "indexer.py",
     "functions": [
       {
-        "name": "Indexer::_revalidate_planned_writes",
-        "complexity": 17
-      },
-      {
         "name": "Indexer::_generate_upsert_batches",
         "complexity": 18
-      },
-      {
-        "name": "Indexer::_process_chunk",
-        "complexity": 22
       }
     ]
   },
