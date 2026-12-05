@@ -36,8 +36,6 @@ from orchestrator.core.db.models import (
     WorkflowApschedulerJob,
     WorkflowTable,
 )
-from orchestrator.core.domain.base import SubscriptionModel
-from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.types import EntityType, ExtractedField, FieldType, IndexableRecord
 from orchestrator.core.search.indexing import rebuild_search_paths
 from orchestrator.core.search.indexing.indexer import Indexer, _maybe_begin, acquire_search_index_write_lock
@@ -809,33 +807,29 @@ def test_retry_dropped_begins_and_commits_when_it_owns_the_transaction() -> None
         _cleanup_index_race(wf_id, workflow=True)
 
 
-def test_subscription_planning_evicts_run_cached_model(generic_subscription_1, db_session) -> None:
-    """A subscription cached earlier in the run must be rebuilt fresh when its chunk is planned."""
+def test_subscription_planning_sees_updates_committed_before_its_chunk(generic_subscription_1, db_session) -> None:
+    """Updates committed before a chunk is planned must be visible to that planning attempt."""
     sub_id = UUID(generic_subscription_1)
     indexer = Indexer(
         config=ENTITY_CONFIG_REGISTRY[EntityType.SUBSCRIPTION], dry_run=False, force_index=False, chunk_size=10
     )
-    with cache_subscription_models():
-        cached = SubscriptionModel.from_subscription(sub_id)  # what an earlier chunk's computed_field would do
-        stale_description = cached.description
-        fresh_description = f"hook-updated-{sub_id}"
+    fresh_description = f"hook-updated-{sub_id}"
 
-        # A hook-style update lands before the bulk reaches this subscription's chunk.
-        db.session.execute(
-            update(SubscriptionTable)
-            .where(SubscriptionTable.subscription_id == sub_id)
-            .values(description=fresh_description)
-        )
-        db.session.flush()
+    # A hook-style update lands before the bulk reaches this subscription's chunk.
+    db.session.execute(
+        update(SubscriptionTable)
+        .where(SubscriptionTable.subscription_id == sub_id)
+        .values(description=fresh_description)
+    )
+    db.session.flush()
 
-        row = db.session.get_one(SubscriptionTable, sub_id)
-        fields_to_upsert, _deletes, _identical, _baseline = indexer._determine_changes([row], session=db.session)
+    row = db.session.get_one(SubscriptionTable, sub_id)
+    fields_to_upsert, _deletes, _identical, _baseline = indexer._determine_changes([row], session=db.session)
 
     planned_subscription_description = {
         field.value for _eid, field in fields_to_upsert if str(field.path) == "subscription.description"
     }
     assert planned_subscription_description == {fresh_description}
-    assert stale_description not in planned_subscription_description
 
 
 @pytest.mark.usefixtures("committing_db_session")

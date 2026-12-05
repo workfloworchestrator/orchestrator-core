@@ -14,7 +14,7 @@
 """Freshness across actual computed fields, SQLAlchemy state and production tasks."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import Context
 from uuid import uuid4
 
@@ -28,11 +28,7 @@ from orchestrator.core.db import db
 from orchestrator.core.db.database import SESSION_ARGUMENTS
 from orchestrator.core.db.models import AiSearchIndex, ProductTable, SubscriptionTable, WorkflowTable
 from orchestrator.core.domain import SUBSCRIPTION_MODEL_REGISTRY, SubscriptionModel
-from orchestrator.core.domain.context_cache import (
-    cache_subscription_models,
-    get_from_cache,
-    no_subscription_model_cache,
-)
+from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.embedding import EmbeddingIndexer
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing.indexer import Indexer
@@ -161,35 +157,33 @@ def test_bulk_computed_field_does_not_downgrade_an_already_newer_hook_value(comp
 
 @pytest.mark.parametrize("mode", ["plain", "force", "retry"])
 def test_planning_refreshes_a_pinned_dependency_in_the_same_session(computed_subscriptions, mode):
-    """Domain-cache bypass alone must not leave B's strongly pinned ORM row stale."""
+    """A strongly pinned ORM row in the caller's session must not leak into planning; the attempt's expiry refreshes it."""
     owner, _, dependency = computed_subscriptions
     session = db.session
     original_expire = session.expire_on_commit
     session.expire_on_commit = False
     try:
-        with cache_subscription_models():
-            pinned = SubscriptionModel.from_subscription(dependency)
-            root = session.get(SubscriptionTable, owner)
-            session.commit()  # idle retry Session, deliberately keeping stale ORM state
-            with db.wrapped_database.engine.begin() as updater:
-                updater.execute(
-                    update(SubscriptionTable)
-                    .where(SubscriptionTable.subscription_id == dependency)
-                    .values(description="B-new")
-                )
-            assert pinned.description == "B-old"
-            assert pinned.db_model.description == "B-old"
-            indexer = Indexer(ENTITY_CONFIG_REGISTRY[EntityType.SUBSCRIPTION], False, mode == "force")
-            if mode == "retry":
-                indexer._dropped_entity_ids.add(str(owner))
-                processed, _ = indexer._retry_dropped(session)
-            else:
-                processed, _, dropped = indexer._process_chunk([root], session)
-                assert dropped == []
-                session.commit()
-            assert processed > 0
-            assert get_from_cache(dependency) is pinned  # outer cache preserved, not cleared
-            assert pinned.description == "B-old"
+        pinned = SubscriptionModel.from_subscription(dependency)
+        root = session.get(SubscriptionTable, owner)
+        session.commit()  # idle retry Session, deliberately keeping stale ORM state
+        with db.wrapped_database.engine.begin() as updater:
+            updater.execute(
+                update(SubscriptionTable)
+                .where(SubscriptionTable.subscription_id == dependency)
+                .values(description="B-new")
+            )
+        assert pinned.description == "B-old"
+        assert pinned.db_model.description == "B-old"
+        indexer = Indexer(ENTITY_CONFIG_REGISTRY[EntityType.SUBSCRIPTION], False, mode == "force")
+        if mode == "retry":
+            indexer._dropped_entity_ids.add(str(owner))
+            processed, _ = indexer._retry_dropped(session)
+        else:
+            processed, _, dropped = indexer._process_chunk([root], session)
+            assert dropped == []
+            session.commit()
+        assert processed > 0
+        assert pinned.description == "B-old"
         assert _stored_value(owner) == "B-new"
     finally:
         session.expire_on_commit = original_expire
@@ -221,11 +215,10 @@ def test_dependency_reuse_is_limited_to_one_planning_attempt(computed_subscripti
     monkeypatch.setattr(SubscriptionModel, "_get_subscription", classmethod(get_subscription))
     roots = [db.session.get(SubscriptionTable, first), db.session.get(SubscriptionTable, second)]
     indexer = Indexer(ENTITY_CONFIG_REGISTRY[EntityType.SUBSCRIPTION], False, False)
-    with cache_subscription_models():
-        indexer._determine_changes(roots, db.session)
-        assert len(loads) == 1  # both roots share B within the same attempt
-        indexer._determine_changes(roots, db.session)
-        assert len(loads) == 2  # subsequent attempt cannot reuse the first one's B
+    indexer._determine_changes(roots, db.session)
+    assert len(loads) == 1  # both roots share B within the same attempt
+    indexer._determine_changes(roots, db.session)
+    assert len(loads) == 2  # subsequent attempt cannot reuse the first one's B
 
     observations = {}
     for caching in [True, False]:
@@ -239,7 +232,7 @@ def test_dependency_reuse_is_limited_to_one_planning_attempt(computed_subscripti
         before_loads = len(loads)
         event.listen(db.wrapped_database.engine, "before_cursor_execute", before_cursor)
         try:
-            with cache_subscription_models(fresh=True) if caching else no_subscription_model_cache():
+            with cache_subscription_models() if caching else nullcontext():
                 for _ in range(4):
                     assert SubscriptionModel.from_subscription(dependency).description == "B-old"
         finally:

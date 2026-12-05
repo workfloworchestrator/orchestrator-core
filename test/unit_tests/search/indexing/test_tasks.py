@@ -17,13 +17,13 @@ Covers count retrieval, indexer invocation, entity_id forwarding, dry_run/force_
 forwarding, and progress toggling.
 """
 
-from contextlib import contextmanager
 from unittest.mock import MagicMock, call, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from orchestrator.core.db.models import SubscriptionTable
+from orchestrator.core.domain.context_cache import get_from_cache, store_in_cache
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 from orchestrator.core.search.indexing.tasks import (
@@ -67,25 +67,12 @@ def _make_mock_registry_config(query_return: MagicMock) -> dict[EntityType, Magi
     return {EntityType.SUBSCRIPTION: config}
 
 
-@contextmanager
-def _noop_context():
-    yield
-
-
-def _build_patches(
-    registry: dict,
-    mock_db: MagicMock,
-    mock_indexer_cls: MagicMock,
-    cache_ctx: MagicMock | None = None,
-):
+def _build_patches(registry: dict, mock_db: MagicMock, mock_indexer_cls: MagicMock):
     """Return a list of patch context managers for run_indexing_for_entity dependencies."""
-    if cache_ctx is None:
-        cache_ctx = MagicMock(return_value=_noop_context())
     return [
         patch("orchestrator.core.search.indexing.tasks.ENTITY_CONFIG_REGISTRY", registry),
         patch("orchestrator.core.search.indexing.tasks.db", mock_db),
         patch("orchestrator.core.search.indexing.tasks.Indexer", mock_indexer_cls),
-        patch("orchestrator.core.search.indexing.tasks.cache_subscription_models", cache_ctx),
     ]
 
 
@@ -93,11 +80,10 @@ def _run_indexing(
     registry: dict,
     mock_db: MagicMock,
     mock_indexer_cls: MagicMock,
-    cache_ctx: MagicMock | None = None,
     **kwargs,
 ) -> None:
-    patches = _build_patches(registry, mock_db, mock_indexer_cls, cache_ctx)
-    with patches[0], patches[1], patches[2], patches[3]:
+    patches = _build_patches(registry, mock_db, mock_indexer_cls)
+    with patches[0], patches[1], patches[2]:
         run_indexing_for_entity(EntityType.SUBSCRIPTION, **kwargs)
 
 
@@ -147,11 +133,36 @@ def test_run_indexing_basic_calls_indexer_run():
     mock_indexer_instance = MagicMock()
     mock_indexer_cls = MagicMock(return_value=mock_indexer_instance)
 
-    cache_ctx = MagicMock(return_value=_noop_context())
-
-    _run_indexing(registry, mock_db, mock_indexer_cls, cache_ctx)
+    _run_indexing(registry, mock_db, mock_indexer_cls)
 
     mock_indexer_instance.run.assert_called_once()
+
+
+def test_run_indexing_does_not_hold_an_open_cache_scope_across_run():
+    """Cache scoping belongs to each planning attempt; the task must not wrap the whole run in one."""
+    stmt = _make_mock_stmt()
+    config = MagicMock()
+    config.get_all_query.return_value = stmt
+    registry = {EntityType.SUBSCRIPTION: config}
+
+    mock_db = MagicMock()
+    mock_db.session.execute.return_value.scalars.return_value = iter([])
+    observed: list[bool] = []
+
+    def fake_run(_entities):
+        marker = MagicMock()
+        marker.subscription_id = uuid4()
+        store_in_cache(marker)  # only lands when a cache scope is active
+        observed.append(get_from_cache(marker.subscription_id) is None)
+        return 0
+
+    mock_indexer = MagicMock()
+    mock_indexer.run.side_effect = fake_run
+    mock_indexer_cls = MagicMock(return_value=mock_indexer)
+
+    _run_indexing(registry, mock_db, mock_indexer_cls)
+
+    assert observed == [True]
 
 
 def test_run_indexing_entity_id_forwarded():
@@ -163,9 +174,8 @@ def test_run_indexing_entity_id_forwarded():
     mock_db = MagicMock()
     mock_db.session.execute.return_value.scalars.return_value = iter([object()])
     mock_indexer_cls = MagicMock(return_value=MagicMock())
-    cache_ctx = MagicMock(return_value=_noop_context())
 
-    _run_indexing(registry, mock_db, mock_indexer_cls, cache_ctx, entity_id=VALID_UUID)
+    _run_indexing(registry, mock_db, mock_indexer_cls, entity_id=VALID_UUID)
 
     config.get_all_query.assert_called_once_with(VALID_UUID)
 
@@ -187,9 +197,8 @@ def test_run_indexing_dry_run_force_index_forwarded(dry_run, force_index):
     mock_db = MagicMock()
     mock_db.session.execute.return_value.scalars.return_value = iter([])
     mock_indexer_cls = MagicMock(return_value=MagicMock())
-    cache_ctx = MagicMock(return_value=_noop_context())
 
-    _run_indexing(registry, mock_db, mock_indexer_cls, cache_ctx, dry_run=dry_run, force_index=force_index)
+    _run_indexing(registry, mock_db, mock_indexer_cls, dry_run=dry_run, force_index=force_index)
 
     _, kwargs = mock_indexer_cls.call_args
     assert kwargs["dry_run"] is dry_run
@@ -206,13 +215,11 @@ def test_run_indexing_show_progress_triggers_entity_count():
     mock_db.session.execute.return_value.scalar.return_value = 7
     mock_db.session.execute.return_value.scalars.return_value = iter([])
     mock_indexer_cls = MagicMock(return_value=MagicMock())
-    cache_ctx = MagicMock(return_value=_noop_context())
 
     with (
         patch("orchestrator.core.search.indexing.tasks.ENTITY_CONFIG_REGISTRY", registry),
         patch("orchestrator.core.search.indexing.tasks.db", mock_db),
         patch("orchestrator.core.search.indexing.tasks.Indexer", mock_indexer_cls),
-        patch("orchestrator.core.search.indexing.tasks.cache_subscription_models", cache_ctx),
         patch("orchestrator.core.search.indexing.tasks._get_entity_count", return_value=7) as mock_count,
     ):
         run_indexing_for_entity(EntityType.SUBSCRIPTION, show_progress=True)
@@ -229,13 +236,11 @@ def test_run_indexing_show_progress_false_skips_entity_count():
     mock_db = MagicMock()
     mock_db.session.execute.return_value.scalars.return_value = iter([])
     mock_indexer_cls = MagicMock(return_value=MagicMock())
-    cache_ctx = MagicMock(return_value=_noop_context())
 
     with (
         patch("orchestrator.core.search.indexing.tasks.ENTITY_CONFIG_REGISTRY", registry),
         patch("orchestrator.core.search.indexing.tasks.db", mock_db),
         patch("orchestrator.core.search.indexing.tasks.Indexer", mock_indexer_cls),
-        patch("orchestrator.core.search.indexing.tasks.cache_subscription_models", cache_ctx),
         patch("orchestrator.core.search.indexing.tasks._get_entity_count") as mock_count,
     ):
         run_indexing_for_entity(EntityType.SUBSCRIPTION, show_progress=False)

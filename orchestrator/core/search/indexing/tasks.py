@@ -22,7 +22,6 @@ from sqlalchemy.orm import Session
 
 from orchestrator.core.db import db
 from orchestrator.core.db.models import AiSearchIndex
-from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.core.validators import is_uuid
 from orchestrator.core.search.indexing.indexer import Indexer, _maybe_begin, acquire_search_index_write_lock
@@ -101,8 +100,7 @@ def run_indexing_for_entity(
             total_count=total_count,
         )
 
-        with cache_subscription_models():
-            indexer.run(entities)
+        indexer.run(entities)
 
 
 def _remove_entity_from_index(

@@ -30,7 +30,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db.models import SubscriptionTable, WorkflowApschedulerJob, WorkflowTable
-from orchestrator.core.domain.context_cache import cache_subscription_models, get_from_cache, store_in_cache
+from orchestrator.core.domain.context_cache import get_from_cache, store_in_cache
 from orchestrator.core.search.core.types import EntityType, ExtractedField, FieldType, IndexableRecord
 from orchestrator.core.search.indexing.indexer import Indexer, _maybe_begin, _maybe_progress
 
@@ -1598,41 +1598,8 @@ def test_retry_begins_transaction_before_reloading(mock_config: MagicMock) -> No
     assert order == ["begin", "load", "begin", "load"]
 
 
-def test_retry_runs_with_fresh_subscription_models(mock_config: MagicMock) -> None:
-    """Retry replanning must not observe first-pass cached subscription models.
-
-    Asserted by behavior INSIDE a nonempty retry pass: a model cached before the retry
-    must be invisible to code running within the retry, and visible again after it.
-    """
-    idx = Indexer(config=mock_config, dry_run=False, force_index=False, chunk_size=10)
-    idx._dropped_entity_ids.add(ENTITY_ID)
-    cached = MagicMock()
-    cached.subscription_id = UUID(ENTITY_ID)
-    observed: dict[str, object] = {}
-
-    def fake_process(rows, session):
-        observed["inside"] = get_from_cache(UUID(ENTITY_ID))
-        return (len(rows), 0, [])
-
-    with cache_subscription_models():
-        store_in_cache(cached)
-        session = MagicMock()
-        session.in_transaction.return_value = False  # run()-owned: retry proceeds
-        with (
-            patch.object(idx, "_load_source_entities", return_value=[MagicMock()]),
-            patch.object(idx, "_process_chunk", side_effect=fake_process),
-        ):
-            processed, _identical = idx._retry_dropped(session)
-        observed["after"] = get_from_cache(UUID(ENTITY_ID))
-
-    assert processed == 1
-    assert observed["inside"] is None  # cache bypassed for the whole retry pass
-    assert observed["after"] is cached  # outer cache restored afterwards
-
-
 # ---------------------------------------------------------------------------
-# Round 2 re-review regressions: transaction ownership, dry-run deletes,
-# subscription model cache eviction on source reload
+# Round 2 re-review regressions: transaction ownership, dry-run deletes
 # ---------------------------------------------------------------------------
 
 
@@ -1713,27 +1680,6 @@ def test_dry_run_with_session_does_not_execute_deletes(mock_config: MagicMock, m
     assert processed == 0
     assert dropped == []
     session.execute.assert_not_called()
-
-
-def test_load_source_entities_evicts_subscription_models(mock_config: MagicMock) -> None:
-    """Planned subscription ids are evicted so the traverser rebuilds models from fresh state."""
-    idx = _make_indexer(mock_config, dry_run=False)
-    with patch("orchestrator.core.search.indexing.indexer.evict_from_cache") as evict:
-        idx._load_source_entities([ENTITY_ID], MagicMock())
-    evict.assert_called_once_with([ENTITY_ID])
-
-
-def test_load_source_entities_does_not_evict_non_subscription_ids() -> None:
-    """Schedule ids are plain strings: they must never reach the UUID-keyed cache eviction."""
-    config = MagicMock()
-    config.entity_kind = EntityType.SCHEDULE
-    config.pk_name = "schedule_id"
-    config.table = WorkflowApschedulerJob
-    config.get_all_query.return_value = select(WorkflowApschedulerJob)
-    idx = Indexer(config=config, dry_run=False, force_index=False, chunk_size=10)
-    with patch("orchestrator.core.search.indexing.indexer.evict_from_cache") as evict:
-        idx._load_source_entities(["not-a-uuid"], MagicMock())
-    evict.assert_not_called()
 
 
 def test_retry_dropped_skipped_when_transaction_borrowed(mock_config: MagicMock) -> None:
@@ -1902,10 +1848,10 @@ def test_process_chunk_accepts_read_committed_session(
     assert (processed, identical, dropped) == (0, 0, [])
 
 
-def test_subscription_attempt_expires_after_baseline_and_restores_cache_on_failure(
+def test_subscription_attempt_expires_after_baseline_and_does_not_leak_cache_on_failure(
     mock_config: MagicMock, mock_entity: MagicMock
 ) -> None:
-    """Expiry before baseline or inherited cache reuse can admit pre-baseline values."""
+    """Expiry before baseline can admit pre-baseline values; an aborted attempt must not leak its cache."""
     idx = _make_indexer(mock_config, dry_run=False)
     session = MagicMock()
     calls = []
@@ -1921,22 +1867,50 @@ def test_subscription_attempt_expires_after_baseline_and_restores_cache_on_failu
 
     def traverse(*_args, **_kwargs):
         calls.append("traverse")
-        assert get_from_cache(dependency.subscription_id) is None
+        assert get_from_cache(dependency.subscription_id) is None  # the attempt starts empty
         store_in_cache(MagicMock(subscription_id=dependency.subscription_id))
         raise ValueError("traversal failed")
 
     session.expire_all.side_effect = lambda: calls.append("expire")
-    with cache_subscription_models():
-        store_in_cache(dependency)
-        with (
-            patch.object(idx, "_get_all_existing_hashes", side_effect=baseline),
-            patch.object(idx, "_load_source_entities", side_effect=reload),
-            patch.object(mock_config.traverser, "get_fields", side_effect=traverse),
-            pytest.raises(ValueError, match="traversal failed"),
-        ):
-            idx._determine_changes([mock_entity], session)
-        assert get_from_cache(dependency.subscription_id) is dependency
+    with (
+        patch.object(idx, "_get_all_existing_hashes", side_effect=baseline),
+        patch.object(idx, "_load_source_entities", side_effect=reload),
+        patch.object(mock_config.traverser, "get_fields", side_effect=traverse),
+        pytest.raises(ValueError, match="traversal failed"),
+    ):
+        idx._determine_changes([mock_entity], session)
+    assert get_from_cache(dependency.subscription_id) is None  # a failed attempt leaks nothing outward
     assert calls == ["baseline", "expire", "reload", "traverse"]
+
+
+def test_consecutive_planning_attempts_do_not_share_cached_models(
+    mock_config: MagicMock, mock_entity: MagicMock, mock_fields: list[ExtractedField]
+) -> None:
+    """Every planning attempt opens its own empty cache: a model stored by one attempt is invisible to the next."""
+    idx = _make_indexer(mock_config, dry_run=False)
+    session = MagicMock()
+    session.connection.return_value.get_isolation_level.return_value = "READ COMMITTED"
+    session.connection.return_value.connection.dbapi_connection.autocommit = False
+    seen: list[object | None] = []
+    dependency = MagicMock(subscription_id=uuid4())
+
+    def traverse(*_args, **_kwargs):
+        seen.append(get_from_cache(dependency.subscription_id))
+        store_in_cache(dependency)
+        return mock_fields
+
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value={}),
+        patch.object(idx, "_load_source_entities", return_value=[mock_entity]),
+        patch.object(mock_config.traverser, "get_fields", side_effect=traverse),
+        patch("orchestrator.core.search.indexing.indexer.acquire_search_index_write_lock"),
+        patch.object(idx, "_generate_upsert_batches", return_value=[]),
+        patch.object(idx, "_revalidate_planned_writes", return_value=([], [], [])),
+    ):
+        idx._process_chunk([mock_entity], session=session)
+        idx._process_chunk([mock_entity], session=session)
+
+    assert seen == [None, None]
 
 
 @pytest.mark.parametrize("path", ["dry_run", "no_session", "non_subscription"])

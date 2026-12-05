@@ -27,11 +27,7 @@ from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db import db
 from orchestrator.core.db.models import AiSearchIndex
-from orchestrator.core.domain.context_cache import (
-    cache_subscription_models,
-    evict_from_cache,
-    no_subscription_model_cache,
-)
+from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.embedding import EmbeddingIndexer
 from orchestrator.core.search.core.types import EntityType, ExtractedField, IndexableRecord
 from orchestrator.core.search.indexing.registry import EntityConfig
@@ -252,11 +248,11 @@ class Indexer:
 
         Reloads each partition through the config's own query, inside the transaction that
         is about to write, so the retry plans from state at least as fresh as the drop.
-        The inherited subscription model cache is bypassed; each actual planning attempt
-        also refreshes ORM state and creates its own model cache after its baseline read.
-        Work dropped again by
-        revalidation is logged and abandoned: looping on a continuously updated entity would
-        starve the run, and the next scheduled reindex picks the leftovers up.
+        Each planning attempt opens its own empty model cache and refreshes ORM state
+        after its baseline read; callers must not hold an active model cache around
+        indexing. Work dropped again by revalidation is logged and abandoned: looping on
+        a continuously updated entity would starve the run, and the next scheduled reindex
+        picks the leftovers up.
 
         When the caller owns the transaction (on the Session or its bound Connection),
         the retry is skipped:
@@ -286,19 +282,18 @@ class Indexer:
         processed = 0
         identical = 0
         second_pass_drops: set[str] = set()
-        with no_subscription_model_cache():
-            for i in range(0, len(entity_ids), self.chunk_size):
-                partition = entity_ids[i : i + self.chunk_size]
-                with _maybe_begin(session, allow_borrow=False):
-                    # Reload inside the transaction: executing before it would autobegin and
-                    # the next session.begin() would raise. Only rows still in the source
-                    # (config filters included) are retried.
-                    rows = self._load_source_entities(partition, session)
-                    if rows:
-                        chunk_processed, chunk_identical, chunk_dropped = self._process_chunk(rows, session)
-                        processed += chunk_processed
-                        identical += chunk_identical
-                        second_pass_drops.update(chunk_dropped)
+        for i in range(0, len(entity_ids), self.chunk_size):
+            partition = entity_ids[i : i + self.chunk_size]
+            with _maybe_begin(session, allow_borrow=False):
+                # Reload inside the transaction: executing before it would autobegin and
+                # the next session.begin() would raise. Only rows still in the source
+                # (config filters included) are retried.
+                rows = self._load_source_entities(partition, session)
+                if rows:
+                    chunk_processed, chunk_identical, chunk_dropped = self._process_chunk(rows, session)
+                    processed += chunk_processed
+                    identical += chunk_identical
+                    second_pass_drops.update(chunk_dropped)
 
         if second_pass_drops:
             self.logger.warning(
@@ -421,6 +416,9 @@ class Indexer:
 
         Filters (e.g. soft-delete), column types and eager loads are exactly what the indexer
         would see on a fresh run, so plans are never built from a stale stream snapshot.
+
+        SubscriptionModel.from_subscription() reads rows through the ambient db.session, so
+        subscription planning is only correct on that session — which run() always is.
         """
         if not entity_ids:
             return []
@@ -429,36 +427,19 @@ class Indexer:
         stmt = (
             self.config.get_all_query(None).where(pk_column.in_(entity_ids)).execution_options(populate_existing=True)
         )
-        rows = list(session.execute(stmt).scalars().all())
-        if self.config.entity_kind == EntityType.SUBSCRIPTION:
-            # SubscriptionTraverser rebuilds models via SubscriptionModel.from_subscription(),
-            # which prefers a model cached earlier in the run over the database. Evict the ids
-            # about to be planned so traversal sees the state this reload just read.
-            #
-            # Note: from_subscription() reads rows through the AMBIENT db.session, so
-            # subscription planning is only correct on that session — which run() always
-            # is. Direct callers planning on a foreign session do not get aligned
-            # transaction visibility here or in the traverser.
-            evict_from_cache(entity_ids)
-        return rows
+        return list(session.execute(stmt).scalars().all())
 
-    @contextmanager
-    def _planning_model_cache(self, session: Session | None) -> Iterator[None]:
-        """Isolate subscription ORM/domain state read after this attempt's baseline.
+    def _expire_planning_session_orm(self, session: Session | None) -> None:
+        """Expire the clean planning Session so its reload repopulates from committed state.
 
-        Domain-cache bypass alone can rebuild models from a stale pinned ORM object.
-        Expire only the clean planning Session, never a different ambient Session.
-        Dependencies loaded during this attempt may be shared within it, not with
-        earlier chunks or retry attempts. The caller's outer domain cache is restored.
+        Only subscription write planning owns this: computed fields rebuild dependency
+        models through the identity map, and a strongly pinned row stays stale without
+        expiry. Cached domain models are the attempt cache scope's concern, not this.
         """
         if session is None or self.dry_run or self.config.entity_kind != EntityType.SUBSCRIPTION:
-            yield
             return
-
         self._reject_pending_changes(session)
         session.expire_all()
-        with cache_subscription_models(fresh=True):
-            yield
 
     def _reload_entities_for_planning(self, entity_ids: list[str], session: Session) -> list[DatabaseEntity]:
         """Reload source entities and report any that disappeared before planning."""
@@ -518,10 +499,11 @@ class Indexer:
             entity_ids = [str(getattr(e, self.config.pk_name)) for e in entities]
             existing_hashes = self._get_all_existing_hashes(entity_ids, read_session)
 
-            # Baseline first, then fresh ORM AND domain state. Pre-baseline dependency
-            # cache hits can otherwise downgrade an already-newer computed path even
-            # when the source root is freshly populated and the index never changes back.
-            with self._planning_model_cache(session):
+            # Baseline first, then fresh ORM AND domain state. Every planning attempt gets its
+            # own empty model cache; pre-baseline dependency cache hits can otherwise downgrade
+            # an already-newer computed path even when the source root is freshly populated.
+            with cache_subscription_models():
+                self._expire_planning_session_orm(session)
                 if session is not None and not self.dry_run:
                     entities = self._reload_entities_for_planning(entity_ids, read_session)
                 changes = [self._determine_entity_changes(entity, existing_hashes) for entity in entities]
