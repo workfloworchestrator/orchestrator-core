@@ -81,14 +81,16 @@ logger = structlog.get_logger(__name__)
 def _build_lifespan(
     startup_functions: list[Callable],
     shutdown_functions: list[Callable],
-    get_mcp_app: Callable[[], Starlette | None],
+    start_mcp_app: Callable[[], Starlette | None],
 ) -> Callable[[FastAPI], Any]:
     """Build an ASGI lifespan that runs the app's startup/shutdown callbacks.
 
-    ``get_mcp_app`` is called at startup time (not build time) so the MCP
-    sub-app mounted later in ``__init__``, is visible. When MCP is enabled
-    its sub-app's lifespan is composed in so the streamable HTTP session
-    manager starts and stops with the parent app.
+    ``start_mcp_app`` is called at startup time (not build time) so the MCP
+    server is generated from every route registered by then, including the
+    ones an application adds after constructing ``OrchestratorCore``. It
+    returns the MCP sub-app, or ``None`` when MCP is disabled. The sub-app's
+    lifespan is composed in so the streamable HTTP session manager starts
+    and stops with the parent app.
     """
 
     async def _run_all(fns: list[Callable]) -> None:
@@ -101,7 +103,7 @@ def _build_lifespan(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _run_all(startup_functions)
         try:
-            mcp_app = get_mcp_app()
+            mcp_app = start_mcp_app()
             if mcp_app is not None:
                 async with mcp_app.router.lifespan_context(app):
                     yield
@@ -190,7 +192,7 @@ class OrchestratorCore(FastAPI):
             redoc_url=redoc_url,
             version=version,
             default_response_class=default_response_class,
-            lifespan=_build_lifespan(startup_functions, shutdown_functions, lambda: self._mcp_app),
+            lifespan=_build_lifespan(startup_functions, shutdown_functions, self._mount_mcp),
             **kwargs,
         )
 
@@ -224,11 +226,6 @@ class OrchestratorCore(FastAPI):
             metrics_app = make_asgi_app(registry=ORCHESTRATOR_METRICS_REGISTRY)
             self.mount("/api/metrics", metrics_app)
 
-        if base_settings.MCP_ENABLED:
-            from orchestrator.core.mcp.server import mount_mcp
-
-            self._mcp_app = mount_mcp(self)
-
         # Pre-warm the lazily imported litellm so the first embedding call at runtime
         # does not pay the import cost (no-op unless EMBEDDING_API_ENABLED is set).
         prewarm_embedding_dependencies()
@@ -236,6 +233,18 @@ class OrchestratorCore(FastAPI):
         @self.router.get("/", response_model=str, response_class=JSONResponse, include_in_schema=False)
         async def _index() -> str:
             return "Orchestrator Core"
+
+    def _mount_mcp(self) -> Starlette | None:
+        """Mount the MCP server when ``MCP_ENABLED``, generated from the routes registered so far.
+
+        Runs at startup rather than in ``__init__``: the server's tools are a snapshot of the app's routes, and an
+        application includes its own routers after constructing ``OrchestratorCore``.
+        """
+        if self.base_settings.MCP_ENABLED:
+            from orchestrator.core.mcp.server import mount_mcp
+
+            self._mcp_app = mount_mcp(self)
+        return self._mcp_app
 
     def add_sentry(
         self,

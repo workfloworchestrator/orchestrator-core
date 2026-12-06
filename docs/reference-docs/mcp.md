@@ -28,7 +28,7 @@ The MCP sub-app is opt-in:
     MCP_ENABLED=True
     ```
 
-When enabled, `OrchestratorCore.__init__` mounts the sub-app at `/mcp` and composes its ASGI lifespan into the parent app's lifespan so the stream-able HTTP session manager starts and stops with the orchestrator.
+When enabled, `OrchestratorCore` mounts the sub-app at `/mcp` when the app starts and composes its ASGI lifespan into the parent app's lifespan so the stream-able HTTP session manager starts and stops with the orchestrator. The tools are generated at that moment, so they include the routes your application registers after constructing `OrchestratorCore` (for instance with `app.include_router(...)`) and need no extra step.
 
 Transport: **streamable HTTP** (`/mcp/`). Configure your MCP client (e.g. Claude Desktop, an agent framework) to talk to that URL.
 
@@ -79,7 +79,7 @@ The walk and the schema are pydantic-forms': `pydantic_forms.core.walk_form` giv
 ## Extending
 <!-- diataxis: -->
 
-To expose a new tool, add a FastAPI route tagged with `AgentTag.EXPOSED`. The route is then picked up automatically on the next app start — no MCP-specific glue code required.
+To expose a new tool, add a FastAPI route tagged with `AgentTag.EXPOSED`. The route is then picked up automatically on the next app start, whether it belongs to core or to your own application's routers — no MCP-specific glue code required. Routes added once the app is running are not picked up.
 
 ```python
 from orchestrator.core.agent_tags import AgentTag
