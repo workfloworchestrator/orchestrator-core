@@ -24,7 +24,12 @@ from orchestrator.core.db import db
 from orchestrator.core.db.models import AiSearchIndex
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.core.validators import is_uuid
-from orchestrator.core.search.indexing.indexer import Indexer, _maybe_begin, acquire_search_index_write_lock
+from orchestrator.core.search.indexing.indexer import (
+    Indexer,
+    _has_external_transaction,
+    _maybe_begin,
+    acquire_search_index_write_lock,
+)
 from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 
 logger = structlog.get_logger(__name__)
@@ -33,6 +38,22 @@ logger = structlog.get_logger(__name__)
 #: chunk are materialized in memory before the write lock is taken; see
 #: `run_indexing_for_all_entities`.
 DEFAULT_BULK_CHUNK_SIZE = 200
+#: The largest chunk size the statements a chunk binds stay inside PostgreSQL's limits for: the
+#: stale-path delete binds two parameters per path and the cleanup and baseline lookups bind one
+#: parameter per id, and a list that long also risks the server's expression depth.
+MAX_CHUNK_SIZE = 1000
+
+
+def _validate_chunk_size(chunk_size: int) -> None:
+    """Reject a chunk size the SQL a chunk builds cannot carry.
+
+    Raises:
+        ValueError: Outside `1..MAX_CHUNK_SIZE`. Zero or fewer would break or silently skip
+            stale-path delete batching; more would exceed PostgreSQL's bind-parameter limit or
+            expression depth and abort the chunk.
+    """
+    if not 1 <= chunk_size <= MAX_CHUNK_SIZE:
+        raise ValueError(f"chunk_size must be between 1 and {MAX_CHUNK_SIZE}, got {chunk_size}")
 
 
 def _get_entity_count(stmt: Any) -> int | None:
@@ -68,12 +89,16 @@ def run_indexing_for_entity(
         force_index (bool): When True, re-indexes all fields regardless of
             existing hashes.
         chunk_size (int): Number of rows fetched per round-trip and passed to
-            the indexer per batch.
+            the indexer per batch. Must be between 1 and `MAX_CHUNK_SIZE`.
         show_progress (bool): When True, logs progress for each processed entity.
 
     Returns:
         None
+
+    Raises:
+        ValueError: If `chunk_size` is outside `1..MAX_CHUNK_SIZE`.
     """
+    _validate_chunk_size(chunk_size)
     config = ENTITY_CONFIG_REGISTRY[entity_kind]
 
     stmt = config.get_all_query(entity_id)
@@ -81,6 +106,11 @@ def run_indexing_for_entity(
     read_session = db.session
     # Protect the originating Session for the complete read/iteration pipeline,
     # not just Indexer planning: counting and the initial execute can autoflush too.
+    # The removal below owns a scope of its own and so needs this session's connection
+    # back; only a transaction this call began on an engine-bound session is ours to end.
+    # A transaction the caller brought, or one begun on a connection bound from outside,
+    # is not ours to roll back.
+    read_transaction_is_ours = not read_session.in_transaction() and not _has_external_transaction(read_session)
     with read_session.no_autoflush if dry_run else nullcontext():
         total_count = _get_entity_count(stmt) if show_progress else None
 
@@ -88,6 +118,10 @@ def run_indexing_for_entity(
         entities = peekable(read_session.execute(stmt).scalars())
 
         if entity_id and not entities:
+            if read_transaction_is_ours:
+                # A pool sized to a single connection would otherwise have none left to give
+                # the removal's scope while this stream still holds one.
+                read_session.rollback()
             _remove_entity_from_index(entity_kind, entity_id, dry_run)
             return
 
@@ -158,7 +192,8 @@ def run_indexing_for_all_entities(force_index: bool = False, chunk_size: int = D
 
     Args:
         force_index (bool): When True, re-indexes all fields regardless of existing hashes.
-        chunk_size (int): Entities per index transaction; must be >= 1. The default is
+        chunk_size (int): Entities per index transaction; must be between 1 and
+            `MAX_CHUNK_SIZE`. The default is
             conservatively small because embedding batches of a chunk are materialized in
             memory before the write lock is taken, so retained embedding-vector memory scales
             as roughly chunk_size × embeddable fields per entity × 48 KiB per 1536-dim vector.
@@ -169,11 +204,11 @@ def run_indexing_for_all_entities(force_index: bool = False, chunk_size: int = D
             smaller chunks can issue more (smaller) embedding API requests.
 
     Raises:
-        ValueError: If `chunk_size` is less than 1; a zero or negative size would break or
-            silently skip stale-path delete batching.
+        ValueError: If `chunk_size` is outside `1..MAX_CHUNK_SIZE`; a zero or negative size would
+            break or silently skip stale-path delete batching, and a larger one would exceed
+            PostgreSQL's bind-parameter limit or expression depth and abort the chunk.
     """
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    _validate_chunk_size(chunk_size)
 
     for entity_kind in ENTITY_CONFIG_REGISTRY:
         logger.info("Indexing entities", entity_kind=entity_kind.value)

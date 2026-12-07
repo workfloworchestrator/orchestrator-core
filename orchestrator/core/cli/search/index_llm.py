@@ -18,6 +18,7 @@ import typer
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing import (
     DEFAULT_BULK_CHUNK_SIZE,
+    MAX_CHUNK_SIZE,
     rebuild_search_paths,
     run_indexing_for_all_entities,
     run_indexing_for_entity,
@@ -34,7 +35,14 @@ ForceIndex = Annotated[bool, typer.Option(help="Force re-index (ignore hash cach
 ShowProgress = Annotated[bool, typer.Option(help="Show per-entity progress")]
 ChunkSize = Annotated[
     int,
-    typer.Option(min=1, help="Entities per index transaction; lower it if the reindex needs too much memory"),
+    typer.Option(
+        min=1,
+        max=MAX_CHUNK_SIZE,
+        help=(
+            "Entities per index transaction; lower it if the reindex needs too much memory. "
+            "The ceiling keeps the statements this size binds under PostgreSQL's limits."
+        ),
+    ),
 ]
 
 
@@ -282,13 +290,13 @@ def all_command(force_index: ForceIndex = False, chunk_size: ChunkSize = DEFAULT
 
     Args:
         force_index: Re-index every field, ignoring the content hashes.
-        chunk_size: Entities per index transaction (>= 1); with embeddings enabled, retained vector memory scales with it.
+        chunk_size: Entities per index transaction (1 to 1000); with embeddings enabled, retained vector memory scales with it.
 
     CLI Options:
         ```shell
         Options:
             --force-index / --no-force-index  Force re-index (ignore hash cache)  [default: no-force-index]
-            --chunk-size <int range> [x>=1]   Positive number of entities per index transaction; lower it if the reindex needs too much memory  [default: 200]
+            --chunk-size <int range> [x=1..1000]   Number of entities per index transaction; lower it if the reindex needs too much memory  [default: 200]
             --help                            Show this message and exit.
         ```
     """

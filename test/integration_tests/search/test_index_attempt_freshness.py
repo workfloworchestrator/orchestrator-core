@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import computed_field
-from sqlalchemy import event, select, text, update
+from sqlalchemy import create_engine, event, select, text, update
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
 from sqlalchemy_utils.types.ltree import Ltree
 
@@ -357,6 +357,22 @@ def test_missing_removal_preserves_a_newer_restored_workflow_index(missing_workf
     run_indexing_for_entity(EntityType.WORKFLOW, entity_id)
     assert hook_values == ["newer-hook-value"]
     assert _workflow_index_value(missing_workflow) == "newer-hook-value"
+
+
+def test_missing_entity_removal_fits_in_a_single_connection_pool(missing_workflow, monkeypatch):
+    """The removal must not wait for a second connection while the stream still holds the first.
+
+    Indexing one entity streams it on the ambient session; when it is gone the removal owns a scope
+    of its own. A deployment pinned to a single connection has no other to give, so the stream's
+    transaction has to end first. A short pool timeout keeps a regression fast instead of hanging.
+    """
+    engine = create_engine(db.wrapped_database.engine.url, pool_size=1, max_overflow=0, pool_timeout=2, future=True)
+    try:
+        with _task_sessions_bound_to(monkeypatch, engine):
+            run_indexing_for_entity(EntityType.WORKFLOW, str(missing_workflow))
+        assert _workflow_index_value(missing_workflow) is None
+    finally:
+        engine.dispose()
 
 
 def test_missing_removal_commits_and_releases_its_lock(missing_workflow):

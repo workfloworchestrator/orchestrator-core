@@ -27,6 +27,7 @@ from orchestrator.core.domain.context_cache import get_from_cache, store_in_cach
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 from orchestrator.core.search.indexing.tasks import (
+    MAX_CHUNK_SIZE,
     _get_entity_count,
     _remove_entity_from_index,
     run_indexing_for_all_entities,
@@ -348,9 +349,16 @@ def test_run_indexing_for_all_entities_bounds_default_chunk_size():
     assert [c.kwargs["chunk_size"] for c in manager.index_entity.call_args_list] == [200] * len(ENTITY_CONFIG_REGISTRY)
 
 
-@pytest.mark.parametrize("bad_size", [pytest.param(0, id="zero"), pytest.param(-1, id="negative")])
-def test_run_indexing_for_all_entities_rejects_nonpositive_chunk_size(bad_size):
-    """A nonpositive size would break delete batching (range step 0) or silently skip deletes."""
+@pytest.mark.parametrize(
+    "bad_size",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(-1, id="negative"),
+        pytest.param(MAX_CHUNK_SIZE + 1, id="above-the-ceiling"),
+    ],
+)
+def test_run_indexing_for_all_entities_rejects_a_chunk_size_the_sql_cannot_carry(bad_size):
+    """A nonpositive size breaks delete batching; one above the ceiling exceeds PostgreSQL's limits."""
     manager = MagicMock()
     with (
         patch("orchestrator.core.search.indexing.tasks.run_indexing_for_entity", manager.index_entity),
@@ -360,6 +368,61 @@ def test_run_indexing_for_all_entities_rejects_nonpositive_chunk_size(bad_size):
             run_indexing_for_all_entities(chunk_size=bad_size)
 
     assert manager.mock_calls == []
+
+
+def test_run_indexing_for_entity_accepts_the_ceiling_and_rejects_what_is_above_it():
+    """The per-entity entry point carries the same bound, so both entry points agree on it."""
+    query = MagicMock()
+    query.execution_options.return_value = query
+    _run_indexing(
+        _make_mock_registry_config(query),
+        _make_mock_db(),
+        MagicMock(),
+        chunk_size=MAX_CHUNK_SIZE,
+    )
+    with pytest.raises(ValueError, match="chunk_size"):
+        _run_indexing(
+            _make_mock_registry_config(query),
+            _make_mock_db(),
+            MagicMock(),
+            chunk_size=MAX_CHUNK_SIZE + 1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("transaction_was_open", "bound_to_external", "rolls_back"),
+    [
+        pytest.param(False, False, True, id="the_stream_began_it"),
+        pytest.param(True, False, False, id="the_caller_brought_it"),
+        pytest.param(False, True, False, id="the_connection_brought_it"),
+    ],
+)
+def test_missing_entity_removal_gets_its_connection_back_first(transaction_was_open, bound_to_external, rolls_back):
+    """The removal owns a scope of its own, so the stream's transaction must end before it starts.
+
+    A pool sized to a single connection has no second connection to give otherwise. A transaction
+    the caller arrived with is not ours to end.
+    """
+    config = MagicMock()
+    config.get_all_query.return_value = _make_mock_stmt()
+    mock_db = MagicMock()
+    mock_db.session.execute.return_value.scalars.return_value = iter([])
+    mock_db.session.in_transaction.return_value = transaction_was_open
+    order: list[str] = []
+    mock_db.session.rollback.side_effect = lambda: order.append("rollback")
+
+    def remove(*_args, **_kwargs):
+        order.append("remove")
+
+    with (
+        patch("orchestrator.core.search.indexing.tasks.ENTITY_CONFIG_REGISTRY", {EntityType.SUBSCRIPTION: config}),
+        patch("orchestrator.core.search.indexing.tasks.db", mock_db),
+        patch("orchestrator.core.search.indexing.tasks._remove_entity_from_index", side_effect=remove),
+        patch("orchestrator.core.search.indexing.tasks._has_external_transaction", return_value=bound_to_external),
+    ):
+        run_indexing_for_entity(EntityType.SUBSCRIPTION, entity_id=VALID_UUID)
+
+    assert order == (["rollback", "remove"] if rolls_back else ["remove"])
 
 
 # ---------------------------------------------------------------------------

@@ -388,7 +388,13 @@ class Indexer:
         One DELETE scoped to this entity kind and the queued ids decides what to remove, with a
         correlated NOT EXISTS re-checking source existence (config filters included) at the delete's
         own statement snapshot. A restore committed after the reload above but before that snapshot
-        still wins, so a live entity's rows are never removed.
+        still wins, so the rows of an entity whose source key is canonical are never removed.
+
+        The re-check can only match the canonical spelling of an id, because that is what the index
+        stores. A queued id spelled differently from its own UUID — a string-keyed source such as
+        schedules, written outside core — is skipped rather than risk deleting an entity that is
+        still there, and its rows are left exactly as they were. Two spellings of one UUID are
+        therefore not both protected: only the canonical one is.
 
         Two limitations are accepted rather than engineered around:
 

@@ -142,22 +142,22 @@ entity, the indexer deletes the embeddings of that type that no index row refere
 example after a field changed or an entity was removed. Runs for a single entity, such as the
 re-index on process exit, do not clean up, and neither does `--dry-run`. Embeddings of other entity
 types are left alone. Embeddings written by the same run are safe. An orphan that a concurrent run
-reuses can be deleted by a full run before the concurrent run commits its index row. This heals
-itself, because the next run treats a hash without an embeddings row as changed and embeds the text
-again.
+reuses can be deleted by a full run before the concurrent run commits its index row. Work planned
+against a vector the re-check under the lock finds missing is dropped and queued for the bounded
+retry — which costs no embedding call, because the text is embedded again from the dropped work. A
+hash with no embeddings row is treated as changed by the next run in any case, so this heals itself.
 
 **Stale rows.** Before writing a chunk, its prepared work is re-checked under the index write lock and
 everything no longer valid is dropped: upserts a newer write already overwrote, deletes cancelled
 because the row moved on, entities that disappeared. Entities the source no longer returns at the
 planning reload are dropped the same way, although nothing was prepared for them. Every dropped entity
-id is retried once at the end of the run. An entity the source no longer returns can fall through that
-retry without its rows being removed — surviving work in the chunk still commits, so the cancelled
-delete is not undone by a rollback, and bulk re-indexes never stream missing entities again — so the
-row would stay searchable indefinitely. The retry therefore ends with a cleanup: late in each
-partition, after the embedding calls and under the index write lock, one `DELETE` removes the rows of
-every queued id the source no longer returns, with a correlated `NOT EXISTS` re-checking source
-existence (its filters included) at the delete's own statement snapshot. A live entity's rows are
-never removed.
+id is retried once at the end of the run. A cancelled delete is never issued, and the rest of the
+chunk still commits, so nothing rolls the stale row back for you; bulk re-indexes never stream missing
+entities again either, so the row would stay searchable indefinitely. The retry therefore ends with a
+cleanup: late in each partition, after the embedding calls and under the index write lock, one `DELETE`
+removes the rows of every queued id the source no longer returns, with a correlated `NOT EXISTS`
+re-checking source existence (its filters included) at the delete's own statement snapshot. A live
+entity's rows are never removed.
 
 Two limitations are accepted rather than engineered around:
 
@@ -170,12 +170,20 @@ Two limitations are accepted rather than engineered around:
   deliberately does no vector cleanup at all. A reused vector persisting a little longer is a
   reasonable trade for not tracking which vectors the cleanup orphaned.
 
-**Concurrent runs.** The batches of a chunk are built, embedding calls included, before the chunk is written.
+The cleanup also skips a queued id that is not spelled as its own canonical UUID. The index keys
+entities by UUID, so the re-check can only match the canonical spelling; a string-keyed source spelled
+differently would look gone and lose the rows of an entity that is still there. Those rows are left
+exactly as they were. Core generates canonical ids, so this only ever skips source rows written
+outside core, and only the canonical spelling of a UUID is protected when two spellings of it exist.
+
+**Concurrent runs.** Writers of one entity type take that type's advisory write lock before they write,
+so same-type index writes are serialized against each other. The batches of a chunk are built, embedding calls
+included, before the chunk is written.
 New vectors of the whole chunk are then inserted in one statement with `ON CONFLICT DO NOTHING`, sorted by hash, before
 the index rows. Sorting gives concurrent vector inserts a consistent order, whatever the embedding batch size. A run
 that needs a vector being inserted by another chunk waits until that chunk commits or rolls back. This ordering covers
-only vectors. Index-row deletes and upserts can still deadlock, causing PostgreSQL to abort one chunk transaction with
-SQLSTATE `40P01`.
+only vectors. Index-row deletes and upserts from writers that bypass the advisory lock can still deadlock against each
+other, causing PostgreSQL to abort one chunk transaction with SQLSTATE `40P01`.
 
 Indexing is triggered from four places:
 
@@ -368,8 +376,9 @@ Each of the per-entity commands above accepts:
 | `--show-progress`     | show a progress bar                                        |
 
 To index every entity type in one go, use `python main.py index all`. It accepts `--force-index` and
-`--chunk-size` (a positive integer: entities per index transaction, default 200; lower it if a reindex
-with embeddings enabled needs too much memory). The entity ID, `--dry-run` and `--show-progress` options
+`--chunk-size` (entities per index transaction, 1 to 1000, default 200; lower it if a reindex with
+embeddings enabled needs too much memory, and note that the ceiling is what keeps the statements a
+chunk binds inside PostgreSQL's limits). The entity ID, `--dry-run` and `--show-progress` options
 are not available.
 
 `python main.py index rebuild-paths` recomputes the
