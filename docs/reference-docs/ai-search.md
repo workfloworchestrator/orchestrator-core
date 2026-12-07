@@ -225,11 +225,19 @@ Saved-query exports hold up to `SEARCH_MAX_EXPORT_LIMIT` records as well. The re
 | `searchQueryExport` | `GET /queries/{id}/export`, as records instead of a file |
 
 ### Agent tools
+<!-- diataxis: reference -->
 
 The tools are `search`, `aggregate`, `discover_filter_paths`, `get_valid_operators`,
 `resolve_entity` and `export_query`. They are ordinary REST endpoints under `/api/agent` and are
 always available, like the REST and GraphQL search routers. Only surfacing them over MCP is
 opt-in: that needs `MCP_ENABLED=True` and the `mcp` extra installed. See [MCP Server](mcp.md).
+
+`search` and `aggregate` take an optional `entity_ids`: 1 to 100 UUIDs of the given `entity_type`,
+for example the rows a user has on screen. On its own, `search` returns those entities, and its
+`limit` defaults to their number; with `query_text` or `filters`, it returns only the ones among them
+that match. `aggregate` counts or aggregates only over them. Results are not returned in the order of
+`entity_ids`. The scope is saved with the query, so paging, re-running and `export_query` stay within
+it. An Orchestrator Core from before this field cannot load a saved query that has a scope.
 
 ### Saved queries
 
