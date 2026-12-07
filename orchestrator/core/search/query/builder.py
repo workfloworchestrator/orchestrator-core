@@ -114,6 +114,13 @@ def build_paths_query(entity_type: EntityType, prefix: str | None = None, q: str
 
     Reads the ai_search_paths distinct-paths table (one row per (entity_type, path, value_type)),
     so no GROUP BY is required.
+
+    `q` filters to paths containing it (case-insensitive) before ranking. Callers apply a small LIMIT to
+    paths, not leaves, so without the filter the non-matching paths of common leaves (one per product,
+    block and list index) fill the result and a long, specific field name never makes the cut.
+    Ranking uses `word_similarity`, which scores the best-matching part of the path, so long paths are
+    not penalised for their unmatched segments the way plain `similarity` penalises them; plain
+    `similarity` only breaks ties, preferring the path that matches most tightly.
     """
     stmt = select(AiSearchPaths.path, AiSearchPaths.value_type).where(AiSearchPaths.entity_type == entity_type.value)
 
@@ -123,8 +130,14 @@ def build_paths_query(entity_type: EntityType, prefix: str | None = None, q: str
         stmt = stmt.where(ltree_filter.to_expression(AiSearchPaths.path, path=""))
 
     if q:
-        score = func.similarity(cast(AiSearchPaths.path, String), q)
-        stmt = stmt.order_by(score.desc(), AiSearchPaths.path)
+        path_text = cast(AiSearchPaths.path, String)
+        # autoescape: field names contain `_`, which is a single-character wildcard in LIKE.
+        stmt = stmt.where(path_text.icontains(q, autoescape=True))
+        stmt = stmt.order_by(
+            func.word_similarity(q, path_text).desc(),
+            func.similarity(path_text, q).desc(),
+            AiSearchPaths.path,
+        )
     else:
         stmt = stmt.order_by(AiSearchPaths.path)
 

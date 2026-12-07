@@ -77,6 +77,13 @@ def _add_index_row(
     return eid
 
 
+def _add_index_rows(paths: list[str], value_type: FieldType) -> None:
+    """Insert one ai_search_index row per path."""
+    # Explicit loop: the body is a DB insert (side effect), not a collection being built.
+    for path in paths:
+        _add_index_row(path, value_type=value_type)
+
+
 def _refcount(path: str, value_type: FieldType, entity_type: str = "SUBSCRIPTION") -> int | None:
     """Return the refcount for a tuple in ai_search_paths, or None if the row is absent."""
     row = db.session.execute(
@@ -582,14 +589,58 @@ def test_build_paths_query_prefix_filter(prefix, expected_leaves):
 
 
 def test_build_paths_query_orders_by_similarity_to_q():
-    _add_index_row("subscription.node.description")
+    _add_index_row("subscription.node.name_description")
     _add_index_row("subscription.node.name")
 
     stmt = build_paths_query(EntityType.SUBSCRIPTION, q="name")
     rows = db.session.execute(stmt).all()
     paths = [str(row[0]) for row in rows]
 
-    assert paths.index("subscription.node.name") < paths.index("subscription.node.description")
+    assert paths == ["subscription.node.name", "subscription.node.name_description"]
+
+
+@pytest.mark.parametrize(
+    ("q", "expected_leaves"),
+    [
+        pytest.param("customer_ptp", {"customer_ptp_ipv4_ipam_id"}, id="substring-of-leaf"),
+        pytest.param("Customer_PTP", {"customer_ptp_ipv4_ipam_id"}, id="case-insensitive"),
+        pytest.param("customer_ptp_ipv4_x", set(), id="no-match-returns-nothing"),
+        pytest.param("customerXptp", set(), id="underscore-is-literal-not-wildcard"),
+        pytest.param("peer_port", {"customer_ptp_ipv4_ipam_id", "customer_asn"}, id="matches-component"),
+    ],
+)
+def test_build_paths_query_q_filters_paths(q, expected_leaves):
+    _add_index_row("subscription.ip_peer_port.customer_ptp_ipv4_ipam_id", value_type=FieldType.INTEGER)
+    _add_index_row("subscription.ip_peer_port.customer_asn", value_type=FieldType.INTEGER)
+    _add_index_row("subscription.customer_id")
+
+    stmt = build_paths_query(EntityType.SUBSCRIPTION, q=q)
+    leaves, _ = process_path_rows(db.session.execute(stmt).all())
+
+    assert {leaf.name for leaf in leaves} == expected_leaves
+
+
+def test_build_paths_query_long_leaf_not_crowded_out_by_common_leaves_under_limit():
+    """Regression: a long field name must reach the top 10 even when shorter leaves have many paths."""
+    _add_index_rows([f"subscription.sap.{i}.settings.customer_ipv4_mtu" for i in range(12)], FieldType.INTEGER)
+    _add_index_rows([f"subscription.block_{i}.customer_id" for i in range(12)], FieldType.STRING)
+    _add_index_row("subscription.ip_peer_port.customer_ptp_ipv4_primary_ipam_id", value_type=FieldType.INTEGER)
+
+    stmt = build_paths_query(EntityType.SUBSCRIPTION, q="Customer_Ptp_Ipv4").limit(10)
+    leaves, _ = process_path_rows(db.session.execute(stmt).all())
+
+    assert {leaf.name for leaf in leaves} == {"customer_ptp_ipv4_primary_ipam_id"}
+
+
+def test_build_paths_query_breaks_word_similarity_tie_with_tightest_match():
+    """Both paths contain the word `customer`; the shorter, closer path ranks first."""
+    _add_index_row("subscription.port.custom_customer_abbreviation")
+    _add_index_row("subscription.customer_name")
+
+    stmt = build_paths_query(EntityType.SUBSCRIPTION, q="customer")
+    paths = [str(row[0]) for row in db.session.execute(stmt).all()]
+
+    assert paths == ["subscription.customer_name", "subscription.port.custom_customer_abbreviation"]
 
 
 def test_build_paths_query_does_not_apply_a_limit_itself():
