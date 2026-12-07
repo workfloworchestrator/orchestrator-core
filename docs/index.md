@@ -1,6 +1,6 @@
 ---
 # tutorial | how-to | reference | explanation | mixed
-diataxis:
+diataxis: mixed
 reviewed: false
 hide:
   - toc
@@ -9,19 +9,10 @@ hide:
 <p align="center"><em>Production ready Workflow Orchestration Framework to manage product lifecycle and workflows. Easy to use, Built on top of FastAPI</em></p>
 
 <p align="center">
-    <a href="https://pepy.tech/project/orchestrator-core" target="_blank">
-    <img src="https://pepy.tech/badge/orchestrator-core/month" alt="Downloads">
-    </a>
-    <a href="https://codecov.io/gh/workfloworchestrator/orchestrator-core" target="_blank">
-    <img src="https://codecov.io/gh/workfloworchestrator/orchestrator-core/branch/main/graph/badge.svg?token=5ANQFI2DHS" alt="Coverage">
-    </a>
-    <a href="https://pypi.org/project/orchestrator-core" target="_blank">
-    <img src="https://img.shields.io/pypi/v/orchestrator-core?color=%2334D058&label=pypi%20package" alt="Pypi">
-    </a>
-    <a>  
-    <img alt="Discord" src="https://img.shields.io/discord/1295834294270558280?style=flat-square&logo=discord&label=discord">
-    </a>
-
+    <a href="https://pepy.tech/project/orchestrator-core">Download statistics</a> ·
+    <a href="https://codecov.io/gh/workfloworchestrator/orchestrator-core">Test coverage</a> ·
+    <a href="https://pypi.org/project/orchestrator-core">PyPI package</a> ·
+    <a href="https://discord.gg/fQkQn5ajFR">Discord</a>
 </p>
 <br>
 <br>
