@@ -716,6 +716,8 @@ class Indexer:
                 # payloads must be stored even when none of these records survive.
                 kept_batches.append(IndexBatch(kept_batch, batch.embeddings))
 
+        kept_batches = self._drop_unreferenced_vectors(batches, kept_batches)
+
         kept_deletes = self._revalidate_stale_deletes(paths_to_delete, baseline_hashes, stored)
         delete_cancelled = len(paths_to_delete) - len(kept_deletes)
 
@@ -727,6 +729,27 @@ class Indexer:
                 **counts,
             )
         return kept_batches, kept_deletes, sorted(dropped_entity_ids)
+
+    def _drop_unreferenced_vectors(self, batches: list[IndexBatch], kept_batches: list[IndexBatch]) -> list[IndexBatch]:
+        """Drop generated vectors no surviving record references, releasing their handled hashes.
+
+        A vector whose every referencing record was dropped is only worth keeping if a surviving
+        record in another batch references the same text. Anything else would be committed as an
+        orphan that a single-entity run never cleans up, so drop it here and release its handled
+        hash: the bounded retry re-plans the entity and re-embeds the text.
+        """
+        generated_by_hash = {vector["embedding_hash"]: vector for batch in batches for vector in batch.embeddings}
+        surviving_references = {
+            record["embedding_hash"] for batch in kept_batches for record in batch.records if record["embedding_hash"]
+        }
+        orphan_hashes = set(generated_by_hash) - surviving_references
+        if not orphan_hashes:
+            return kept_batches
+        self._handled_embedding_hashes.difference_update(orphan_hashes)
+        return [
+            IndexBatch(batch.records, [v for v in batch.embeddings if v["embedding_hash"] not in orphan_hashes])
+            for batch in kept_batches
+        ]
 
     def _missing_embedding_hashes(self, batches: list[IndexBatch], session: Session) -> set[str]:
         """Refresh reuse/failure state under the lock before validating effective pointers."""

@@ -1575,7 +1575,86 @@ def test_revalidate_cancelled_and_kept_deletes(indexer: Indexer, t1_rows, expect
     assert dropped == []
 
 
-def test_revalidate_force_mode_keeps_reindex_of_unchanged_rows(indexer: Indexer) -> None:
+def test_revalidate_drops_vector_whose_records_all_dropped(indexer: Indexer) -> None:
+    """A generated vector no surviving record references is not committed, and its handled hash is released.
+
+    Otherwise a single-entity run (which never cleans up) would commit an orphan vector for text
+    whose only referencing records were dropped; releasing the hash lets the bounded retry re-embed it.
+    """
+    record = IndexableRecord(
+        entity_id=ENTITY_ID,
+        entity_type="subscription",
+        entity_title=ENTITY_TITLE,
+        path=Ltree("root.note"),
+        value="v",
+        value_type=FieldType.STRING,
+        content_hash="h_prepared",
+        embedding_hash="h_emb",
+    )
+    # Stored content hash differs from both the prepared value and the baseline: a third writer won.
+    indexer._handled_embedding_hashes.add("h_emb")
+    session = MagicMock()
+    hashes_result = MagicMock()
+    hashes_result.all.return_value = [(ENTITY_ID, "root.note", "h_new", "h_emb")]
+    session.execute.return_value = hashes_result
+    with patch.object(Indexer, "_fetch_alive_ids", return_value={ENTITY_ID}):
+        kept_batches, _, dropped = indexer._revalidate_planned_writes(
+            [IndexBatch([record], [_embedding("h_emb")])],
+            [],
+            {ENTITY_ID: {"root.note": StoredHashes("h_base", None)}},
+            session,
+        )
+
+    assert dropped == [ENTITY_ID]
+    assert all(batch.embeddings == [] for batch in kept_batches)
+    assert "h_emb" not in indexer._handled_embedding_hashes
+
+
+def test_revalidate_keeps_vector_referenced_by_a_surviving_record(indexer: Indexer) -> None:
+    """A vector still referenced by a surviving record is kept even when a sibling record is dropped."""
+    dropped_rec = IndexableRecord(
+        entity_id=ENTITY_ID,
+        entity_type="subscription",
+        entity_title=ENTITY_TITLE,
+        path=Ltree("root.note"),
+        value="v",
+        value_type=FieldType.STRING,
+        content_hash="h_prepared",
+        embedding_hash="h_emb",
+    )
+    kept_rec = IndexableRecord(
+        entity_id="other-entity",
+        entity_type="subscription",
+        entity_title=ENTITY_TITLE,
+        path=Ltree("root.note"),
+        value="v",
+        value_type=FieldType.STRING,
+        content_hash="h_base",
+        embedding_hash="h_emb",
+    )
+    indexer._handled_embedding_hashes.add("h_emb")
+    session = MagicMock()
+    hashes_result = MagicMock()
+    hashes_result.all.return_value = [
+        (ENTITY_ID, "root.note", "h_new", "h_emb"),  # first record overwritten -> dropped
+        ("other-entity", "root.note", "h_base", "h_emb"),  # second record matches baseline -> kept
+    ]
+    session.execute.return_value = hashes_result
+    with patch.object(Indexer, "_fetch_alive_ids", return_value={ENTITY_ID, "other-entity"}):
+        kept_batches, _, dropped = indexer._revalidate_planned_writes(
+            [IndexBatch([dropped_rec, kept_rec], [_embedding("h_emb")])],
+            [],
+            {
+                ENTITY_ID: {"root.note": StoredHashes("h_base", None)},
+                "other-entity": {"root.note": StoredHashes("h_base", None)},
+            },
+            session,
+        )
+
+    assert dropped == [ENTITY_ID]
+    # The surviving record still references the vector, so it is kept and its hash stays handled.
+    assert [batch.embeddings for batch in kept_batches] == [[_embedding("h_emb")]]
+    assert "h_emb" in indexer._handled_embedding_hashes
     rec = _reval_record(ENTITY_ID, "root.note", "h_current")
     kept, _, dropped = _revalidate(indexer, [rec], [], {}, [(ENTITY_ID, "root.note", "h_current")], [ENTITY_ID])
     assert kept == [rec]
