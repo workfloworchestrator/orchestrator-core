@@ -67,6 +67,7 @@ from orchestrator.core.services.processes import (
     _async_resume_processes,
     _get_process,
     abort_process,
+    authorize_start_workflow,
     can_be_resumed,
     continue_awaiting_process,
     get_process_async,
@@ -79,7 +80,7 @@ from orchestrator.core.services.settings import get_engine_settings_table
 from orchestrator.core.settings import app_settings
 from orchestrator.core.utils.auth import AuthContext, Authorizer
 from orchestrator.core.utils.enrich_process import enrich_process
-from orchestrator.core.utils.errors import StartPredicateError
+from orchestrator.core.utils.errors import StartPredicateError, WorkflowNotAuthorizedError, WorkflowNotFoundError
 from orchestrator.core.websocket import (
     WS_CHANNELS,
     broadcast_invalidate_status_counts_async,
@@ -87,7 +88,6 @@ from orchestrator.core.websocket import (
     websocket_manager,
 )
 from orchestrator.core.workflow import ProcessStat, ProcessStatus, StepList, Workflow
-from orchestrator.core.workflows import get_workflow
 from pydantic_forms.types import JSON, State
 
 router = APIRouter()
@@ -215,18 +215,12 @@ async def new_process(
     """
     broadcast_func = api_broadcast_process_data(request)
 
-    workflow = get_workflow(workflow_key)
-    if not workflow:
-        raise_status(HTTPStatus.NOT_FOUND, "Workflow does not exist")
-
-    context = AuthContext(
-        user=user_model,
-        workflow=workflow,
-        action="start_workflow",
-    )
-
-    if not await workflow.authorize_callback(context):
-        raise_status(HTTPStatus.FORBIDDEN, f"User is not authorized to start '{workflow_key}' workflow")
+    try:
+        await authorize_start_workflow(workflow_key, user_model)
+    except WorkflowNotFoundError as e:
+        raise_status(HTTPStatus.NOT_FOUND, str(e))
+    except WorkflowNotAuthorizedError as e:
+        raise_status(HTTPStatus.FORBIDDEN, str(e))
 
     try:
         process_id = await run_in_threadpool(
