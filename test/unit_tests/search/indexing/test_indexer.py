@@ -1463,15 +1463,14 @@ def _revalidate(indexer: Indexer, records, deletes, baseline, t1_rows, alive_ids
     _fetch_alive_ids boundary because the mock config has no real table to build the select
     against. The real SQL is pinned in the integration tests.
 
-    Baselines and T1 rows are passed as plain content-hash strings / 3-tuples — the shape the
+    Baselines and T1 rows are passed as plain content-hash strings / tuples — the shape the
     drop/keep rules reason about — and converted here to the indexer's StoredHashes / 4-column
     rows, so these tests stay focused on the revalidation logic rather than the storage model.
+    A T1 row is a (entity_id, path, content_hash) 3-tuple, or a 4-tuple with an embedding hash.
     """
     session = MagicMock()
     hashes_result = MagicMock()
-    hashes_result.all.return_value = [
-        (entity_id, path, content_hash, None) for entity_id, path, content_hash in t1_rows
-    ]
+    hashes_result.all.return_value = [(row[0], row[1], row[2], row[3] if len(row) > 3 else None) for row in t1_rows]
     session.execute.return_value = hashes_result
     baseline_hashes = {
         entity_id: {path: StoredHashes(content_hash, None) for path, content_hash in paths.items()}
@@ -1559,20 +1558,46 @@ def test_revalidate_keeps_fresh_path_for_alive_entity(indexer: Indexer) -> None:
 
 
 @pytest.mark.parametrize(
-    "t1_rows,expected_kept",
+    "t1_rows,expected_kept,expected_dropped",
     [
-        pytest.param([(ENTITY_ID, "root.stale", "h_base")], True, id="unchanged_delete_kept"),
-        pytest.param([(ENTITY_ID, "root.stale", "h_fresh")], False, id="reindexed_delete_cancelled"),
-        pytest.param([], True, id="already_gone_delete_kept"),
+        pytest.param([(ENTITY_ID, "root.stale", "h_base")], True, [], id="unchanged_delete_kept"),
+        pytest.param(
+            [(ENTITY_ID, "root.stale", "h_fresh")], False, [ENTITY_ID], id="reindexed_delete_cancelled_and_retried"
+        ),
+        pytest.param(
+            [(ENTITY_ID, "root.stale", "h_base", "emb_repaired")],
+            False,
+            [ENTITY_ID],
+            id="pointer_only_delete_cancelled_and_retried",
+        ),
+        pytest.param([], True, [], id="already_gone_delete_kept"),
     ],
 )
-def test_revalidate_cancelled_and_kept_deletes(indexer: Indexer, t1_rows, expected_kept: bool) -> None:
+def test_revalidate_cancelled_and_kept_deletes(
+    indexer: Indexer, t1_rows, expected_kept: bool, expected_dropped: list[str]
+) -> None:
     delete = (ENTITY_ID, Ltree("root.stale"))
     _, kept_deletes, dropped = _revalidate(
         indexer, [], [delete], {ENTITY_ID: {"root.stale": "h_base"}}, t1_rows, [ENTITY_ID]
     )
     assert (kept_deletes == [delete]) is expected_kept
-    assert dropped == []
+    assert dropped == expected_dropped
+
+
+def test_revalidate_cancels_delete_and_retries_for_pointer_only_change(indexer: Indexer) -> None:
+    """A pointer-only change (vector repair, or a restored field) cancels the delete; the retry decides."""
+    delete = (ENTITY_ID, Ltree("root.stale"))
+    # Same content hash as the baseline, different embedding hash (a vector was repaired).
+    _, kept_deletes, dropped = _revalidate(
+        indexer,
+        [],
+        [delete],
+        {ENTITY_ID: {"root.stale": "h_base"}},
+        [(ENTITY_ID, "root.stale", "h_base", "emb_repaired")],
+        [ENTITY_ID],
+    )
+    assert kept_deletes == []
+    assert dropped == [ENTITY_ID]
 
 
 def test_revalidate_drops_vector_whose_records_all_dropped(indexer: Indexer) -> None:
@@ -1611,7 +1636,7 @@ def test_revalidate_drops_vector_whose_records_all_dropped(indexer: Indexer) -> 
 
 
 def test_revalidate_keeps_vector_referenced_by_a_surviving_record(indexer: Indexer) -> None:
-    """A vector still referenced by a surviving record is kept even when a sibling record is dropped."""
+    """A vector generated for a dropped record is kept when a surviving record in another batch uses the text."""
     dropped_rec = IndexableRecord(
         entity_id=ENTITY_ID,
         entity_type="subscription",
@@ -1636,13 +1661,14 @@ def test_revalidate_keeps_vector_referenced_by_a_surviving_record(indexer: Index
     session = MagicMock()
     hashes_result = MagicMock()
     hashes_result.all.return_value = [
-        (ENTITY_ID, "root.note", "h_new", "h_emb"),  # first record overwritten -> dropped
-        ("other-entity", "root.note", "h_base", "h_emb"),  # second record matches baseline -> kept
+        (ENTITY_ID, "root.note", "h_new", "h_emb"),  # overwritten -> dropped
+        ("other-entity", "root.note", "h_base", "h_emb"),  # matches baseline -> kept
     ]
     session.execute.return_value = hashes_result
     with patch.object(Indexer, "_fetch_alive_ids", return_value={ENTITY_ID, "other-entity"}):
         kept_batches, _, dropped = indexer._revalidate_planned_writes(
-            [IndexBatch([dropped_rec, kept_rec], [_embedding("h_emb")])],
+            # The vector is generated in the first batch; the surviving reference lives in the second.
+            [IndexBatch([dropped_rec], [_embedding("h_emb")]), IndexBatch([kept_rec], [])],
             [],
             {
                 ENTITY_ID: {"root.note": StoredHashes("h_base", None)},
@@ -1652,9 +1678,13 @@ def test_revalidate_keeps_vector_referenced_by_a_surviving_record(indexer: Index
         )
 
     assert dropped == [ENTITY_ID]
-    # The surviving record still references the vector, so it is kept and its hash stays handled.
-    assert [batch.embeddings for batch in kept_batches] == [[_embedding("h_emb")]]
+    # The surviving record in the other batch still references the vector, so it is kept and its
+    # hash stays handled.
+    assert [batch.embeddings for batch in kept_batches] == [[_embedding("h_emb")], []]
     assert "h_emb" in indexer._handled_embedding_hashes
+
+
+def test_revalidate_force_mode_keeps_reindex_of_unchanged_rows(indexer: Indexer) -> None:
     rec = _reval_record(ENTITY_ID, "root.note", "h_current")
     kept, _, dropped = _revalidate(indexer, [rec], [], {}, [(ENTITY_ID, "root.note", "h_current")], [ENTITY_ID])
     assert kept == [rec]
@@ -1962,7 +1992,7 @@ def test_determine_changes_traverses_reloaded_entities(mock_config: MagicMock, m
 def test_determine_changes_skips_missing_entities_without_planning(mock_config: MagicMock) -> None:
     """Entities that disappeared before planning are not planned; the baseline still returns."""
     idx = _make_indexer(mock_config, dry_run=False)
-    stored = {ENTITY_ID: {"root.gone": "h"}}
+    stored = {ENTITY_ID: {"root.gone": StoredHashes("h", None)}}
 
     with (
         patch.object(idx, "_get_all_existing_hashes", return_value=stored),
@@ -2005,10 +2035,11 @@ def test_determine_changes_force_mode_returns_real_baselines_but_forces_all_fiel
     idx = Indexer(config=mock_config, dry_run=False, force_index=True, chunk_size=10)
     stored = {
         ENTITY_ID: {
-            f.path: Indexer._compute_content_hash(f.path, f.value, f.value_type, ENTITY_TITLE) for f in mock_fields
+            f.path: StoredHashes(Indexer._compute_content_hash(f.path, f.value, f.value_type, ENTITY_TITLE), None)
+            for f in mock_fields
         }
     }
-    stored[ENTITY_ID]["root.gone"] = "h"
+    stored[ENTITY_ID]["root.gone"] = StoredHashes("h", None)
 
     with (
         patch.object(idx, "_get_all_existing_hashes", return_value=stored),
@@ -2088,7 +2119,7 @@ def test_revalidate_logs_per_reason_drop_counts(indexer: Indexer) -> None:
         ["e1", "e3"],
     )
 
-    assert dropped == ["e1", "e2", "e3"]
+    assert dropped == ["e1", "e2", "e3", "e4"]
     indexer.logger.info.assert_called_once()
     kwargs = indexer.logger.info.call_args.kwargs
     assert kwargs["overwritten_by_newer"] == 1

@@ -517,10 +517,15 @@ class Indexer:
     def _write_batches(self, batches: list[IndexBatch], session: Session | None) -> None:
         """Insert the new vectors of a chunk sorted by hash, then upsert the index rows of each batch.
 
+        The caller holds this entity type's advisory write lock (taken in ``_process_chunk``
+        before revalidation), so these index-row writes are serialized against other same-type
+        indexers.
+
         Concurrent runs, such as a process-exit hook and `index all`, can insert the same vectors. Sorting by hash
         gives those inserts a consistent order. A run that needs a vector being inserted by another chunk waits until
-        that chunk commits or rolls back. This ordering covers only vectors. Index-row deletes and upserts can still
-        deadlock, causing PostgreSQL to abort one chunk transaction with SQLSTATE 40P01.
+        that chunk commits or rolls back. This ordering covers only vectors; index-row deletes and upserts from
+        writers that do not take this lock can still deadlock against these, causing PostgreSQL to abort one chunk
+        transaction with SQLSTATE 40P01.
         """
         if self.dry_run:
             self._log_dry_run(batches)
@@ -679,8 +684,8 @@ class Indexer:
         The chunk was planned at T0 and embedded outside the lock; meanwhile a single-entity
         indexer may have indexed newer values, or a removal may have deleted rows. Call this
         after ``acquire_search_index_write_lock`` and before writing. Returns the operations
-        that are still valid plus the entity ids whose dropped upserts deserve a retry
-        (cancelled deletes do not: there is nothing newer to index).
+        that are still valid plus the entity ids whose dropped upserts or cancelled deletes
+        deserve a retry.
         """
         if not batches and not paths_to_delete:
             return batches, paths_to_delete, []
@@ -718,7 +723,14 @@ class Indexer:
 
         kept_batches = self._drop_unreferenced_vectors(batches, kept_batches)
 
-        kept_deletes = self._revalidate_stale_deletes(paths_to_delete, baseline_hashes, stored)
+        kept_deletes, cancelled_delete_entity_ids = self._revalidate_stale_deletes(
+            paths_to_delete, baseline_hashes, stored
+        )
+        # A cancelled delete means the row was touched after planning; retry the entity so the
+        # retry re-plans it from fresh state — deleting it if the field is still absent, keeping
+        # it if it came back. An entity with both a dropped upsert and a cancelled delete is
+        # queued once either way.
+        dropped_entity_ids |= cancelled_delete_entity_ids
         delete_cancelled = len(paths_to_delete) - len(kept_deletes)
 
         if delete_cancelled or any(counts.values()):
@@ -774,13 +786,25 @@ class Indexer:
         paths_to_delete: list[tuple[str, Ltree]],
         baseline_hashes: dict[str, dict[str, StoredHashes]],
         stored: dict[str, dict[str, StoredHashes]],
-    ) -> list[tuple[str, Ltree]]:
-        """Keep only deletes whose rows were not refreshed after the baseline."""
-        return [
-            (entity_id, path)
-            for entity_id, path in paths_to_delete
-            if not self._delete_was_cancelled(entity_id, str(path), baseline_hashes, stored)
-        ]
+    ) -> tuple[list[tuple[str, Ltree]], set[str]]:
+        """Keep only deletes whose rows were not touched after the baseline.
+
+        Returns the deletes still to run plus the entity ids whose deletes were cancelled.
+        A cancelled delete means the row changed after planning — a re-index or a pointer
+        repair. The cancelled entities are handed to the bounded retry, which re-plans them
+        from state at least as fresh as the cancellation: a field that is still absent is
+        deleted again, a restored one is kept. The retry is best effort — a run that skips it
+        (borrowed transaction) or a second cancellation leaves the row until the next
+        scheduled reindex.
+        """
+        kept: list[tuple[str, Ltree]] = []
+        cancelled_entity_ids: set[str] = set()
+        for entity_id, path in paths_to_delete:
+            if self._delete_was_cancelled(entity_id, str(path), baseline_hashes, stored):
+                cancelled_entity_ids.add(entity_id)
+            else:
+                kept.append((entity_id, path))
+        return kept, cancelled_entity_ids
 
     @staticmethod
     def _delete_was_cancelled(
@@ -789,11 +813,13 @@ class Indexer:
         baseline_hashes: dict[str, dict[str, StoredHashes]],
         stored: dict[str, dict[str, StoredHashes]],
     ) -> bool:
-        """Cancel a planned delete when a changed hash reveals a reindex after T0.
+        """Cancel a planned delete when any stored hash change reveals a write after T0.
 
-        Cancellation is detected by hash change, so — like the upsert rule above — a path
-        re-indexed to a hash equal to its baseline is indistinguishable from never having
-        changed, and the delete proceeds. Same hash-equality-not-ordering limitation.
+        The full tuple is compared: a changed content hash means the row was re-indexed, and a
+        pointer-only change means it was touched another way (a vector repair, or a field that
+        came back and was re-indexed). Both cancel, because only a fresh re-plan can tell a row
+        that is still stale from one that is live again — the bounded retry makes that call.
+        Same hash-equality-not-ordering limitation as the upsert rule above.
         """
         baseline = baseline_hashes.get(entity_id, {}).get(path)
         current = stored.get(entity_id, {}).get(path)

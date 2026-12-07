@@ -405,7 +405,47 @@ def test_stale_delete_cancelled_by_concurrent_reindex():
                 _processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
 
         assert _index_rows(wf_id) == [("fresh", "h_fresh")]
-        assert dropped == []
+        # The delete was cancelled by a content-hash change, so the entity is queued for the
+        # bounded retry (which re-plans it from fresh state and re-issues the delete if still stale).
+        assert dropped == [str(wf_id)]
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+
+
+def test_stale_delete_cancelled_by_concurrent_pointer_repair():
+    """A concurrent vector repair changes only the embedding hash; the planned delete is cancelled and retried.
+
+    Only a fresh re-plan can tell a still-stale row from one that was restored and repaired, so
+    any post-baseline change cancels the delete and queues the entity for the bounded retry.
+    """
+    wf_id = _insert_workflow()
+    path = "workflow.stale"
+    try:
+        _insert_index_row(wf_id, path, "old", "h_base")
+
+        # Concurrent repair fills in the embedding hash without touching the text or content hash.
+        with Session(db.engine) as session, session.begin():
+            acquire_search_index_write_lock(session, EntityType.WORKFLOW)
+            session.execute(
+                update(AiSearchIndex)
+                .where(AiSearchIndex.entity_id == wf_id, AiSearchIndex.path == Ltree(path))
+                .values(embedding_hash="emb_repaired")
+            )
+
+        indexer = _workflows_indexer()
+        planned_delete = [(str(wf_id), Ltree(path))]
+        with patch.object(
+            indexer,
+            "_determine_changes",
+            return_value=([], planned_delete, 0, {str(wf_id): {path: StoredHashes("h_base", None)}}),
+        ):
+            with Session(db.engine) as session, session.begin():
+                _processed, _identical, dropped = indexer._process_chunk([MagicMock()], session=session)
+
+        # The pointer changed after the baseline, so the delete is cancelled: the row survives and
+        # the entity is queued for the retry, which re-plans it from fresh state.
+        assert _index_rows(wf_id) == [("old", "h_base")]
+        assert dropped == [str(wf_id)]
     finally:
         _cleanup_index_race(wf_id, workflow=True)
 
