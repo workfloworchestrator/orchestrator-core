@@ -39,8 +39,7 @@ logger = structlog.get_logger(__name__)
 #: `run_indexing_for_all_entities`.
 DEFAULT_BULK_CHUNK_SIZE = 200
 #: The largest chunk size the statements a chunk binds stay inside PostgreSQL's limits for: the
-#: stale-path delete binds two parameters per path and the cleanup and baseline lookups bind one
-#: parameter per id, and a list that long also risks the server's expression depth.
+#: stale-path delete binds two parameters per path, the other lookups bind one per id.
 MAX_CHUNK_SIZE = 1000
 
 
@@ -104,12 +103,11 @@ def run_indexing_for_entity(
     stmt = config.get_all_query(entity_id)
 
     read_session = db.session
-    # Protect the originating Session for the complete read/iteration pipeline,
-    # not just Indexer planning: counting and the initial execute can autoflush too.
-    # The removal below owns a scope of its own and so needs this session's connection
-    # back; only a transaction this call began on an engine-bound session is ours to end.
-    # A transaction the caller brought, or one begun on a connection bound from outside,
-    # is not ours to roll back.
+    # Protect the originating Session for the complete read/iteration pipeline, not just Indexer
+    # planning: counting and the initial execute can autoflush too. The removal below owns a scope
+    # of its own and needs this session's connection back, so remember whether the transaction it
+    # will end is one this call began — a transaction the caller brought, or one begun on a
+    # connection bound from outside, is not ours to roll back.
     read_transaction_is_ours = not read_session.in_transaction() and not _has_external_transaction(read_session)
     with read_session.no_autoflush if dry_run else nullcontext():
         total_count = _get_entity_count(stmt) if show_progress else None

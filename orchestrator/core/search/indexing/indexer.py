@@ -314,19 +314,16 @@ class Indexer:
     def _retry_dropped(self, session: Session) -> tuple[int, int]:
         """Reprocess entities whose prepared work lost the race, exactly once.
 
-        Reloads each partition through the config's own query, inside the transaction that
-        is about to write, so the retry plans from state at least as fresh as the drop.
-        Each planning attempt opens its own empty model cache and refreshes ORM state
-        after its baseline read; callers must not hold an active model cache around
-        indexing. Work dropped again by revalidation is logged and abandoned: looping on
-        a continuously updated entity would starve the run, and the next scheduled reindex
-        picks the leftovers up.
+        Each partition is reloaded through the config's own query inside the transaction that is
+        about to write, so the retry plans from state at least as fresh as the drop. Every planning
+        attempt opens its own empty model cache and refreshes ORM state after its baseline read, so
+        a caller must not hold an active model cache around indexing. Work dropped again is logged
+        and abandoned: looping on a continuously updated entity would starve the run, and the next
+        scheduled reindex picks the leftovers up.
 
-        When the caller owns the transaction (on the Session or its bound Connection),
-        the retry is skipped:
-        the advisory lock is transaction-scoped, so any lock taken by the first pass is
-        still held and the retry's embedding would run under it, blocking same-type hook
-        writers. The dropped ids are logged; the next scheduled reindex converges.
+        The retry is skipped when the caller owns the transaction (on the Session or its bound
+        Connection): the advisory lock is transaction-scoped, so the first pass's lock is still
+        held and the retry's embedding would run under it, blocking same-type hook writers.
         """
         entity_ids = sorted(self._dropped_entity_ids)
         self._dropped_entity_ids.clear()
@@ -362,10 +359,8 @@ class Indexer:
                     processed += chunk_processed
                     identical += chunk_identical
                     second_pass_drops.update(chunk_dropped)
-                # Late cleanup, after embedding and writes: re-check every queued id against the
-                # source (config filters included) and delete the rows of any the source no longer
-                # returns. Running it here keeps the embedding API calls out of the write lock, and
-                # re-checking the whole partition catches ids that vanished after the reload above.
+                # Late cleanup: the source may have lost an id since the reload above, and running
+                # it here keeps the embedding calls out of the write lock.
                 self._delete_rows_for_missing_entities(partition, session)
 
         if second_pass_drops:
@@ -383,18 +378,12 @@ class Indexer:
         The retry calls it late in the partition — after embedding — under the write lock. Ids that
         vanished mid-run would lose their cancelled deletes for good otherwise, and bulk reindexes
         never stream missing entities again, so a stale row would stay searchable indefinitely.
-        Re-checking the whole partition also catches ids deleted after the reload.
 
         One DELETE scoped to this entity kind and the queued ids decides what to remove, with a
         correlated NOT EXISTS re-checking source existence (config filters included) at the delete's
-        own statement snapshot. A restore committed after the reload above but before that snapshot
-        still wins, so the rows of an entity whose source key is canonical are never removed.
-
-        The re-check can only match the canonical spelling of an id, because that is what the index
-        stores. A queued id spelled differently from its own UUID — a string-keyed source such as
-        schedules, written outside core — is skipped rather than risk deleting an entity that is
-        still there, and its rows are left exactly as they were. Two spellings of one UUID are
-        therefore not both protected: only the canonical one is.
+        own statement snapshot, so a restore committed before it still wins. The re-check can only
+        match the canonical spelling of an id — that is what the index stores — so an id spelled
+        differently from its own UUID is skipped and its rows are left as they were.
 
         Two limitations are accepted rather than engineered around:
 
@@ -411,19 +400,15 @@ class Indexer:
             return
         self._ensure_statement_fresh_isolation(session)
         acquire_search_index_write_lock(session, self.config.entity_kind)
-        # Only an id whose spelling *is* the canonical UUID can be matched by the correlated
-        # re-check below: the index stores the canonical form, so a string-keyed source (schedule
-        # ids) spelled differently would look gone and lose its rows. Skip those instead; core
-        # generates canonical ids, so this only ever skips hand-written source rows.
+        # Skip an id the canonical-spelling re-check below cannot match; see the docstring.
         queued_ids = [
             UUID(entity_id) for entity_id in entity_ids if is_uuid(entity_id) and str(UUID(entity_id)) == entity_id
         ]
         if not queued_ids:
             return
-        # Correlated source-existence at the delete's own snapshot. The config query keeps its
-        # filters (workflow soft delete included); casting the index UUID to the source pk's type
-        # lets UUID- and string-keyed sources (schedules) compare like-for-like and keeps the
-        # source pk index usable.
+        # The config query keeps its filters (workflow soft delete included); casting the index UUID
+        # to the source pk's type lets UUID- and string-keyed sources compare like-for-like and keeps
+        # the source pk index usable.
         pk_column = getattr(self.config.table, self.config.pk_name)
         source_still_has = (
             self.config.get_all_query(None)
@@ -442,18 +427,15 @@ class Indexer:
     ) -> tuple[int, int, list[str]]:
         """Process a chunk of entities.
 
-        Returns (processed_records, identical_records, dropped_entity_ids). Dropped ids are
-        work that lost the race to a concurrent writer under the lock, plus entities the
-        planning reload could not find in the source at all; ``run()`` collects them and
-        performs the single bounded retry pass, whose cleanup removes the rows of the ones
-        the source no longer returns.
+        Returns (processed_records, identical_records, dropped_entity_ids): work that lost the race
+        to a concurrent writer under the lock, plus entities the planning reload could not find in
+        the source at all. ``run()`` collects them for the single bounded retry pass.
 
-        Direct callers driving this method themselves must end the underlying database
-        transaction per chunk (or use ``run()``). Session.commit() alone cannot end an
-        external bound-Connection transaction. The advisory lock is transaction-scoped:
-        a caller that holds one transaction open across chunks keeps the lock from the
-        first acquisition, so later chunks embed under it, and ``_retry_dropped`` skips
-        its retry entirely because the first pass's lock is still held.
+        Direct callers must end the underlying database transaction per chunk (or use ``run()``):
+        Session.commit() alone cannot end an external bound-Connection transaction. The advisory
+        lock is transaction-scoped, so a caller holding one transaction open across chunks keeps the
+        lock from the first acquisition — later chunks embed under it, and ``_retry_dropped`` skips
+        its retry entirely.
         """
         if not entity_chunk:
             return 0, 0, []
@@ -587,9 +569,8 @@ class Indexer:
                 entity_kind=self.config.entity_kind.value,
                 missing=len(missing),
             )
-            # Nothing is planned for them, so nothing is dropped for them either: queue them for
-            # the retry's cleanup, or their rows would stay searchable with no later run finding
-            # the id again.
+            # Nothing is planned for them, so revalidation drops nothing for them either: queue them
+            # for the retry's cleanup, or their rows stay searchable and no later run streams the id.
             self._missing_source_ids |= missing
         return entities
 
