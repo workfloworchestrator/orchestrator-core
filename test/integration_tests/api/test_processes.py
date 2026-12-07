@@ -583,7 +583,7 @@ def test_create_process_reporter(test_client, fastapi_app, oidc_user, reporter, 
     url_params = {"reporter": reporter} if reporter is not None else {}
     fastapi_depends = {authenticate: lambda: oidc_user}
     with (
-        mock.patch("orchestrator.core.api.api_v1.endpoints.processes.get_workflow") as mock_get_workflow,
+        mock.patch("orchestrator.core.services.processes.get_workflow") as mock_get_workflow,
         mock.patch("orchestrator.core.api.api_v1.endpoints.processes.start_process") as mock_start_process,
         mock.patch.dict(fastapi_app.dependency_overrides, fastapi_depends),
     ):

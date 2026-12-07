@@ -40,8 +40,14 @@ from orchestrator.core.services.input_state import store_input_state
 from orchestrator.core.services.workflows import get_workflow_by_name
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.types import BroadcastFunc
+from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.utils.datetime import nowtz
-from orchestrator.core.utils.errors import StartPredicateError, error_state_to_dict
+from orchestrator.core.utils.errors import (
+    StartPredicateError,
+    WorkflowNotAuthorizedError,
+    WorkflowNotFoundError,
+    error_state_to_dict,
+)
 from orchestrator.core.utils.json import json_dumps, json_loads
 from orchestrator.core.websocket import (
     broadcast_invalidate_status_counts,
@@ -476,6 +482,34 @@ def _run_process_async(process_id: UUID, f: Callable, broadcast_func: BroadcastF
     else:
         raise RuntimeError("Unknown Executor type")
     return process_id
+
+
+async def authorize_start_workflow(workflow_key: str, user_model: OIDCUserModel | None) -> Workflow:
+    """Check that the user may start a workflow by evaluating the workflow's ``authorize_callback``.
+
+    Every entry point that starts a process on behalf of a user (REST, GraphQL, ...) must call this before
+    ``start_process``. The service layer itself does not check, because system initiated starts (e.g. the scheduler)
+    have no user.
+
+    Args:
+        workflow_key: name of the workflow to start
+        user_model: the user that wants to start the workflow
+
+    Returns:
+        The workflow the user is allowed to start.
+
+    Raises:
+        WorkflowNotFoundError: if there is no workflow registered under ``workflow_key``.
+        WorkflowNotAuthorizedError: if the workflow's ``authorize_callback`` returns False.
+    """
+    if not (workflow := get_workflow(workflow_key)):
+        raise WorkflowNotFoundError(workflow_key)
+
+    context = AuthContext(user=user_model, workflow=workflow, action="start_workflow")
+    if not await workflow.authorize_callback(context):
+        raise WorkflowNotAuthorizedError(workflow_key)
+
+    return workflow
 
 
 def create_process(
