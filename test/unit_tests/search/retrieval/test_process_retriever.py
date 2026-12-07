@@ -121,6 +121,8 @@ def test_session_settings_follow_the_semantic_side(q_vec, entity_type, expected)
         pytest.param("word_similarity", id="scores_with_word_similarity"),
         pytest.param("ILIKE", id="filters_with_ilike"),
         pytest.param("AS LTREE", id="labels_the_path_as_ltree"),
+        pytest.param("regexp_replace", id="masks_callback_secrets_before_matching"),
+        pytest.param("string_agg", id="collects_the_process_callback_tokens_to_mask_by_value"),
     ],
 )
 def test_last_step_results_sql_contains(candidate_query, sql_fragment):

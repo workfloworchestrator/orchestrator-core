@@ -60,9 +60,7 @@ def test_process_not_found(httpx_mock, test_client_graphql):
 
     # then
 
-    expected = {
-        "data": {"startProcess": {"details": "404: Workflow does not exist", "message": "Could not create process"}}
-    }
+    expected = {"data": {"startProcess": {"details": "Workflow does not exist", "message": "Could not create process"}}}
 
     assert response.status_code == HTTPStatus.OK
     assert response.json() == expected

@@ -71,11 +71,11 @@ def _as_uuid(value: str | None) -> UUID | None:
 def load_schedule_index_schema(schedule: WorkflowApschedulerJob) -> ScheduleIndexSchema | None:
     """Return the indexable form of a linker row, or None when its APScheduler job no longer exists."""
     # Imported lazily: the scheduler module imports the process service, which imports search indexing.
-    from orchestrator.core.schedules.scheduler import get_scheduler_task, scheduled_task_inputs
+    from orchestrator.core.schedules.scheduler import get_scheduler_task, scheduled_task_kwargs
 
     if not (job := get_scheduler_task(schedule.schedule_id)):
         return None
 
-    subscription_id, _ = scheduled_task_inputs(job)
+    subscription_id, _, _ = scheduled_task_kwargs(job)
     # Job inputs are free-form: a subscription id that is not a UUID is left out of the index.
     return ScheduleIndexSchema.from_schedule(schedule, job, _as_uuid(subscription_id))

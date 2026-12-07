@@ -307,6 +307,46 @@ def test_get_process_status_tool_loads_workflow(async_engine_test_client, commit
     assert body["traceback"] == TRACEBACK
 
 
+@pytest.mark.parametrize(
+    "method, path_template, body",
+    [
+        pytest.param("get", "/api/processes/{process_id}", None, id="rest_get_process"),
+        pytest.param("get", "/api/processes/", None, id="rest_list_processes"),
+        pytest.param(
+            "post", "/api/agent/get_process_status", {"process_id": "{process_id}"}, id="mcp_get_process_status"
+        ),
+    ],
+)
+def test_process_reads_do_not_expose_callback_token(
+    async_engine_test_client, committed_awaiting_callback_process, committed_session, method, path_template, body
+):
+    """No process read returns the callback token, while the token in the database still authorizes the callback."""
+    process_id = str(committed_awaiting_callback_process)
+    step = committed_session.scalars(
+        select(ProcessStepTable).where(ProcessStepTable.process_id == committed_awaiting_callback_process)
+    ).one()
+    step.state = {**step.state, "callback_route": f"/api/processes/{process_id}/callback/{CALLBACK_TOKEN}"}
+    committed_session.commit()
+
+    response = async_engine_test_client.request(
+        method.upper(),
+        path_template.format(process_id=process_id),
+        json=body and {key: value.format(process_id=process_id) for key, value in body.items()},
+    )
+
+    assert HTTPStatus.OK == response.status_code
+    assert CALLBACK_TOKEN not in response.text
+    assert CALLBACK_TOKEN_KEY not in response.text
+
+    # Redaction only applies to the returned copy: the persisted token is intact and still opens the callback endpoint
+    committed_session.expire_all()
+    assert committed_session.get(ProcessStepTable, step.step_id).state[CALLBACK_TOKEN_KEY] == CALLBACK_TOKEN
+    progress = async_engine_test_client.post(
+        f"/api/processes/{process_id}/callback/{CALLBACK_TOKEN}/progress", json={"percentage": 1}
+    )
+    assert HTTPStatus.OK == progress.status_code
+
+
 def test_get_product_block_serializes_resource_types(async_engine_test_client, committed_product_block):
     """``GET /api/product_blocks/{product_block_id}`` eager-loads correctly and must stay green.
 

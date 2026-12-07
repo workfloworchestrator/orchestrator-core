@@ -10,6 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import secrets
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
@@ -50,8 +51,16 @@ from orchestrator.core.services.process_subscription import store_process_subscr
 from orchestrator.core.services.workflows import get_workflow_by_name
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.types import BroadcastFunc
+from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.utils.datetime import nowtz
-from orchestrator.core.utils.errors import ApiException, InconsistentDataError, StartPredicateError, error_state_to_dict
+from orchestrator.core.utils.errors import (
+    ApiException,
+    InconsistentDataError,
+    StartPredicateError,
+    WorkflowNotAuthorizedError,
+    WorkflowNotFoundError,
+    error_state_to_dict,
+)
 from orchestrator.core.utils.json import json_dumps, json_loads
 from orchestrator.core.websocket import (
     broadcast_invalidate_status_counts,
@@ -563,6 +572,34 @@ def _run_process_async(process_id: UUID, f: Callable, broadcast_func: BroadcastF
     return process_id
 
 
+async def authorize_start_workflow(workflow_key: str, user_model: OIDCUserModel | None) -> Workflow:
+    """Check that the user may start a workflow by evaluating the workflow's ``authorize_callback``.
+
+    Every entry point that starts a process on behalf of a user (REST, GraphQL, ...) must call this before
+    ``start_process``. The service layer itself does not check, because system initiated starts (e.g. the scheduler)
+    have no user.
+
+    Args:
+        workflow_key: name of the workflow to start
+        user_model: the user that wants to start the workflow
+
+    Returns:
+        The workflow the user is allowed to start.
+
+    Raises:
+        WorkflowNotFoundError: if there is no workflow registered under ``workflow_key``.
+        WorkflowNotAuthorizedError: if the workflow's ``authorize_callback`` returns False.
+    """
+    if not (workflow := get_workflow(workflow_key)):
+        raise WorkflowNotFoundError(workflow_key)
+
+    context = AuthContext(user=user_model, workflow=workflow, action="start_workflow")
+    if not await workflow.authorize_callback(context):
+        raise WorkflowNotAuthorizedError(workflow_key)
+
+    return workflow
+
+
 def create_process(
     workflow_key: str,
     user_inputs: list[State] | None = None,
@@ -735,6 +772,24 @@ def resume_process(
     return resume_func(process, user=user, broadcast_func=broadcast_func)
 
 
+def callback_token_matches(token_from_state: object, token: object) -> bool:
+    """Compare a supplied callback token to the stored one in constant time.
+
+    Args:
+        token_from_state: The token stored in the process state, if any.
+        token: The token supplied by the caller.
+
+    Returns:
+        True only if both are strings and equal. Anything else (missing or non-string values) never matches. Tokens are
+        compared as UTF-8 bytes because ``secrets.compare_digest`` raises TypeError for non-ASCII ``str`` input.
+    """
+    match (token_from_state, token):
+        case (str() as expected, str() as supplied):
+            return secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+        case _:
+            return False
+
+
 def ensure_correct_callback_token(pstat: ProcessStat, *, token: str) -> None:
     """Ensure that a callback token matches the expected value in state.
 
@@ -748,9 +803,8 @@ def ensure_correct_callback_token(pstat: ProcessStat, *, token: str) -> None:
     """
     state = pstat.state.unwrap()
 
-    # Check if the token matches
-    token_from_state = state.get(CALLBACK_TOKEN_KEY)
-    if token != token_from_state:
+    # Check if the token matches, in constant time
+    if not callback_token_matches(state.get(CALLBACK_TOKEN_KEY), token):
         raise AssertionError("Invalid token")
 
 

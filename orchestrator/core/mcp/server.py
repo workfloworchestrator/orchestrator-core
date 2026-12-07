@@ -14,7 +14,8 @@
 """MCP (Model Context Protocol) server exposing orchestrator-core operations as tools.
 
 Mounted into ``OrchestratorCore`` at ``/mcp`` when ``MCP_ENABLED=True`` (see
-``orchestrator/core/app.py``).
+``orchestrator/core/app.py``). The server is built when the app starts, not when it is constructed, so it
+covers the routes an application adds after ``OrchestratorCore()``.
 
 Tools are **auto-generated from the FastAPI app's routes** via ``fastmcp``'s
 ``FastMCP.from_fastapi(app=...)``. Every REST operation tagged
@@ -58,6 +59,7 @@ import httpx
 import structlog
 from fastapi import FastAPI
 from starlette.applications import Starlette
+from starlette.routing import Mount
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -248,6 +250,11 @@ def mount_mcp(app: FastAPI) -> Starlette:
     routes are excluded (otherwise fastmcp's default would expose every
     route in the app as a tool).
 
+    The tools are a snapshot of the routes ``app`` has when this is called, so call it
+    once the app's routes are registered. ``OrchestratorCore`` does so at startup. A
+    mount already at ``MCP_MOUNT_PATH`` is replaced, so calling this again never leaves a
+    stale server in front of the new one.
+
     The returned sub-app carries its own ASGI lifespan that the parent must
     enter — Starlette does not invoke a mounted sub-app's lifespan. Use
     ``mcp_app.router.lifespan_context(parent)`` from inside the parent's
@@ -255,5 +262,8 @@ def mount_mcp(app: FastAPI) -> Starlette:
     """
     mcp = build_mcp(app)
     mcp_app = mcp.http_app(path="/", transport="http")
+    app.router.routes[:] = [
+        route for route in app.router.routes if not (isinstance(route, Mount) and route.path == MCP_MOUNT_PATH)
+    ]
     app.mount(MCP_MOUNT_PATH, mcp_app)
     return mcp_app
