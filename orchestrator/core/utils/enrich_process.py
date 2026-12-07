@@ -15,6 +15,7 @@
 from more_itertools import first
 
 from orchestrator.core.db import ProcessStepTable, ProcessTable, SubscriptionTable
+from orchestrator.core.utils.callback_secrets import collect_callback_tokens, redact_callback_secrets
 from orchestrator.core.utils.get_updated_properties import get_dict_updates
 from orchestrator.core.workflow import ProcessStat, Step, StepStatus
 from pydantic_forms.core import generate_form
@@ -52,8 +53,19 @@ def find_previous_step(steps: list[ProcessStepTable], index: int) -> ProcessStep
     return first([step for step in reversed(steps[:index]) if step.status in step_finish_statuses], None)
 
 
-def enrich_step_details(step: ProcessStepTable, previous_step: ProcessStepTable | None) -> dict:
-    state_delta = get_dict_updates(previous_step.state, step.state) if previous_step else step.state
+def enrich_step_details(
+    step: ProcessStepTable, previous_step: ProcessStepTable | None, callback_tokens: frozenset[str] = frozenset()
+) -> dict:
+    """Serialize a process step, with callback secrets redacted from its state and state delta.
+
+    The delta is computed from the redacted states, so the token can never surface through it.
+    """
+    state = redact_callback_secrets(step.state, callback_tokens)
+    state_delta = (
+        get_dict_updates(redact_callback_secrets(previous_step.state, callback_tokens), state)
+        if previous_step
+        else state
+    )
 
     return {
         "name": step.name,
@@ -62,7 +74,7 @@ def enrich_step_details(step: ProcessStepTable, previous_step: ProcessStepTable 
         "completed": step.completed_at.timestamp(),
         "importance": step.importance,
         "status": step.status,
-        "state": step.state,
+        "state": state,
         "created_by": step.created_by,
         "step_id": step.step_id,
         "stepid": step.step_id,
@@ -71,9 +83,16 @@ def enrich_step_details(step: ProcessStepTable, previous_step: ProcessStepTable 
 
 
 def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
-    current_state = p_stat.state.unwrap() if p_stat.state else None
+    raw_current_state = p_stat.state.unwrap() if p_stat.state else None
     steps: list[ProcessStepTable] = process.steps
-    dict_steps = [enrich_step_details(step, find_previous_step(steps, index)) for index, step in enumerate(steps)]
+    # The persisted state keeps the callback token (the callback endpoints check it); only the returned copy is redacted.
+    callback_tokens = collect_callback_tokens([raw_current_state, *(step.state for step in steps)])
+    current_state = (
+        redact_callback_secrets(raw_current_state, callback_tokens) if raw_current_state is not None else None
+    )
+    dict_steps = [
+        enrich_step_details(step, find_previous_step(steps, index), callback_tokens) for index, step in enumerate(steps)
+    ]
 
     def step_fn(step: Step) -> dict:
         return {"name": step.name, "status": "pending", "importance": step.importance}
