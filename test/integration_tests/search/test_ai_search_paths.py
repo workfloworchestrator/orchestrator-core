@@ -413,10 +413,12 @@ def test_stale_delete_cancelled_by_concurrent_reindex():
 
 
 def test_stale_delete_cancelled_by_concurrent_pointer_repair():
-    """A concurrent vector repair changes only the embedding hash; the planned delete is cancelled and retried.
+    """A concurrent vector repair changes only the embedding hash; the planned delete is cancelled.
 
     Only a fresh re-plan can tell a still-stale row from one that was restored and repaired, so
-    any post-baseline change cancels the delete and queues the entity for the bounded retry.
+    any post-baseline change cancels the delete and queues the entity for the bounded retry. This
+    test pins that first-pass decision; the retry's final states are covered by the retry
+    regressions (re-delete, keep, and clean-up of a vanished entity).
     """
     wf_id = _insert_workflow()
     path = "workflow.stale"
@@ -855,6 +857,189 @@ def test_retry_dropped_begins_and_commits_when_it_owns_the_transaction() -> None
         assert _index_row(wf_id, path) == (desc.value, fresh_hash)
     finally:
         _cleanup_index_race(wf_id, workflow=True)
+
+
+def test_retry_deletes_a_field_the_source_no_longer_produces() -> None:
+    """Cancelled-delete state 1: the field is still absent, so the retry deletes the stale row."""
+    wf_id = _insert_workflow()
+    stale_path = "workflow.stale"
+    try:
+        _insert_index_row(wf_id, stale_path, "old", "h_base")
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+        indexer._dropped_entity_ids = {str(wf_id)}
+        # Isolate the delete: the entity's other fields are planned but not written.
+        with (
+            patch.object(indexer, "_generate_upsert_batches", return_value=iter([])),
+            Session(db.engine) as session,
+        ):
+            indexer._retry_dropped(session)
+        # The stale path is gone from the source, so the retry replans its deletion.
+        assert _index_rows(wf_id) == []
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+
+
+def test_retry_keeps_a_row_for_a_field_the_source_still_produces() -> None:
+    """Cancelled-delete state 2: the field is present, so the retry keeps the row.
+
+    A stale row rides along so the test proves the retry actually replanned (it deletes the stale
+    row) rather than passing by doing nothing to the live row.
+    """
+    wf_id = _insert_workflow()
+    desc = _fresh_workflow_description(wf_id)
+    desc_path = str(desc.path)
+    stale_path = "workflow.stale"
+    try:
+        _insert_index_row(wf_id, desc_path, desc.value, "h_present", value_type=desc.value_type)
+        _insert_index_row(wf_id, stale_path, "old", "h_base")
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+        indexer._dropped_entity_ids = {str(wf_id)}
+        with (
+            patch.object(indexer, "_generate_upsert_batches", return_value=iter([])),
+            Session(db.engine) as session,
+        ):
+            indexer._retry_dropped(session)
+        # The field is still produced by the source, so the retry keeps the row; the stale row is
+        # gone from the source, so the same replan deletes it.
+        assert _index_row(wf_id, desc_path) == (desc.value, "h_present")
+        assert _index_row(wf_id, stale_path) is None
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+
+
+def test_retry_cleans_rows_of_an_entity_the_source_lost() -> None:
+    """Cancelled-delete state 3: the entity is gone, so the retry removes its rows — and only its.
+
+    The retry reloads queued ids from the source; an id that vanished mid-run would lose its
+    cancelled delete otherwise for good — no later bulk reindex streams missing entities, so the
+    row would stay searchable indefinitely. Rows of another entity and of another type survive.
+    """
+    wf_id = _insert_workflow()
+    other_wf_id = _insert_workflow()
+    product_id = uuid4()
+    stale_path = "workflow.stale"
+    try:
+        _insert_index_row(wf_id, stale_path, "old", "h_base")
+        _insert_index_row(other_wf_id, "workflow.keep", "keep", "h_keep")
+        # A row of another entity type must survive the workflow cleanup untouched.
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(AiSearchIndex).values(
+                    entity_id=product_id,
+                    entity_type=EntityType.PRODUCT.value,
+                    entity_title="p",
+                    path=Ltree("product.name"),
+                    value="keep",
+                    value_type=FieldType.STRING,
+                    content_hash="h_keep",
+                )
+            )
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+        indexer._dropped_entity_ids = {str(wf_id)}
+        # The source row disappears after the chunk planned (and cancelled) its delete.
+        with db.engine.begin() as conn:
+            conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == wf_id))
+        with Session(db.engine) as session:
+            processed, _identical = indexer._retry_dropped(session)
+        assert processed == 0
+        # The gone entity's rows are removed; the other workflow's and the product's rows survive.
+        assert _index_rows(wf_id) == []
+        assert _index_row(other_wf_id, "workflow.keep") == ("keep", "h_keep")
+        with db.engine.connect() as conn:
+            product_row = conn.execute(select(AiSearchIndex.value).where(AiSearchIndex.entity_id == product_id)).first()
+        assert product_row == ("keep",)
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+        _cleanup_index_race(other_wf_id, workflow=True)
+        _cleanup_index_race(product_id, workflow=False)
+
+
+def test_retry_cleans_rows_of_an_entity_deleted_after_the_reload() -> None:
+    """An entity deleted after the retry's reload but before its write is still cleaned up.
+
+    The late cleanup re-checks every queued id at the write stage, so an id that was present at
+    the reload but vanishes before the write does not keep its stale rows.
+    """
+    wf_id = _insert_workflow()
+    stale_path = "workflow.stale"
+    try:
+        _insert_index_row(wf_id, stale_path, "old", "h_base")
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+        indexer._dropped_entity_ids = {str(wf_id)}
+
+        def reload_reports_it_gone(entity_ids, session):
+            # The source row disappears after the retry's reload, before planning.
+            with db.engine.begin() as conn:
+                conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == wf_id))
+            return []
+
+        with (
+            patch.object(indexer, "_reload_entities_for_planning", side_effect=reload_reports_it_gone),
+            Session(db.engine) as session,
+        ):
+            indexer._retry_dropped(session)
+        # The late cleanup re-checked the id at the write stage and removed its rows.
+        assert _index_rows(wf_id) == []
+    finally:
+        _cleanup_index_race(wf_id, workflow=True)
+
+
+@pytest.mark.usefixtures("committing_db_session")
+def test_entity_deleted_before_the_planning_reload_loses_its_rows() -> None:
+    """An entity that vanishes between the stream and the planning reload is still cleaned up.
+
+    Nothing is planned for it, so revalidation has nothing to drop and the id would never be
+    queued. The planning reload queues it instead, and the retry's cleanup removes the rows that no
+    later bulk run would ever stream again.
+    """
+    wf_id = _insert_workflow()
+    path = "workflow.note"
+    _insert_index_row(wf_id, path, "old", "h_base")
+    # The streamed row, as the bulk query would have handed it over; the source row is gone by
+    # planning time, which is the race this test is about.
+    streamed = WorkflowTable(workflow_id=wf_id)
+    with db.engine.begin() as conn:
+        conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == wf_id))
+
+    indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+    indexer.run([streamed])
+
+    assert _index_rows(wf_id) == []
+
+
+def test_late_cleanup_keeps_live_entities_and_removes_gone_ones() -> None:
+    """The cleanup's NOT EXISTS keeps rows the source still returns and removes the rest.
+
+    Hard-deleted and soft-deleted workflows are both gone to the config query, so their rows go;
+    a live workflow keeps its rows. A queued id that is not a UUID cannot be in the index and must
+    never reach the binding.
+    """
+    live_id = _insert_workflow("cleanup live")
+    deleted_id = _insert_workflow("cleanup hard-deleted")
+    soft_deleted_id = _insert_workflow("cleanup soft-deleted")
+    path = "workflow.note"
+    try:
+        for entity_id in (live_id, deleted_id, soft_deleted_id):
+            _insert_index_row(entity_id, path, "value", "h_base")
+        with db.engine.begin() as conn:
+            conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == deleted_id))
+            conn.execute(
+                update(WorkflowTable).where(WorkflowTable.workflow_id == soft_deleted_id).values(deleted_at=nowtz())
+            )
+        indexer = Indexer(config=workflow_config, dry_run=False, force_index=False, chunk_size=10)
+
+        with Session(db.engine) as session, session.begin():
+            indexer._delete_rows_for_missing_entities(
+                [str(live_id), str(deleted_id), str(soft_deleted_id), "not-a-uuid"], session
+            )
+
+        assert _index_row(live_id, path) == ("value", "h_base")
+        assert _index_rows(deleted_id) == []
+        assert _index_rows(soft_deleted_id) == []
+    finally:
+        _cleanup_index_race(live_id, workflow=True)
+        _cleanup_index_race(deleted_id, workflow=True)
+        _cleanup_index_race(soft_deleted_id, workflow=True)
 
 
 def test_subscription_planning_sees_updates_committed_before_its_chunk(generic_subscription_1, db_session) -> None:

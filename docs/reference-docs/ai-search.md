@@ -146,6 +146,30 @@ reuses can be deleted by a full run before the concurrent run commits its index 
 itself, because the next run treats a hash without an embeddings row as changed and embeds the text
 again.
 
+**Stale rows.** Before writing a chunk, its prepared work is re-checked under the index write lock and
+everything no longer valid is dropped: upserts a newer write already overwrote, deletes cancelled
+because the row moved on, entities that disappeared. Entities the source no longer returns at the
+planning reload are dropped the same way, although nothing was prepared for them. Every dropped entity
+id is retried once at the end of the run. An entity the source no longer returns can fall through that
+retry without its rows being removed — surviving work in the chunk still commits, so the cancelled
+delete is not undone by a rollback, and bulk re-indexes never stream missing entities again — so the
+row would stay searchable indefinitely. The retry therefore ends with a cleanup: late in each
+partition, after the embedding calls and under the index write lock, one `DELETE` removes the rows of
+every queued id the source no longer returns, with a correlated `NOT EXISTS` re-checking source
+existence (its filters included) at the delete's own statement snapshot. A live entity's rows are
+never removed.
+
+Two limitations are accepted rather than engineered around:
+
+- The `NOT EXISTS` is authoritative only at the delete's snapshot. An entity restored after that
+  snapshot has its rows removed and stays unsearchable until its next re-index rebuilds them. Closing
+  the window would mean serializing source restores against this cleanup, or making re-indexes that
+  find their rows identical take the write lock.
+- The vectors that this cleanup leaves unreferenced are not pruned. A full run reclaims whatever is
+  still unreferenced in its own final orphan sweep, described above, and a single-entity run
+  deliberately does no vector cleanup at all. A reused vector persisting a little longer is a
+  reasonable trade for not tracking which vectors the cleanup orphaned.
+
 **Concurrent runs.** The batches of a chunk are built, embedding calls included, before the chunk is written.
 New vectors of the whole chunk are then inserted in one statement with `ON CONFLICT DO NOTHING`, sorted by hash, before
 the index rows. Sorting gives concurrent vector inserts a consistent order, whatever the embedding batch size. A run

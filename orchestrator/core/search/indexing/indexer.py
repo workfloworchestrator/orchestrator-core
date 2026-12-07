@@ -17,10 +17,11 @@ from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from itertools import chain
 from typing import Any, NamedTuple
+from uuid import UUID
 
 import structlog
 from more_itertools import chunked
-from sqlalchemy import delete, exists, select, text, tuple_
+from sqlalchemy import cast, delete, exists, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.dialects.postgresql.dml import Insert
 from sqlalchemy.engine import Connection
@@ -32,6 +33,7 @@ from orchestrator.core.db.models import AiSearchEmbedding, AiSearchIndex
 from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.embedding import EmbeddingIndexer, compute_embedding_hash
 from orchestrator.core.search.core.types import EmbeddingRecord, EntityType, ExtractedField, IndexableRecord
+from orchestrator.core.search.core.validators import is_uuid
 from orchestrator.core.search.indexing.registry import EntityConfig
 from orchestrator.core.search.indexing.traverse import DatabaseEntity
 from orchestrator.core.settings import llm_settings
@@ -211,6 +213,9 @@ class Indexer:
         self._failed_embedding_hashes: set[str] = set()
         # Entities whose prepared work lost the race under the write lock; run() retries them once.
         self._dropped_entity_ids: set[str] = set()
+        # Entities the planning reload could not find in the source. They have no prepared work to
+        # drop, so they are queued here instead and picked up by the retry's late cleanup.
+        self._missing_source_ids: set[str] = set()
 
     def run(self, entities: Iterable[DatabaseEntity]) -> int:
         """Orchestrates the entire indexing process.
@@ -357,6 +362,11 @@ class Indexer:
                     processed += chunk_processed
                     identical += chunk_identical
                     second_pass_drops.update(chunk_dropped)
+                # Late cleanup, after embedding and writes: re-check every queued id against the
+                # source (config filters included) and delete the rows of any the source no longer
+                # returns. Running it here keeps the embedding API calls out of the write lock, and
+                # re-checking the whole partition catches ids that vanished after the reload above.
+                self._delete_rows_for_missing_entities(partition, session)
 
         if second_pass_drops:
             self.logger.warning(
@@ -367,14 +377,70 @@ class Indexer:
 
         return processed, identical
 
+    def _delete_rows_for_missing_entities(self, entity_ids: list[str], session: Session) -> None:
+        """Delete the index rows of queued entities the source no longer returns.
+
+        The retry calls it late in the partition — after embedding — under the write lock. Ids that
+        vanished mid-run would lose their cancelled deletes for good otherwise, and bulk reindexes
+        never stream missing entities again, so a stale row would stay searchable indefinitely.
+        Re-checking the whole partition also catches ids deleted after the reload.
+
+        One DELETE scoped to this entity kind and the queued ids decides what to remove, with a
+        correlated NOT EXISTS re-checking source existence (config filters included) at the delete's
+        own statement snapshot. A restore committed after the reload above but before that snapshot
+        still wins, so a live entity's rows are never removed.
+
+        Two limitations are accepted rather than engineered around:
+
+        * The NOT EXISTS is authoritative only at the delete's snapshot. A restore committed after
+          it is not seen, so its rows are still removed and the entity is unindexed until its next
+          reindex rebuilds them. Closing the window would mean serializing source restores against
+          this cleanup or making identical-row reindexes take the lock.
+        * Vectors left unreferenced by this cleanup are not pruned here. A full run reclaims whatever
+          is still unreferenced in its own final orphan sweep; a single-entity run deliberately does no
+          vector cleanup. A reused vector hanging around a little longer is a reasonable trade for not
+          tracking it.
+        """
+        if not entity_ids:
+            return
+        self._ensure_statement_fresh_isolation(session)
+        acquire_search_index_write_lock(session, self.config.entity_kind)
+        # Only an id whose spelling *is* the canonical UUID can be matched by the correlated
+        # re-check below: the index stores the canonical form, so a string-keyed source (schedule
+        # ids) spelled differently would look gone and lose its rows. Skip those instead; core
+        # generates canonical ids, so this only ever skips hand-written source rows.
+        queued_ids = [
+            UUID(entity_id) for entity_id in entity_ids if is_uuid(entity_id) and str(UUID(entity_id)) == entity_id
+        ]
+        if not queued_ids:
+            return
+        # Correlated source-existence at the delete's own snapshot. The config query keeps its
+        # filters (workflow soft delete included); casting the index UUID to the source pk's type
+        # lets UUID- and string-keyed sources (schedules) compare like-for-like and keeps the
+        # source pk index usable.
+        pk_column = getattr(self.config.table, self.config.pk_name)
+        source_still_has = (
+            self.config.get_all_query(None)
+            .with_only_columns(pk_column)
+            .where(pk_column == cast(AiSearchIndex.entity_id, pk_column.type))
+        )
+        session.execute(
+            delete(AiSearchIndex)
+            .where(AiSearchIndex.entity_type == self.config.entity_kind.value)
+            .where(AiSearchIndex.entity_id.in_(queued_ids))
+            .where(~exists(source_still_has))
+        )
+
     def _process_chunk(
         self, entity_chunk: list[DatabaseEntity], session: Session | None = None
     ) -> tuple[int, int, list[str]]:
         """Process a chunk of entities.
 
         Returns (processed_records, identical_records, dropped_entity_ids). Dropped ids are
-        work that lost the race to a concurrent writer under the lock; ``run()`` collects
-        them and performs the single bounded retry pass.
+        work that lost the race to a concurrent writer under the lock, plus entities the
+        planning reload could not find in the source at all; ``run()`` collects them and
+        performs the single bounded retry pass, whose cleanup removes the rows of the ones
+        the source no longer returns.
 
         Direct callers driving this method themselves must end the underlying database
         transaction per chunk (or use ``run()``). Session.commit() alone cannot end an
@@ -387,6 +453,7 @@ class Indexer:
             return 0, 0, []
 
         self._entity_titles.clear()
+        self._missing_source_ids.clear()
 
         fields_to_upsert, paths_to_delete, identical_count, baseline_hashes = self._determine_changes(
             entity_chunk, session
@@ -404,15 +471,16 @@ class Indexer:
         # chunks skip this entirely: they need neither embeddings nor the tokenization setup.
         batches = list(self._generate_upsert_batches(fields_to_upsert)) if fields_to_upsert else []
 
-        dropped_entity_ids: list[str] = []
+        dropped_entity_ids: list[str] = sorted(self._missing_source_ids)
         if session is not None and not self.dry_run and write_work_planned:
             acquire_search_index_write_lock(session, self.config.entity_kind)
             # Prepared work may have gone stale while it was being embedded: a concurrent
             # indexer may have written newer values, or a removal may have deleted rows.
             # Revalidation logs the drop summary by reason.
-            batches, paths_to_delete, dropped_entity_ids = self._revalidate_planned_writes(
+            batches, paths_to_delete, revalidated_drops = self._revalidate_planned_writes(
                 batches, paths_to_delete, baseline_hashes, session
             )
+            dropped_entity_ids = sorted(set(dropped_entity_ids) | set(revalidated_drops))
 
         self._delete_stale_records(paths_to_delete, session)
         self._write_batches(batches, session)
@@ -506,12 +574,17 @@ class Indexer:
         """Reload source entities and report any that disappeared before planning."""
         entities = self._load_source_entities(entity_ids, session)
         fresh_ids = {str(getattr(entity, self.config.pk_name)) for entity in entities}
-        if len(fresh_ids) != len(entity_ids):
+        missing = set(entity_ids) - fresh_ids
+        if missing:
             self.logger.info(
                 "Skipped entities that disappeared before planning",
                 entity_kind=self.config.entity_kind.value,
-                missing=len(set(entity_ids) - fresh_ids),
+                missing=len(missing),
             )
+            # Nothing is planned for them, so nothing is dropped for them either: queue them for
+            # the retry's cleanup, or their rows would stay searchable with no later run finding
+            # the id again.
+            self._missing_source_ids |= missing
         return entities
 
     def _write_batches(self, batches: list[IndexBatch], session: Session | None) -> None:

@@ -1814,7 +1814,11 @@ def _retry_setup(mock_config: MagicMock) -> tuple[Indexer, MagicMock]:
     idx = Indexer(config=mock_config, dry_run=False, force_index=False, chunk_size=10)
     idx.logger = MagicMock()
     mock_database = MagicMock()
-    mock_database.session.execute.return_value.scalars.return_value.all.return_value = [MagicMock()]
+    # The retry reloads the dropped id from the source; the reloaded row must carry that id,
+    # or the retry would treat the entity as missing from the source and clean up its rows.
+    reloaded_row = MagicMock()
+    reloaded_row.subscription_id = ENTITY_ID
+    mock_database.session.execute.return_value.scalars.return_value.all.return_value = [reloaded_row]
     mock_database.session.in_transaction.return_value = False  # run()-owned
     return idx, mock_database
 
@@ -1832,6 +1836,7 @@ def test_run_retries_dropped_entities_once(mock_config: MagicMock, mock_entity: 
     with (
         patch("orchestrator.core.search.indexing.indexer.db") as mock_db,
         patch.object(idx, "_process_chunk", side_effect=fake_process_chunk),
+        patch.object(idx, "_delete_rows_for_missing_entities"),
     ):
         mock_db.database_scope.return_value = _fake_database_scope(mock_database)
         result = idx.run([mock_entity])
@@ -2003,6 +2008,27 @@ def test_determine_changes_skips_missing_entities_without_planning(mock_config: 
     assert fields == []
     assert deletes == []
     assert baseline == stored
+
+
+def test_entity_missing_at_the_planning_reload_is_queued_for_cleanup(
+    mock_config: MagicMock, mock_entity: MagicMock
+) -> None:
+    """An entity the reload cannot find is dropped, so the retry's cleanup removes its rows.
+
+    Nothing is planned for it, so revalidation has nothing to drop either. Without queuing it here
+    its rows would stay searchable and no later bulk run would ever stream the id again.
+    """
+    idx = _make_indexer(mock_config, dry_run=False)
+
+    with (
+        patch.object(idx, "_get_all_existing_hashes", return_value={}),
+        patch.object(idx, "_load_source_entities", return_value=[]),
+        patch.object(idx, "_delete_stale_records"),
+        patch.object(idx, "_write_batches"),
+    ):
+        _processed, _identical, dropped = idx._process_chunk([mock_entity], session=MagicMock())
+
+    assert dropped == [ENTITY_ID]
 
 
 @pytest.mark.parametrize(
@@ -2319,6 +2345,104 @@ def test_retry_dropped_keeps_partitions_when_it_owns_the_transaction(mock_config
 
     assert partitions == [1, 1]
     assert session.begin.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# _delete_rows_for_missing_entities: ids the source lost during the run
+# ---------------------------------------------------------------------------
+
+
+def test_retry_runs_late_cleanup_for_the_whole_partition(mock_config: MagicMock) -> None:
+    """The retry cleans up every queued id after processing, not just the ones it re-indexed.
+
+    A partition holds both an entity the source still returns and one it lost: the cleanup still
+    sees the whole partition, so an id whose work was dropped or never planned is not skipped.
+    """
+    gone_id = "87654321-4321-4321-4321-cba876543210"
+    idx = Indexer(config=mock_config, dry_run=False, force_index=False, chunk_size=10)
+    idx.logger = MagicMock()
+    idx._dropped_entity_ids = {ENTITY_ID, gone_id}
+    session = MagicMock()
+    session.in_transaction.return_value = False
+    order: list[str] = []
+    cleaned: list[list[str]] = []
+
+    def fake_chunk(_rows, _session):
+        order.append("process")
+        return 1, 0, []
+
+    def fake_cleanup(ids, _session):
+        order.append("cleanup")
+        cleaned.append(list(ids))
+
+    with (
+        patch.object(idx, "_load_source_entities", return_value=[MagicMock()]),
+        patch.object(idx, "_process_chunk", side_effect=fake_chunk),
+        patch.object(idx, "_delete_rows_for_missing_entities", side_effect=fake_cleanup),
+    ):
+        processed, _identical = idx._retry_dropped(session)
+    assert order == ["process", "cleanup"]
+    assert cleaned == [sorted([ENTITY_ID, gone_id])]  # the whole partition, gone id included
+    assert processed == 1
+
+
+def test_missing_entity_rows_deleted_under_lock(indexer: Indexer) -> None:
+    """An entity the source no longer returns has its index rows removed, scoped to the id and type."""
+    session = MagicMock()
+    indexer._delete_rows_for_missing_entities([ENTITY_ID], session)
+    calls = session.execute.call_args_list
+    # The write lock is taken before anything is read or deleted.
+    assert "pg_advisory_xact_lock" in str(calls[0].args[0])
+    deletes = [c for c in calls if "DELETE" in str(c.args[0]).upper()]
+    assert len(deletes) == 1
+    sql = str(deletes[0].args[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert ENTITY_ID in sql  # the gone id is the one bound
+    assert "entity_type" in sql and "ai_search_index" in sql.lower()
+
+
+def test_delete_rechecks_source_existence_itself(indexer: Indexer) -> None:
+    """The delete carries its own source-existence re-check, so a live entity's rows survive.
+
+    There is no separate existence query whose answer can go stale before the delete runs: a
+    correlated NOT EXISTS against the config query decides inside the DELETE, at the delete's own
+    statement snapshot.
+    """
+    session = MagicMock()
+    indexer._delete_rows_for_missing_entities([ENTITY_ID], session)
+    calls = session.execute.call_args_list
+    # One statement in total: the lock and the delete. A separate existence query whose answer
+    # could go stale before the delete runs would show up here as a second statement.
+    assert len(calls) == 2
+    assert "pg_advisory_xact_lock" in str(calls[0].args[0])
+    sql = str(calls[1].args[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    collapsed = " ".join(sql.upper().split())
+    # ~exists renders as NOT (EXISTS (SELECT pk FROM source WHERE source.pk = index.entity_id)):
+    # the source is queried for real and correlated to the index row's id, cast to the source pk type.
+    assert "NOT (EXISTS (SELECT" in collapsed
+    assert "SUBSCRIPTIONS.SUBSCRIPTION_ID = CAST(AI_SEARCH_INDEX.ENTITY_ID AS" in collapsed
+
+
+def test_ids_spelled_differently_than_their_uuid_are_left_alone(indexer: Indexer) -> None:
+    """A string-keyed source spelled other than its canonical UUID is never cleaned up.
+
+    The index stores the canonical UUID, so the correlated re-check can only match that spelling.
+    A source row spelled differently would look gone and lose the rows of an entity that is still
+    there, so such an id is skipped rather than deleted.
+    """
+    session = MagicMock()
+    spelled_differently = "ABCDEF01-2345-5678-9ABC-DEF012345678"
+    indexer._delete_rows_for_missing_entities([spelled_differently], session)
+    deletes = [c for c in session.execute.call_args_list if "DELETE" in str(c.args[0]).upper()]
+    assert deletes == []  # the lock is taken, but no delete binds a skipped id
+
+
+def test_non_uuid_missing_ids_never_reach_the_binding(indexer: Indexer) -> None:
+    """An id that cannot be in the index is skipped before any delete binds it."""
+    session = MagicMock()
+    session.execute.return_value.all.return_value = []  # nothing alive
+    indexer._delete_rows_for_missing_entities(["not-a-uuid"], session)
+    deletes = [c for c in session.execute.call_args_list if "DELETE" in str(c.args[0]).upper()]
+    assert deletes == []
 
 
 # ---------------------------------------------------------------------------
