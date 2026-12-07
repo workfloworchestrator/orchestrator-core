@@ -23,6 +23,7 @@ from fastapi import Depends
 from fastapi.routing import APIRouter
 from sqlalchemy import delete, select
 from sqlalchemy.orm import contains_eager, defer, joinedload
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -79,7 +80,7 @@ def _delete_process_subscriptions(process_subscriptions: list[ProcessSubscriptio
             _delete_subscription_tree(subscription)
 
 
-def _apply_auth_reason(workflow_dict: dict[str, Any], current_user: OIDCUserModel | None) -> None:
+async def _apply_auth_reason(workflow_dict: dict[str, Any], current_user: OIDCUserModel | None) -> None:
     """Stamp ``workflow_dict`` with an insufficient-permissions reason when the user cannot run it."""
     workflow = get_workflow(workflow_dict["name"])
     if workflow is None:
@@ -87,22 +88,22 @@ def _apply_auth_reason(workflow_dict: dict[str, Any], current_user: OIDCUserMode
 
     context = AuthContext(user=current_user, workflow=workflow, action="start_workflow")
     if (
-        not workflow.authorize_callback(context)  # The current user isn't allowed to run this workflow
-        and "reason" not in workflow_dict  # and there isn't already a reason why this workflow cannot run
+        "reason" not in workflow_dict  # There isn't already a reason why this workflow cannot run
+        and not await workflow.authorize_callback(context)  # and the current user isn't allowed to run it
     ):
         workflow_dict["reason"] = "subscription.insufficient_workflow_permissions"
 
 
-def _authorized_subscription_workflows(
+async def _authorized_subscription_workflows(
     subscription: SubscriptionTable, current_user: OIDCUserModel | None
 ) -> dict[str, list[dict[str, list[Any] | str]]]:
-    subscription_workflows_dict = subscription_workflows(subscription)
+    subscription_workflows_dict = await run_in_threadpool(subscription_workflows, subscription)
 
     all_workflow_dicts = itertools.chain.from_iterable(
         subscription_workflows_dict[target.lower()] for target in Target.values()
     )
     for workflow_dict in all_workflow_dicts:
-        _apply_auth_reason(workflow_dict, current_user)
+        await _apply_auth_reason(workflow_dict, current_user)
 
     return subscription_workflows_dict
 
@@ -183,10 +184,11 @@ def subscriptions_search(
     response_model_by_alias=True,
     response_model_exclude_none=True,
 )
-def subscription_workflows_by_id(
+async def subscription_workflows_by_id(
     subscription_id: UUID, current_user: OIDCUserModel | None = Depends(authenticate)
 ) -> dict[str, list[dict[str, list[Any] | str]]]:
-    subscription = db.session.get(
+    subscription = await run_in_threadpool(
+        db.session.get,
         SubscriptionTable,
         subscription_id,
         options=[
@@ -197,7 +199,7 @@ def subscription_workflows_by_id(
     if not subscription:
         raise_status(HTTPStatus.NOT_FOUND)
 
-    return _authorized_subscription_workflows(subscription, current_user)
+    return await _authorized_subscription_workflows(subscription, current_user)
 
 
 @router.put("/{subscription_id}/set_in_sync", response_model=None, status_code=HTTPStatus.OK)
