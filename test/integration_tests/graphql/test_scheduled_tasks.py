@@ -387,9 +387,37 @@ def test_scheduled_tasks_invalid_sort(
     assert len(scheduled_tasks) == 4
 
 
+@pytest.fixture(autouse=True)
+def load_fixtures(
+    committing_db_session,
+    generic_product_type_1,
+    generic_product_type_2,
+    test_product_type_sub_list_union,
+    test_product_type_sub_one,
+    test_product_type_sub_two,
+    product_type_1_subscriptions_factory,
+    sub_one_subscription_1,
+    sub_two_subscription_1,
+    product_sub_list_union_subscription_1,
+):
+    """Module-local replacement for graphql/conftest.py's autouse load_fixtures.
+
+    Identical dependencies, but committing_db_session is requested first so the
+    engine-bound session swap happens before any fixture row is created. The
+    scheduled-task search test below needs its rows committed: the indexing task
+    runs in its own session and cannot see data stranded in the test's rollback
+    transaction. Rows created before the swap would be invisible to the
+    swapped-in session (KeyError in from_product_id) and to the indexing task.
+    """
+    print("Loading fixtures")
+
+
 @pytest.mark.search
 def test_scheduled_tasks_search_returns_the_matching_schedules(
-    test_client_graphql, clear_all_scheduler_jobs, create_schedules_via_api, product_type_1_subscription_factory
+    test_client_graphql,
+    clear_all_scheduler_jobs,
+    create_schedules_via_api,
+    product_type_1_subscription_factory,
 ):
     clear_all_scheduler_jobs()
     subscription_id = product_type_1_subscription_factory(description="Scheduled maintenance subscription")

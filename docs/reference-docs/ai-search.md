@@ -287,7 +287,7 @@ put the id in the page cursor, which is also what keeps paging consistent while 
     `discover_filter_paths` → `get_valid_operators` → `search`/`aggregate` → `export_query`.
 
 ## Running it
-<!-- diataxis: -->
+<!-- diataxis: mixed -->
 
 ### Enabling embeddings
 <!-- diataxis: -->
@@ -317,7 +317,7 @@ same way, except when a request names `semantic` or `hybrid` explicitly: those r
 rather than falling back. See [Searching](#searching-read-path).
 
 ### Building and refreshing the index
-<!-- diataxis: -->
+<!-- diataxis: mixed -->
 
 Workflows keep subscriptions and processes up to date on their own. Use the CLI for the initial
 build, and after bulk changes:
@@ -343,9 +343,10 @@ Each of the per-entity commands above accepts:
 | `--dry-run`           | make no database writes and no embedding calls              |
 | `--show-progress`     | show a progress bar                                        |
 
-To index every entity type in one go, use `python main.py index all`. It accepts only
-`--force-index`; the entity ID, `--dry-run` and `--show-progress` options are not available because it
-runs the per-entity commands with their defaults.
+To index every entity type in one go, use `python main.py index all`. It accepts `--force-index` and
+`--chunk-size` (a positive integer: entities per index transaction, default 200; lower it if a reindex
+with embeddings enabled needs too much memory). The entity ID, `--dry-run` and `--show-progress` options
+are not available.
 
 `python main.py index rebuild-paths` recomputes the
 [distinct-paths table](#the-distinct-paths-table) from scratch. It takes no options.
