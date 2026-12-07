@@ -127,7 +127,7 @@ def start_workflow(request: pytest.FixtureRequest) -> Callable[[str], tuple[bool
             return lambda name: _start_via_graphql(test_client_graphql, name)
 
 
-def _process_count(workflow_name: str) -> int:
+def _process_count(workflow_name: str) -> int | None:
     return db.session.scalar(
         select(func.count())
         .select_from(ProcessTable)
