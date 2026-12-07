@@ -11,13 +11,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from datetime import timedelta
+from http import HTTPStatus
+
+import pytest
 
 from orchestrator.core.db import ProcessTable, db
 from orchestrator.core.services import processes
 from orchestrator.core.targets import Target
+from orchestrator.core.utils.callback_secrets import REDACTED
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.workflow import (
+    CALLBACK_TOKEN_KEY,
     DEFAULT_CALLBACK_PROGRESS_KEY,
     DEFAULT_CALLBACK_ROUTE_KEY,
     AwaitingCallback,
@@ -47,6 +53,14 @@ def _backdate_await_step(process_id: str, seconds: int) -> None:
     await_step.started_at = nowtz() - timedelta(seconds=seconds)
     db.session.add(await_step)
     db.session.commit()
+
+
+def _callback_route(process_id: str, key: str = DEFAULT_CALLBACK_ROUTE_KEY) -> str:
+    """Read the callback route from the persisted state: the process API redacts the token from the routes it returns."""
+    db.session.expire_all()
+    process = db.session.get(ProcessTable, process_id)
+    assert process is not None
+    return process.steps[-1].state[key]
 
 
 @step("Step 1")
@@ -162,7 +176,7 @@ def test_wf_with_multiple_callback_steps(test_client):
         assert "callback_route" in state
 
         # Continue workflow 1
-        callback_route1 = state["callback_route"]
+        callback_route1 = _callback_route(process_id)
         response = test_client.post(callback_route1, json={"ext_data": "12345", "other": "useless data"})
         assert response.status_code == 200
 
@@ -177,7 +191,7 @@ def test_wf_with_multiple_callback_steps(test_client):
         assert state["__sub_step"] == "For real - Await callback"
         assert "callback_route" in state
 
-        callback_route2 = state["callback_route"]
+        callback_route2 = _callback_route(process_id)
 
         assert callback_route1 != callback_route2, "Randomly generated callback routes should be distinct"
 
@@ -259,7 +273,7 @@ def test_wf_callback_progress_with_multiple_callback_steps(test_client):
         state = response_data["current_state"]
 
         # Update dry step progress with dict - update 1
-        callback_route1 = state["callback_route"]
+        callback_route1 = _callback_route(process_id)
         response = test_client.post(
             f"{callback_route1}/progress",
             json={"update": 1},
@@ -274,7 +288,7 @@ def test_wf_callback_progress_with_multiple_callback_steps(test_client):
         assert state[DEFAULT_CALLBACK_PROGRESS_KEY] == {"update": 1}
 
         # Update dry step progress with dict - update 2
-        callback_route1 = state["callback_route"]
+        callback_route1 = _callback_route(process_id)
         response = test_client.post(
             f"{callback_route1}/progress",
             json={"update": 2},
@@ -289,7 +303,7 @@ def test_wf_callback_progress_with_multiple_callback_steps(test_client):
         assert state[DEFAULT_CALLBACK_PROGRESS_KEY] == {"update": 2}
 
         # Continue workflow dry step
-        callback_route1 = state["callback_route"]
+        callback_route1 = _callback_route(process_id)
         response = test_client.post(callback_route1, json={"ext_data": "12345"})
         assert response.status_code == 200
 
@@ -302,7 +316,7 @@ def test_wf_callback_progress_with_multiple_callback_steps(test_client):
         assert DEFAULT_CALLBACK_PROGRESS_KEY not in state
 
         # Update real step progress with string - update 1
-        callback_route2 = state["callback_route"]
+        callback_route2 = _callback_route(process_id)
         response = test_client.post(
             f"{callback_route2}/progress", data="update 1", headers={"Content-Type": "text/plain; charset=utf-8"}
         )
@@ -316,7 +330,7 @@ def test_wf_callback_progress_with_multiple_callback_steps(test_client):
         assert state[DEFAULT_CALLBACK_PROGRESS_KEY] == "update 1"
 
         # Update real step progress with string - update 2
-        callback_route2 = state["callback_route"]
+        callback_route2 = _callback_route(process_id)
         response = test_client.post(
             f"{callback_route2}/progress", data="update 2", headers={"Content-Type": "text/plain; charset=utf-8"}
         )
@@ -443,3 +457,132 @@ def test_fail_awaiting_process_is_noop_when_not_awaiting(test_client):
 
         assert result.iscomplete()
         assert db.session.get(ProcessTable, process_id).last_status == ProcessStatus.COMPLETED
+
+
+def _persisted_token(process_id: str) -> str:
+    db.session.expire_all()
+    process = db.session.get(ProcessTable, process_id)
+    assert process is not None
+    return process.steps[-1].state[CALLBACK_TOKEN_KEY]
+
+
+def _assert_no_token_leak(payload: object, token: str) -> None:
+    serialized = json.dumps(payload)
+    assert token not in serialized
+    assert CALLBACK_TOKEN_KEY not in serialized
+
+
+def _graphql_process_query(process_id: str) -> bytes:
+    query = """
+    query ProcessQuery($processId: String!) {
+      processes(first: 10, after: 0, filterBy: [{field: "processId", value: $processId}]) {
+        page { currentState steps { state stateDelta } }
+      }
+    }
+    """
+    return json.dumps(
+        {"operationName": "ProcessQuery", "query": query, "variables": {"processId": process_id}}
+    ).encode()
+
+
+def _graphql_read(client, process_id: str) -> dict:
+    response = client.post(
+        "/api/graphql", content=_graphql_process_query(process_id), headers={"Content-Type": "application/json"}
+    )
+    body = response.json()
+    assert "errors" not in body
+    assert body["data"]["processes"]["page"][0]["currentState"] is not None  # the query did return state
+    return body
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda client, pid: client.get(f"api/processes/{pid}").json(), id="rest_get_process"),
+        pytest.param(lambda client, pid: client.get("api/processes/").json(), id="rest_list_processes"),
+        pytest.param(_graphql_read, id="graphql_processes"),
+        pytest.param(
+            lambda client, pid: client.post("api/agent/get_process_status", json={"process_id": pid}).json(),
+            id="mcp_get_process_status",
+        ),
+    ],
+)
+def test_process_reads_do_not_expose_callback_token(test_client_graphql, read):
+    with WorkflowInstanceForTests(multiple_callback_wf, "multiple_callback_wf"):
+        response = test_client_graphql.post("/api/processes/multiple_callback_wf", json=[{}])
+        assert response.status_code == HTTPStatus.CREATED
+        process_id = response.json()["id"]
+        token = _persisted_token(process_id)
+
+        _assert_no_token_leak(read(test_client_graphql, process_id), token)
+
+        # The persisted state is untouched by serialization
+        assert _persisted_token(process_id) == token
+
+
+def test_process_state_redacts_token_but_callback_with_real_token_still_works(test_client):
+    with WorkflowInstanceForTests(multiple_callback_wf, "multiple_callback_wf"):
+        response = test_client.post("/api/processes/multiple_callback_wf", json=[{}])
+        assert response.status_code == HTTPStatus.CREATED
+        process_id = response.json()["id"]
+        token = _persisted_token(process_id)
+        real_route = _callback_route(process_id)
+        assert real_route.endswith(f"/callback/{token}")
+
+        # What a process reader sees: the shape of the route but never the token
+        process = test_client.get(f"api/processes/{process_id}").json()
+        _assert_no_token_leak(process, token)
+        assert process["current_state"]["callback_route"] == real_route.replace(token, REDACTED)
+        assert process["current_state"]["phase"] == "DRY_RUN"
+
+        # The attack from the advisory: a reader cannot derive a working route from the response
+        guessed_route = process["current_state"]["callback_route"]
+        assert test_client.post(guessed_route, json={"ext_data": "12345"}).status_code == HTTPStatus.NOT_FOUND
+        assert test_client.get(f"api/processes/{process_id}").json()["last_status"] == "awaiting_callback"
+
+        # The external system, which got the route through the step's action, still completes the callback
+        assert test_client.post(f"{real_route}/progress", json={"update": 1}).status_code == HTTPStatus.OK
+        process = test_client.get(f"api/processes/{process_id}").json()
+        assert process["current_state"][DEFAULT_CALLBACK_PROGRESS_KEY] == {"update": 1}
+        assert test_client.post(real_route, json={"ext_data": "12345"}).status_code == HTTPStatus.OK
+
+        # Afterwards, no step of the process exposes the token it once held
+        process = test_client.get(f"api/processes/{process_id}").json()
+        assert process["current_state"]["dr_ext_data"] == "12345"
+        assert process["current_state"]["phase"] == "FOR_REAL"
+        assert token not in json.dumps(process)
+
+
+def test_callback_result_key_survives_redaction(test_client):
+    call_ext = callback_step(name="Call ext", action_step=action, validate_step=step1, result_key="my_result")
+
+    @workflow(target=Target.CREATE)
+    def result_key_wf():
+        return begin >> call_ext >> done
+
+    with WorkflowInstanceForTests(result_key_wf, "result_key_wf"):
+        response = test_client.post("/api/processes/result_key_wf", json=[{}])
+        assert response.status_code == HTTPStatus.CREATED
+        process_id = response.json()["id"]
+
+        state = test_client.get(f"api/processes/{process_id}").json()["current_state"]
+        assert state["__callback_result_key"] == "my_result"
+
+        assert test_client.post(_callback_route(process_id), json={"ext_data": "x"}).status_code == HTTPStatus.OK
+        process = test_client.get(f"api/processes/{process_id}").json()
+        assert process["last_status"] == "completed"
+        assert process["current_state"]["my_result"] == {"ext_data": "x"}
+
+
+def test_enrich_process_does_not_mutate_persisted_steps(test_client):
+    with WorkflowInstanceForTests(multiple_callback_wf, "multiple_callback_wf"):
+        response = test_client.post("/api/processes/multiple_callback_wf", json=[{}])
+        process_id = response.json()["id"]
+        before = [(step.step_id, dict(step.state)) for step in db.session.get(ProcessTable, process_id).steps]
+
+        test_client.get(f"api/processes/{process_id}")
+
+        db.session.expire_all()
+        after = [(step.step_id, dict(step.state)) for step in db.session.get(ProcessTable, process_id).steps]
+        assert before == after
+        assert any(CALLBACK_TOKEN_KEY in state for _, state in after)
