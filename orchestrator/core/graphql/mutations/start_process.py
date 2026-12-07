@@ -20,8 +20,8 @@ from oauth2_lib.strawberry import authenticated_mutation_field
 from orchestrator.core.api.api_v1.endpoints.processes import resolve_user_name
 from orchestrator.core.graphql.types import MutationError, OrchestratorInfo
 from orchestrator.core.services.process_broadcast_thread import graphql_broadcast_process_data
-from orchestrator.core.services.processes import start_process
-from orchestrator.core.utils.errors import StartPredicateError
+from orchestrator.core.services.processes import authorize_start_workflow, start_process
+from orchestrator.core.utils.errors import StartPredicateError, WorkflowNotAuthorizedError, WorkflowNotFoundError
 
 
 @strawberry.type(description="Process status")
@@ -43,6 +43,13 @@ async def resolve_start_process(
     if user_resolver := info.context.get_current_user:
         current_user = await user_resolver
     user = resolve_user_name(reporter=reporter, resolved_user=current_user)
+
+    try:
+        await authorize_start_workflow(name, current_user)
+    except WorkflowNotFoundError as exc:
+        return MutationError(message="Could not create process", details=str(exc))
+    except WorkflowNotAuthorizedError as exc:
+        return MutationError(message="Not authorized to start process", details=str(exc))
 
     try:
         process_id = start_process(name, user_inputs=payload.payload, user=user, broadcast_func=broadcast_func)  # type: ignore

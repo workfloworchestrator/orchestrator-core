@@ -92,6 +92,22 @@ class StartPredicateError(Exception):
         super().__init__(self.message)
 
 
+class WorkflowNotFoundError(Exception):
+    """Raised when a workflow key does not match a registered workflow."""
+
+    def __init__(self, workflow_key: str) -> None:
+        self.workflow_key = workflow_key
+        super().__init__("Workflow does not exist")
+
+
+class WorkflowNotAuthorizedError(Exception):
+    """Raised when the workflow's ``authorize_callback`` denies the user the requested action."""
+
+    def __init__(self, workflow_key: str) -> None:
+        self.workflow_key = workflow_key
+        super().__init__(f"User is not authorized to start '{workflow_key}' workflow")
+
+
 def is_api_exception(ex: Exception) -> bool:
     """Test for swagger-codegen / openapi-generator ApiException.
 
