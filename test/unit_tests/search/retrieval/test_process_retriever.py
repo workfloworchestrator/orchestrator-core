@@ -165,6 +165,8 @@ def test_indexed_candidates_applies_limit(candidate_query):
         pytest.param("LATERAL", id="uses_lateral_subquery"),
         pytest.param("word_similarity", id="uses_word_similarity"),
         pytest.param("semantic_distance", id="has_semantic_distance_label"),
+        pytest.param("regexp_replace", id="masks_callback_secrets_before_matching"),
+        pytest.param("string_agg", id="collects_the_process_callback_tokens_to_mask_by_value"),
     ],
 )
 def test_jsonb_candidates_sql_contains(candidate_query, sql_fragment):
