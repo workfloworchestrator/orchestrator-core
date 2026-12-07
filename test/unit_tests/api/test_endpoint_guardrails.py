@@ -52,7 +52,6 @@ KNOWN_SYNC_ENDPOINTS: frozenset[str] = frozenset(
         "orchestrator.core.api.api_v1.endpoints.subscription_customer_descriptions.get_subscription_customer_description_by_customer_subscription",
         "orchestrator.core.api.api_v1.endpoints.subscription_customer_descriptions.get_subscription_customer_descriptions",
         "orchestrator.core.api.api_v1.endpoints.subscriptions.subscription_set_in_sync",
-        "orchestrator.core.api.api_v1.endpoints.subscriptions.subscription_workflows_by_id",
         "orchestrator.core.api.api_v1.endpoints.subscriptions.subscriptions_search",
         "orchestrator.core.api.api_v1.endpoints.translations.get_translations",
         "orchestrator.core.api.api_v1.endpoints.user.log_error",
