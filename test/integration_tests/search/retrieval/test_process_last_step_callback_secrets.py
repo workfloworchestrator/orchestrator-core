@@ -108,7 +108,7 @@ def _last_step_rows(fuzzy_term: str, *process_ids: UUID) -> list:
         )
     ).subquery()
     retriever = ProcessHybridRetriever(q_vec=None, fuzzy_term=fuzzy_term, cursor=None)
-    return db.session.execute(retriever._build_jsonb_candidates(candidates)).mappings().all()
+    return list(db.session.execute(retriever._build_jsonb_candidates(candidates)).mappings().all())
 
 
 @pytest.mark.parametrize(
