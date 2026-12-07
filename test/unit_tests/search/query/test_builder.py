@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import Row
+from sqlalchemy.dialects import postgresql
 
 from orchestrator.core.search.core.types import EntityType, FieldType, UIType
 from orchestrator.core.search.query.builder import (
@@ -80,11 +81,26 @@ def test_build_paths_query_with_prefix_includes_ltree_filter():
 
 
 def test_build_paths_query_with_search_term_includes_similarity_ordering():
-    """With q -> similarity ordering applied."""
+    """With q -> word_similarity ordering applied."""
     stmt = build_paths_query(EntityType.SUBSCRIPTION, q="name")
     sql = str(stmt.compile())
-    assert "similarity" in sql.lower()
+    assert "word_similarity" in sql.lower()
     assert "desc" in sql.lower()
+
+
+def test_build_paths_query_with_search_term_filters_case_insensitively_with_escaped_wildcards():
+    """With q -> ILIKE filter in which `_` from field names is escaped, not a wildcard."""
+    stmt = build_paths_query(EntityType.SUBSCRIPTION, q="ptp_ipv4")
+    sql = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "ILIKE" in sql
+    assert "ptp/_ipv4" in sql
+    assert "ESCAPE '/'" in sql
+
+
+def test_build_paths_query_without_search_term_has_no_ilike_filter():
+    """Without q -> no substring filter, all paths of the entity type are candidates."""
+    stmt = build_paths_query(EntityType.SUBSCRIPTION)
+    assert "ilike" not in str(stmt.compile(dialect=postgresql.dialect())).lower()
 
 
 def test_build_paths_query_without_search_term_orders_by_path():
