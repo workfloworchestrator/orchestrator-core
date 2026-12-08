@@ -19,9 +19,8 @@ Creates the fork step and dispatches the branches to the thread pool (default) o
 
 from __future__ import annotations
 
+from orchestrator.core.beta.parallel import threadpool, worker
 from orchestrator.core.beta.parallel.branching import create_fork_step
-from orchestrator.core.beta.parallel.threadpool import run_threadpool_branches
-from orchestrator.core.beta.parallel.worker import dispatch_worker_branches
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
     BranchSpec,
@@ -63,12 +62,12 @@ def exec_parallel_branches(
 
             wf_table = get_workflow_by_name(pstat.workflow.name) if pstat else None
             is_task = wf_table.is_task if wf_table else False
-            return dispatch_worker_branches(
+            return worker.dispatch_branches(
                 initial_state, process_id, current_user, fork_step_id, is_task, n_branches, seeds=seeds
             )
 
         case _:
-            return run_threadpool_branches(
+            return threadpool.run_branches(
                 branches,
                 initial_state,
                 branching.name,

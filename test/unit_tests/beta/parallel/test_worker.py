@@ -24,7 +24,7 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.core.beta.parallel.worker import dispatch_worker_branches
+from orchestrator.core.beta.parallel.worker import dispatch_branches
 from orchestrator.core.workflow import Waiting
 
 # -- executor dispatch --
@@ -44,7 +44,7 @@ def test_worker_branches_submits_tasks_and_returns_waiting(
     process_id = uuid4()
 
     # when
-    result = dispatch_worker_branches(
+    result = dispatch_branches(
         initial_state={"x": 1},
         process_id=process_id,
         current_user="test_user",
@@ -78,7 +78,7 @@ def test_worker_branches_only_submits_the_pending_branches(mock_get_task: MagicM
     fork_id = uuid4()
     process_id = uuid4()
 
-    result = dispatch_worker_branches(
+    result = dispatch_branches(
         initial_state={"x": 1},
         process_id=process_id,
         current_user="test_user",

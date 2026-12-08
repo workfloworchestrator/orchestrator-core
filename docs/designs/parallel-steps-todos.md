@@ -62,7 +62,7 @@ Decision: one transaction for the increment and the fork update, committed right
 
 - `services/parallel.py:67`: *is this commit necessary?*
   `services/parallel.py:221`: *both functions commit; is that safe(r)?*
-  Remove the commit from `_atomic_increment_completed`. Move the transaction boundary into `run_worker_branch`, around
+  Remove the commit from `_atomic_increment_completed`. Move the transaction boundary into `worker.run_branch`, around
   the increment and, for the last finisher, around collecting the branch results and updating the fork row. The row lock
   taken by `UPDATE … RETURNING` then lasts until that commit. Only the last finisher does extra work, so other branches
   wait only briefly.
@@ -75,13 +75,13 @@ Decision: one transaction for the increment and the fork update, committed right
   No. The row comes from `db.session.get`, so the session already tracks the change. Remove the TODO.
 - `test/unit_tests/services/test_parallel.py:31, 45`: *remove tests of a private function.*
   These tests mock `db` and assert that `commit` is called, which this phase changes. Replace them with integration
-  tests of `run_worker_branch` (executor mocked):
+  tests of `worker.run_branch` (executor mocked):
   - a branch that is not the last one increments the counter and doesn't resume;
   - the last finisher sets the fork's status/state from the worst branch and calls RESUME once;
   - a failing RESUME leaves the fork row resolved (committed).
 
   Phase 1 added two mock-based unit tests of `_join_and_resume` (missing fork step raises and logs the ids). Fold them
-  into the same integration-test rewrite, asserting the behaviour through `run_worker_branch` instead of a mocked `db`.
+  into the same integration-test rewrite, asserting the behaviour through `worker.run_branch` instead of a mocked `db`.
 
 **Out of scope:** a worker that crashes after its branch steps are committed and before the join leaves the process
 stuck in Waiting. See [Open points](#open-points). Add a test here that documents the current behaviour, so the
@@ -94,7 +94,7 @@ follow-up has a starting point.
   `workflow.py:800`: *`type: ignore[attr-defined]` — fix this in `collect_branch_results`.*
   - Return `dict[int, Process]` (branch index → latest result). Build it once with
     `_STATUSES.get(StepStatus(status), Success)(state)`.
-  - Callers drop their own conversion: `_join_and_resume`, `run_threadpool_branches`, and `succeeded_branch_indices`
+  - Callers drop their own conversion: `_join_and_resume`, `threadpool.run_branches`, and `succeeded_branch_indices`
     (which becomes an `issuccess()` filter).
   - Remove `_STATUSES` from the import in `workflow.py:800`. It is defined in `workflow.py` itself and was only
     re-imported through `services/parallel.py`, which is what caused the mypy error. The `type: ignore` goes with it.
@@ -172,8 +172,8 @@ Do this last, as pure moves, so the earlier diffs stay readable.
 - `reconstruct_branch` and `branch_step_name` live in `branching.py`, not `dsl.py`: they rebuild and name a branch
   from a `BranchSpec`, which `branching.py` owns, and `worker.py` needs them without importing the DSL. The module
   graph stays acyclic: `dsl → engine → {threadpool, worker} → branching`.
-- `dispatch_worker_branches` stayed in `worker.py`, next to `run_worker_branch`, mirroring how `threadpool.py` holds
-  both `run_threadpool_branches` (parent side) and `_run_branch` (branch side). `engine.py` is executor selection
+- `dispatch_branches` stayed in `worker.py`, next to `worker.run_branch`, mirroring how `threadpool.py` holds
+  both `threadpool.run_branches` (parent side) and `_run_branch` (branch side). `engine.py` is executor selection
   only.
 
 **Still open:** the nested parallel steps decision below. The worker code moved regardless, since this phase changes

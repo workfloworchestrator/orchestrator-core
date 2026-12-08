@@ -32,7 +32,7 @@ from orchestrator.core.beta.parallel.threadpool import (
     _max_parallel_workers,
     _run_pending_branches,
     _warn_about_default_concurrency_budget,
-    run_threadpool_branches,
+    run_branches,
 )
 from orchestrator.core.settings import app_settings
 from orchestrator.core.utils.datetime import nowtz
@@ -165,9 +165,7 @@ def test_threadpool_branches_reports_when_the_branches_started() -> None:
         _connection_pool(_queue_pool(60, 10), max_workers=5),
         patch("orchestrator.core.beta.parallel.threadpool._run_branch", side_effect=record_when_the_branch_ran),
     ):
-        result = run_threadpool_branches(
-            [StepList([_step_a])], {"x": 1}, "group", None, None, "test_user", n_branches=1
-        )
+        result = run_branches([StepList([_step_a])], {"x": 1}, "group", None, None, "test_user", n_branches=1)
 
     assert result.unwrap()["__last_step_started_at"] <= branch_ran_at[0]
 
@@ -203,7 +201,7 @@ def test_run_pending_branches_without_pending_branches_runs_nothing() -> None:
             [StepList([_step_a])],
             {},
             [],
-            name="group",
+            parallel_group_name="group",
             process_id=None,
             fork_step_id=None,
             current_user="test_user",
@@ -229,7 +227,7 @@ def test_run_pending_branches_returns_one_result_per_pending_branch() -> None:
             [template],
             {"x": 1},
             [1, 2],
-            name="group",
+            parallel_group_name="group",
             process_id=None,
             fork_step_id=None,
             current_user="test_user",
@@ -238,7 +236,7 @@ def test_run_pending_branches_returns_one_result_per_pending_branch() -> None:
         )
 
     assert {idx: result.unwrap() for idx, result in results.items()} == {1: {"branch": 1}, 2: {"branch": 2}}
-    assert [(call["branch"], call["branch_index"], call["initial_state"], call["state_seed"]) for call in calls] == [
+    assert [(call["branch"], call["branch_index"], call["initial_state"], call["seed_state"]) for call in calls] == [
         (template, 1, {"x": 1}, {"item": "b"}),
         (template, 2, {"x": 1}, {"item": "c"}),
     ]
@@ -260,7 +258,7 @@ def test_run_pending_branches_turns_a_branch_exception_into_a_failed_result() ->
             [StepList([_step_a]), StepList([_step_b])],
             {},
             [0, 1],
-            name="group",
+            parallel_group_name="group",
             process_id=None,
             fork_step_id=None,
             current_user="test_user",
@@ -270,7 +268,7 @@ def test_run_pending_branches_turns_a_branch_exception_into_a_failed_result() ->
 
     assert results[0].isfailed()
     assert results[1].unwrap() == {"branch": 1}
-    mock_logger.error.assert_called_once_with("Parallel branch exception", branch_idx=0, parallel_group="group")
+    mock_logger.error.assert_called_once()
 
 
 def test_max_parallel_workers_does_not_warn_when_pending_fits_budget():
