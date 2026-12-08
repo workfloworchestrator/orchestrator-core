@@ -90,9 +90,14 @@ def _index_entity_id(entity_id: UUID) -> str:
 def _source_entity_id(entity_id: str) -> str:
     """The lowercase canonical string of a source primary key, via a `UUID()` round-trip.
 
-    A source table can spell the same UUID differently, e.g. in uppercase; the index column cannot.
+    A source table can spell the same UUID differently, e.g. in uppercase; the index column cannot. Ids that
+    are not UUIDs pass through unchanged: they can never match an index row, and a real query against the
+    UUID column rejects them before this point anyway.
     """
-    return str(UUID(entity_id))
+    try:
+        return str(UUID(entity_id))
+    except ValueError:
+        return entity_id
 
 
 @contextmanager
