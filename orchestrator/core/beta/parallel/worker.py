@@ -36,9 +36,11 @@ from orchestrator.core.beta.parallel.branching import (
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.db.database import transactional
+from orchestrator.core.services.processes import record_step_outcome
 from orchestrator.core.workflow import (
     Process,
     ProcessStat,
+    Step,
     StepList,
     StepStatus,
     Success,
@@ -46,6 +48,7 @@ from orchestrator.core.workflow import (
     Workflow,
     _exec_steps,
     _find_step_by_group_name,
+    invalidate_status_counts,
     process_stat_var,
 )
 from pydantic_forms.types import State
@@ -71,8 +74,8 @@ def _atomic_increment_completed(fork_step_id: UUID) -> tuple[int, int | None]:
     return completed, total
 
 
-def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: int) -> tuple[str, StepList, Workflow]:
-    """Derive the workflow key, branch step list, and workflow from the fork step in DB.
+def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: int) -> tuple[Step, StepList, Workflow]:
+    """Derive the parallel step, its branch step list, and the workflow from the fork step in DB.
 
     The fork step's ``name`` stores the parallel group name, and the process's
     workflow relationship provides the workflow key. This avoids passing workflow
@@ -81,7 +84,7 @@ def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: 
     An unknown fork step is rejected here with ``ValueError``, before the branch runs.
 
     Returns:
-        (parallel_group_name, branch_step_list, workflow)
+        (parallel_step, branch_step_list, workflow)
     """
     from orchestrator.core.workflows import get_workflow
 
@@ -105,7 +108,7 @@ def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: 
     if parallel_step is None:
         raise ValueError(f"Parallel group '{parallel_group_name}' not found in workflow '{workflow_key}'")
 
-    return parallel_group_name, reconstruct_branch(parallel_step, branch_index), wf
+    return parallel_step, reconstruct_branch(parallel_step, branch_index), wf
 
 
 def run_branch(
@@ -119,16 +122,19 @@ def run_branch(
 ) -> None:
     """Execute a single parallel branch in a distributed worker.
 
-    Derives the workflow key and parallel group name from the fork step in DB,
+    Derives the parallel step and its branch step list from the fork step in DB,
     then executes the branch with DB logging. After execution, atomically
     increments the completed counter. If this is the last branch, collects all
     results and resolves the fork step.
 
     The increment and, for the last branch, the fork update run in one
-    transaction that is committed exactly once, right before the parent workflow
-    is resumed.
+    transaction that is committed exactly once. After that commit, the parent
+    workflow is resumed when every branch succeeded. When the group did not
+    succeed, its outcome is recorded on the process instead, so the parent is not
+    resumed and cannot dispatch the branch again.
     """
-    parallel_group_name, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
+    parallel_step, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
+    parallel_group_name = parallel_step.name
 
     # process_stat_var is how the engine knows this process when a branch runs a nested parallel step:
     # exec_parallel_branches reads process_id, current_user and workflow.name from it to create a fork row and
@@ -167,19 +173,26 @@ def run_branch(
             parallel_group=parallel_group_name,
         )
 
-        if is_last_branch:
-            _resolve_fork_step(fork_step_id=fork_step_id, initial_state=initial_state)
+        worst = _resolve_fork_step(fork_step_id=fork_step_id, initial_state=initial_state) if is_last_branch else None
+        if worst is not None:
+            record_step_outcome(process_id, parallel_step, worst)
 
-    # The commit above is the hand-off point, so the process is only resumed after it.
-    if is_last_branch:
+    if not is_last_branch:
+        return
+
+    # The commit above is the hand-off point. Only a successful group is resumed; any other outcome is recorded on
+    # the process, so a resume cannot dispatch the failed branch again.
+    if worst is None:
         _resume(process_id, current_user)
+    elif worst.isfailed():
+        invalidate_status_counts()
 
 
 def _resolve_fork_step(
     *,
     fork_step_id: UUID,
     initial_state: State,
-) -> None:
+) -> Process | None:
     """Called by the last-finishing branch to resolve the parallel block in the DB.
 
     The fork row IS the main-log entry for the parallel step (see ``_main_log_steps``),
@@ -187,8 +200,10 @@ def _resolve_fork_step(
     the worst branch's error state so it's visible on the main log; for successes, keep
     the pre-parallel state.
 
-    Does not commit and does not resume: the caller commits the fork update together
-    with the branch increment, and resumes the parent workflow afterwards.
+    Returns the worst branch result, or ``None`` when every branch succeeded.
+
+    Does not commit: the caller commits the fork update together with the branch
+    increment, and records the group's outcome or resumes the parent workflow afterwards.
     """
     fork_step = db.session.get_one(ProcessStepTable, fork_step_id)
 
@@ -200,9 +215,14 @@ def _resolve_fork_step(
     fork_step.status = resolved_status
     fork_step.state = resolved_state
 
+    return worst
+
 
 def _resume(process_id: UUID, user: str) -> None:
-    """Hand the parent workflow over to the RESUME executor, committed by the caller before this.
+    """Resume the parent workflow after a successful group, committed by the caller before this.
+
+    The parent is only resumed when the group succeeded. Any other outcome is recorded on the process by the caller,
+    because resuming a failing group would dispatch its failed branch again, forever.
 
     The caller commits the fork update separately and does not rely on the transaction
     the RESUME executor opens. That transaction rolls back when resuming fails (for

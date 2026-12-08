@@ -171,15 +171,15 @@ def test_resolve_branch_from_db_finds_correct_branch() -> None:
         fork_step = _get_fork_step(pstat.process_id)
 
         # when
-        group_name_0, branch_steps_0, wf_0 = _resolve_branch_from_db(fork_step.step_id, pstat.process_id, 0)
+        parallel_step_0, branch_steps_0, wf_0 = _resolve_branch_from_db(fork_step.step_id, pstat.process_id, 0)
 
         # then
-        assert group_name_0 == "resolve group"
+        assert parallel_step_0.name == "resolve group"
         assert len(branch_steps_0) > 0
         assert wf_0 is not None
 
-        group_name_1, branch_steps_1, wf_1 = _resolve_branch_from_db(fork_step.step_id, pstat.process_id, 1)
-        assert group_name_1 == "resolve group"
+        parallel_step_1, branch_steps_1, wf_1 = _resolve_branch_from_db(fork_step.step_id, pstat.process_id, 1)
+        assert parallel_step_1.name == "resolve group"
         assert len(branch_steps_1) > 0
         assert wf_1 is not None
 

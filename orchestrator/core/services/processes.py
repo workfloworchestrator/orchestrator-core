@@ -283,6 +283,14 @@ def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> P
     return PROCESS_STEP_HANDLER(p, process_state)
 
 
+def record_step_outcome(process_id: UUID, step: Step, process_state: WFProcess) -> None:
+    """Update the status, the last step and the failure details of a process with the outcome of ``step``.
+
+    Writes no step row: the caller owns the step log. The process step handler runs, as it does for a logged step.
+    """
+    _update_process(process_id, step, process_state)
+
+
 def ensure_correct_process_status(process_id: UUID, last_status: str) -> None:
     p = db.session.get(ProcessTable, process_id)
     if p is None:
