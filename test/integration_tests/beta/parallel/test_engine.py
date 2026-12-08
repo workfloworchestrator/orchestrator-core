@@ -1097,13 +1097,17 @@ def _make_fork_step(process_id, name: str, branch_count: int, state: dict) -> Pr
     return fork_step
 
 
-def _make_branch_result(fork_step: ProcessStepTable, branch_index: int, status: str) -> None:
-    """Link a finished branch step to the fork, as the branch's DB step logger would."""
+def _make_branch_result(fork_step: ProcessStepTable, branch_index: int, status: str, state: dict | None = None) -> None:
+    """Link a finished branch step to the fork, as the branch's DB step logger would.
+
+    A branch that did not succeed carries its own state, for example the error of a failed step; without ``state`` the
+    branch is recorded with just its index.
+    """
     child_step = ProcessStepTable(
         process_id=fork_step.process_id,
         name=branch_step_name(branch_index, fork_step.name),
         status=status,
-        state={"branch": branch_index},
+        state={"branch": branch_index} if state is None else state,
         created_by=SYSTEM_USER,
     )
     db.session.add(child_step)
@@ -1194,30 +1198,66 @@ def test_run_worker_branch_non_last_branch_increments_without_resuming():
         assert resume_calls.process_ids == []
 
 
+def test_run_worker_branch_last_finisher_resumes_once_when_all_succeed():
+    """When every branch succeeded, the last finisher resolves the fork and resumes the process exactly once.
+
+    Branch 0 succeeded earlier and branch 1, the last finisher, succeeds too, so the group is successful.
+    """
+    with _worker_branch_environment("worker_join_last_success_wf") as resume_calls:
+        # given
+        pstat = create_process("worker_join_last_success_wf", [{}])
+        initial_state = pstat.state.unwrap()
+        fork_step = _make_fork_step(pstat.process_id, "Worker join group", branch_count=2, state=initial_state)
+
+        # Branch 0 ran earlier and left its result in the DB.
+        _make_branch_result(fork_step, branch_index=0, status=StepStatus.SUCCESS)
+        db.session.execute(
+            update(ProcessStepTable).where(ProcessStepTable.step_id == fork_step.step_id).values(branches_completed=1)
+        )
+        db.session.commit()
+
+        # when
+        # Branch 1 is the last finisher and succeeds.
+        run_branch(
+            process_id=pstat.process_id,
+            branch_index=1,
+            fork_step_id=fork_step.step_id,
+            initial_state=initial_state,
+            current_user=SYSTEM_USER,
+        )
+
+        # then
+        db.session.expire_all()
+        fork_step = db.session.get(ProcessStepTable, fork_step.step_id)
+        assert fork_step.branches_completed == 2
+        assert fork_step.status == StepStatus.SUCCESS
+        assert resume_calls.process_ids == [pstat.process_id]
+
+
 @pytest.mark.parametrize(
-    "branch_status",
+    ("branch_status", "expected_status"),
     [
-        pytest.param(StepStatus.SUCCESS, id="all-succeeded"),
-        pytest.param(StepStatus.FAILED, id="one-failed"),
-        pytest.param(StepStatus.WAITING, id="one-waiting"),
-        pytest.param(StepStatus.AWAITING_CALLBACK, id="one-awaiting-callback"),
-        pytest.param(StepStatus.SUSPEND, id="one-suspend"),
+        pytest.param(StepStatus.FAILED, "failed", id="one-failed"),
+        pytest.param(StepStatus.WAITING, "waiting", id="one-waiting"),
+        pytest.param(StepStatus.AWAITING_CALLBACK, "awaiting_callback", id="one-awaiting-callback"),
+        pytest.param(StepStatus.SUSPEND, "suspended", id="one-suspend"),
     ],
 )
-def test_run_worker_branch_last_finisher_resolves_fork_and_resumes_once(branch_status):
-    """The last finisher sets the fork's status from the worst branch and resumes the process exactly once.
+def test_run_worker_branch_last_finisher_records_the_group_status_without_resuming(branch_status, expected_status):
+    """A group that did not succeed is recorded on the process instead of resuming the parent.
 
-    Branch 1, the last finisher, always succeeds, so branch 0's status is the worst of the two and the fork ends up
-    with it; with both successful that is ``success``.
+    Branch 1, the last finisher, always succeeds, so branch 0's status is the worst of the two: the group and the
+    process end up with it. Resuming would dispatch the failed branch again, so the parent is not resumed.
     """
     with _worker_branch_environment("worker_join_last_wf") as resume_calls:
         # given
         pstat = create_process("worker_join_last_wf", [{}])
         initial_state = pstat.state.unwrap()
         fork_step = _make_fork_step(pstat.process_id, "Worker join group", branch_count=2, state=initial_state)
+        branch_state = {"branch": 0, "error": "Branch 0 failed"}
 
         # Branch 0 ran earlier and left its result in the DB.
-        _make_branch_result(fork_step, branch_index=0, status=branch_status)
+        _make_branch_result(fork_step, branch_index=0, status=branch_status, state=branch_state)
         db.session.execute(
             update(ProcessStepTable).where(ProcessStepTable.step_id == fork_step.step_id).values(branches_completed=1)
         )
@@ -1238,7 +1278,14 @@ def test_run_worker_branch_last_finisher_resolves_fork_and_resumes_once(branch_s
         fork_step = db.session.get(ProcessStepTable, fork_step.step_id)
         assert fork_step.branches_completed == 2
         assert fork_step.status == branch_status
-        assert resume_calls.process_ids == [pstat.process_id]
+
+        assert resume_calls.process_ids == []
+
+        process = db.session.get(ProcessTable, pstat.process_id)
+        assert process.last_status == expected_status
+        assert process.last_step == "Worker join group"
+        if branch_status is StepStatus.FAILED:
+            assert process.failed_reason == "Branch 0 failed"
 
 
 def test_run_worker_branch_runs_a_nested_parallel_step_under_its_process():
@@ -1374,6 +1421,94 @@ def test_run_worker_branch_with_unknown_fork_step_raises():
 
     # then
     assert resume_calls.process_ids == []
+
+
+class _RecordingTask:
+    """Stand-in for the Celery task: ``delay`` only records the branch task arguments."""
+
+    def __init__(self) -> None:
+        self.dispatched: list[tuple] = []
+
+    def delay(self, *args: object) -> None:
+        self.dispatched.append(args)
+
+
+def test_failed_group_ends_the_process_as_failed_on_the_worker_executor():
+    """A failing branch ends the process as failed, so a resume cannot dispatch it again.
+
+    The parent records Waiting before the branches run, as in production: the dispatch only records the branch tasks,
+    and the branches are run afterwards. The last branch to finish records the group's outcome on the process instead
+    of resuming it. The parallel step is then the first remaining step, so a manual retry starts there and only the
+    failed branch runs again.
+    """
+    task = _RecordingTask()
+
+    @workflow()
+    def failing_worker_group_wf():
+        return (
+            init
+            >> parallel(
+                "Failing worker group",
+                begin >> failing_branch_step,
+                begin >> branch_a_step1,
+            )
+            >> done
+        )
+
+    with _worker_branch_environment("failing_worker_group_wf", wf=failing_worker_group_wf) as resume_calls:
+        with (
+            patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
+            patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
+        ):
+            # when
+            # ``safe_logstep`` persists the parent's Waiting, so ``load_process`` can recover the process below;
+            # ``run_workflow`` keeps its step log in memory.
+            pstat = create_process("failing_worker_group_wf", [{}])
+            result = runwf(pstat, partial(safe_logstep))
+
+            # then the parent suspends on the fork, and both branches are dispatched
+            assert result.iswaiting(), f"Expected Waiting (WORKER mode), but was: {result}"
+            assert len(task.dispatched) == 2
+
+            # Run the recorded branch tasks as the Celery workers would.
+            for args in task.dispatched:
+                process_id, branch_index, fork_step_id, initial_state, user, seed_state = args
+                with db.database_scope():
+                    run_branch(
+                        process_id=process_id,
+                        branch_index=branch_index,
+                        fork_step_id=fork_step_id,
+                        initial_state=initial_state,
+                        current_user=user,
+                        seed_state=seed_state,
+                    )
+
+        # then the process carries the group's failure
+        db.session.expire_all()
+        process = db.session.get(ProcessTable, pstat.process_id)
+        assert process.last_status == ProcessStatus.FAILED
+        assert process.last_step == "Failing worker group"
+        assert "Branch failed" in (process.failed_reason or "")
+
+        fork_step = db.session.get(ProcessStepTable, task.dispatched[0][2])
+        assert fork_step.status == StepStatus.FAILED
+        assert fork_step.branches_completed == 2
+
+        # The parent was not resumed: a resume would dispatch the failing branch again.
+        assert resume_calls.process_ids == []
+
+        # The failing step ran exactly once: its branch logged one step row.
+        failing_step_rows = db.session.scalars(
+            select(ProcessStepTable).where(
+                ProcessStepTable.process_id == pstat.process_id,
+                ProcessStepTable.name == branch_step_name(0, failing_branch_step.name),
+            )
+        ).all()
+        assert len(failing_step_rows) == 1
+
+        # A manual retry starts at the parallel step.
+        loaded_pstat = load_process(process)
+        assert [s.name for s in loaded_pstat.log] == ["Failing worker group", "Done"]
 
 
 # --- Test: current behaviour when a worker crashes before the join ---
