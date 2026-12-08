@@ -41,6 +41,13 @@ prek run --all-files                   # format, lint, type check.
 - Write tests for edge cases
 - Write tests for exceptions
 
+## Protected files
+- `complexipy-snapshot.json` — the committed complexipy cognitive-complexity baseline (see
+  `[tool.complexipy]` in `pyproject.toml`). Never change, regenerate, or let a tool run
+  (complexipy, `prek`, `uv run complexipy . --snapshot-create`) rewrite it without explicit
+  permission from the user. If it changes as a side effect of a command, restore it
+  (`git checkout -- complexipy-snapshot.json`) and report that it happened.
+
 ## Key Directories
 ```
 orchestrator/core/

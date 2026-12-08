@@ -13,17 +13,26 @@
 from collections.abc import Iterator
 
 from strawberry.extensions import SchemaExtension
+from strawberry.types.graphql import OperationType
 
 from orchestrator.core.domain.context_cache import cache_subscription_models
 
 
 class ModelCacheExtension(SchemaExtension):
-    """Wraps the GraphQL operation in a cache_subscription_models context.
+    """Caches SubscriptionModels for GraphQL query operations.
 
     For more background, please refer to the documentation of the contextmanager.
+
+    Mutations are deliberately excluded: they can trigger search indexing (the
+    startProcess mutation indexes synchronously inside its resolver), and index
+    planning opens its own per-attempt cache scope assuming no cache is active.
+    The scope is opened in on_execute rather than on_operation because the
+    operation type is only known once the document is parsed.
     """
 
-    def on_operation(self, *args, **kwargs) -> Iterator[None]:  # type: ignore
-
+    def on_execute(self) -> Iterator[None]:
+        if self.execution_context.operation_type is not OperationType.QUERY:
+            yield
+            return
         with cache_subscription_models():
             yield
