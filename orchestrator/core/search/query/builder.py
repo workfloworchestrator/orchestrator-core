@@ -34,6 +34,7 @@ from orchestrator.core.search.core.types import (
     UIType,
 )
 from orchestrator.core.search.filters import LtreeFilter
+from orchestrator.core.search.filters.ltree_filters import LIST_INDEX_WILDCARD, wildcard_list_indexes
 from orchestrator.core.search.query.mixins import OrderDirection
 from orchestrator.core.search.query.queries import AggregateQuery, CountQuery, Query
 
@@ -138,8 +139,8 @@ def build_paths_query(entity_type: EntityType, prefix: str | None = None, q: str
 
 
 def _clean_path_segments(path: str) -> list[str]:
-    """Split a path into its segments, dropping the numeric list-index segments."""
-    return [seg for seg in path.split(".") if not seg.isdigit()]
+    """Split a path into its segments, dropping the list-index segments (numeric or the wildcard)."""
+    return [seg for seg in path.split(".") if not (seg.isdigit() or seg == LIST_INDEX_WILDCARD)]
 
 
 def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tuple[list[LeafInfo], list[ComponentInfo]]:
@@ -153,6 +154,9 @@ def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tup
         Keep only the first `leaf_limit` leaves, in the order they first appear in `rows`, each with all of its
         paths. A leaf usually has several paths (one per product, block and list index), so limiting rows instead
         would let a few leaves fill the result. Components are taken from the kept leaves only. None keeps all.
+
+    Paths that differ only in a list index are returned once, with the index replaced by the list-index wildcard
+    (`subscription.port.*.node.name`); a filter on that path matches every list element.
 
     Returns:
     -------
@@ -174,7 +178,7 @@ def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tup
             leaf_name = clean_segments[-1]
             ui_type = UIType.from_field_type(FieldType(value_type))
             leaves_dict[leaf_name].add(ui_type)
-            leaves_paths_dict[leaf_name].add(path_str)
+            leaves_paths_dict[leaf_name].add(wildcard_list_indexes(path_str))
 
     leaves = [
         LeafInfo(name=leaf, ui_types=list(types), paths=sorted(leaves_paths_dict[leaf]))

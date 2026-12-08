@@ -38,6 +38,7 @@ from orchestrator.core.db.models import (
     WorkflowTable,
 )
 from orchestrator.core.search.core.types import EntityType, ExtractedField, FieldType, IndexableRecord
+from orchestrator.core.search.filters import FilterTree, PathFilter
 from orchestrator.core.search.indexing import rebuild_search_paths
 from orchestrator.core.search.indexing.indexer import (
     IndexBatch,
@@ -49,6 +50,7 @@ from orchestrator.core.search.indexing.indexer import (
 from orchestrator.core.search.indexing.registry import ENTITY_CONFIG_REGISTRY
 from orchestrator.core.search.indexing.tasks import _remove_entity_from_index
 from orchestrator.core.search.query.builder import build_paths_query, process_path_rows
+from orchestrator.core.search.query.validation import validate_filter_path
 from orchestrator.core.targets import Target
 from orchestrator.core.testing.fixtures import _wrapped_database
 from orchestrator.core.utils.datetime import nowtz
@@ -650,12 +652,60 @@ def test_graphql_search_paths_limits_leaves_not_paths(test_client_graphql):
     assert len(response.json()["data"]["searchPaths"]["leaves"]) == 8
 
 
-def test_paths_endpoint_returns_every_path_of_a_returned_leaf(test_client):
+def test_paths_endpoint_returns_list_elements_as_one_wildcard_path(test_client):
     _add_index_rows([f"subscription.port.{i}.node.node_ipv4_ipam_id" for i in range(12)], FieldType.STRING)
+    _add_index_row("subscription.node.node_ipv4_ipam_id")
 
     response = test_client.get("/api/search/paths", params={"entity_type": "SUBSCRIPTION", "q": "node_ipv4_ipam_id"})
 
-    assert len(response.json()["leaves"][0]["paths"]) == 12
+    assert response.json()["leaves"][0]["paths"] == [
+        "subscription.node.node_ipv4_ipam_id",
+        "subscription.port.*.node.node_ipv4_ipam_id",
+    ]
+
+
+def _matching_entity_ids(path: str, value: str) -> set[UUID]:
+    path_filter = PathFilter.model_validate(
+        {"path": path, "condition": {"op": "eq", "value": value}, "value_kind": "string"}
+    )
+    stmt = FilterTree(children=[path_filter]).matching_entity_ids(entity_type_value="SUBSCRIPTION")
+    return set(db.session.execute(stmt).scalars())
+
+
+def test_wildcard_path_filter_matches_any_list_element():
+    in_element_0 = _add_index_row("subscription.port.0.node.name", value="match")
+    in_element_1 = _add_index_row("subscription.port.1.node.name", value="match")
+    _add_index_row("subscription.port.2.node.name", value="other")
+
+    assert _matching_entity_ids("subscription.port.*.node.name", "match") == {in_element_0, in_element_1}
+
+
+def test_wildcard_path_filter_does_not_match_a_non_numeric_label_at_the_index_position():
+    """`subscription.port.*.node.name` must not match `subscription.port.port.node.name`, which lquery `*{1}` would."""
+    _add_index_row("subscription.port.port.node.name", value="match")
+
+    assert _matching_entity_ids("subscription.port.*.node.name", "match") == set()
+
+
+def test_full_path_filter_without_wildcard_still_matches_exactly():
+    in_element_0 = _add_index_row("subscription.port.0.node.name", value="match")
+    _add_index_row("subscription.port.1.node.name", value="match")
+
+    assert _matching_entity_ids("subscription.port.0.node.name", "match") == {in_element_0}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_value_type"),
+    [
+        pytest.param("subscription.port.*.node.speed", "integer", id="wildcard-path-exists"),
+        pytest.param("subscription.port.*.node.unknown", None, id="wildcard-path-missing"),
+        pytest.param("subscription.*.node.speed", None, id="wildcard-at-other-position"),
+    ],
+)
+async def test_validate_filter_path_accepts_wildcard_paths(async_session, path, expected_value_type):
+    _add_index_row("subscription.port.3.node.speed", value_type=FieldType.INTEGER, value="10")
+
+    assert await validate_filter_path(path, async_session) == expected_value_type
 
 
 def test_build_paths_query_does_not_apply_a_limit_itself():

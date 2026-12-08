@@ -288,8 +288,17 @@ def test_process_path_rows_leaf_limit_keeps_every_path_of_a_kept_leaf():
     assert leaves[0].paths == [
         "subscription.node.node_ipv4_ipam_id",
         "subscription.port.node.node_ipv4_ipam_id",
-        "subscription.port.port.0.node.node_ipv4_ipam_id",
+        "subscription.port.port.*.node.node_ipv4_ipam_id",
     ]
+
+
+def test_process_path_rows_merges_list_elements_into_one_wildcard_path():
+    rows = [_row(f"subscription.port.{i}.node.name") for i in range(3)]
+
+    leaves, components = process_path_rows(rows)
+
+    assert leaves[0].paths == ["subscription.port.*.node.name"]
+    assert [c.name for c in components] == ["node", "port"]
 
 
 # ---------------------------------------------------------------------------
