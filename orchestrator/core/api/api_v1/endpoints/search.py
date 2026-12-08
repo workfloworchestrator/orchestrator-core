@@ -413,6 +413,7 @@ async def export_by_query_id(query_id: str, session: AsyncSession = Depends(get_
         export_query = ExportQuery(
             entity_type=query_state.query.entity_type,
             filters=query_state.query.filters,
+            entity_ids=query_state.query.entity_ids,
             query_text=query_state.query.query_text,
         )
 

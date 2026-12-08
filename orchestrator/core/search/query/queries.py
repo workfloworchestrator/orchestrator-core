@@ -12,6 +12,7 @@
 # limitations under the License.
 
 from typing import Annotated, Any, ClassVar, Literal, Self, Union
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, TypeAdapter, model_validator
 
@@ -41,6 +42,13 @@ class BaseQuery(BaseModel):
 
     entity_type: EntityType
     filters: FilterTree | None = Field(default=None, description="Structured filters to apply")
+    entity_ids: list[UUID] | None = Field(
+        default=None,
+        description="Only these entities can match. Part of the query, so it is saved with it and a re-run or export "
+        "keeps the scope.",
+        # Left out when unset, so an unscoped query saves the same parameters as before this field existed.
+        exclude_if=lambda entity_ids: entity_ids is None,
+    )
 
     model_config = ConfigDict(extra="forbid")
 
