@@ -609,6 +609,62 @@ def test_get_all_existing_hashes_path_values_are_stringified(indexer: Indexer) -
     assert result[ENTITY_ID][str(ltree_path)] == StoredHashes("hash123", "emb123")
 
 
+def test_get_all_existing_hashes_maps_canonical_rows_back_to_the_input_spelling(indexer: Indexer) -> None:
+    """A source key that spells the same UUID differently than the index does must not raise.
+
+    The ai_search_index.entity_id UUID column returns canonical spellings, while a string source primary key
+    (like WorkflowApschedulerJob.schedule_id) can hold the same UUID in another spelling. The result must stay
+    keyed by the ids exactly as they were passed in, so callers looking up their own spelling find the rows.
+    """
+    mock_session = MagicMock()
+    source_id = "ABCDEF01-2345-5678-9ABC-DEF012345678"
+    canonical_id = str(UUID(source_id))
+    mock_session.execute.return_value.all.return_value = [
+        (canonical_id, "root.name", "hash1", None),
+        (canonical_id, "root.status", "hash2", "emb2"),
+    ]
+
+    result = indexer._get_all_existing_hashes([source_id], mock_session)
+
+    assert result == {
+        source_id: {
+            "root.name": StoredHashes("hash1", None),
+            "root.status": StoredHashes("hash2", "emb2"),
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "input_ids",
+    [
+        pytest.param(
+            ["abcdef01-2345-5678-9abc-def012345678", "ABCDEF01-2345-5678-9ABC-DEF012345678"], id="canonical_first"
+        ),
+        pytest.param(
+            ["ABCDEF01-2345-5678-9ABC-DEF012345678", "abcdef01-2345-5678-9abc-def012345678"], id="canonical_last"
+        ),
+    ],
+)
+def test_get_all_existing_hashes_gives_every_spelling_of_one_uuid_its_rows(
+    indexer: Indexer, input_ids: list[str]
+) -> None:
+    """Two spellings of the same UUID in one chunk must both receive the stored hashes.
+
+    Change detection looks the baseline up by the source's own spelling, so a reverse map that keeps only one
+    input spelling per canonical id would leave the other spelling with an empty baseline and rewrite its
+    unchanged fields, depending on the order of the chunk.
+    """
+    mock_session = MagicMock()
+    canonical_id = "abcdef01-2345-5678-9abc-def012345678"
+    mock_session.execute.return_value.all.return_value = [
+        (canonical_id, "root.name", "hash1", None),
+    ]
+
+    result = indexer._get_all_existing_hashes(input_ids, mock_session)
+
+    assert result == {eid: {"root.name": StoredHashes("hash1", None)} for eid in input_ids}
+
+
 # ---------------------------------------------------------------------------
 # Indexer._generate_upsert_batches
 # ---------------------------------------------------------------------------

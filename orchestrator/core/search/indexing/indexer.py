@@ -17,6 +17,7 @@ from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from itertools import chain
 from typing import Any, NamedTuple
+from uuid import UUID
 
 import structlog
 from more_itertools import chunked
@@ -392,7 +393,12 @@ class Indexer:
             self.logger.debug(f"Deleted batch of {len(batch)} records.")
 
     def _get_all_existing_hashes(self, entity_ids: list[str], session: Session) -> dict[str, dict[str, StoredHashes]]:
-        """Fetches all existing hashes for a list of entity IDs in a single query."""
+        """Fetches all existing hashes for a list of entity IDs in a single query.
+
+        The result is keyed by the entity ids exactly as they were passed in. `ai_search_index.entity_id` is a
+        UUID column, so rows come back in the canonical UUID spelling, while a string source primary key such as
+        `WorkflowApschedulerJob.schedule_id` can hold the same UUID in another spelling.
+        """
         if not entity_ids:
             return {}
 
@@ -402,10 +408,15 @@ class Indexer:
             ).where(AiSearchIndex.entity_id.in_(entity_ids))
         ).all()
 
-        hashes_by_entity: dict[str, dict[str, StoredHashes]] = {eid: {} for eid in entity_ids}
+        # The UUID column returns canonical spellings, so group the rows by canonical id: every input spelling of
+        # the same UUID receives the same hashes, whatever order the chunk lists them in. Ids that are not valid
+        # UUIDs never reach this point: the query above compares them against the UUID column, which rejects them.
+        rows_by_canonical_id: dict[str, dict[str, StoredHashes]] = {}
         for entity_id, path, content_hash, embedding_hash in results:
-            hashes_by_entity[str(entity_id)][str(path)] = StoredHashes(content_hash, embedding_hash)
-        return hashes_by_entity
+            rows_by_canonical_id.setdefault(str(entity_id), {})[str(path)] = StoredHashes(content_hash, embedding_hash)
+
+        # A copy per spelling, so two spellings of one UUID never share a mutable inner dict.
+        return {eid: dict(rows_by_canonical_id.get(str(UUID(eid)), {})) for eid in entity_ids}
 
     def _embedding_hash(self, field: ExtractedField) -> str:
         """The hash that identifies the vector of an embeddable field."""

@@ -17,6 +17,7 @@ Content hashing, text preparation, record creation, change detection,
 force index, token counting, dry run, batch generation, and error handling.
 """
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -395,7 +396,7 @@ def embedding_api():
 def _index(
     fields: list[ExtractedField],
     title: str = ENTITY_TITLE,
-    entity_ids: list[UUID] = ENTITY_UUIDS,
+    entity_ids: Sequence[UUID | str] = ENTITY_UUIDS,
     cleanup_orphans: bool = False,
     force_index: bool = False,
 ) -> int:
@@ -623,3 +624,22 @@ def test_dry_run_deletes_nothing(embedding_api):
     Indexer(config=config, dry_run=True, force_index=False, chunk_size=10, cleanup_orphans=True).run([])
 
     assert _stored_embedding_keys() == {(EntityType.SUBSCRIPTION.value, "orphan-subscription")}
+
+
+@pytest.mark.usefixtures("api_enabled")
+def test_source_id_spelled_differently_than_the_index_is_indexable(embedding_api):
+    """A string source pk may spell the same UUID differently than the index does (#2212).
+
+    `WorkflowApschedulerJob.schedule_id` is a string column, so a source row can hold e.g. an uppercase UUID,
+    while `ai_search_index.entity_id`, a UUID column, stores the canonical spelling. Reindexing such a row must
+    plan instead of raising KeyError: the stored hashes are found and nothing needs rewriting.
+    """
+    # A UUID with hex letters, so upper() actually changes the spelling (ENTITY_UUIDS is all digits).
+    source_id = UUID("abcdef01-2345-5678-9abc-def012345678")
+    _index(_TEXT_FIELDS, entity_ids=[source_id])
+    rows_before = len(_index_rows())
+
+    processed = _index(_TEXT_FIELDS, entity_ids=[str(source_id).upper()])
+
+    assert processed == 0
+    assert len(_index_rows()) == rows_before
