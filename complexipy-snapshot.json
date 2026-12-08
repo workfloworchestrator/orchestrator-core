@@ -254,7 +254,7 @@
     "file_name": "threadpool.py",
     "functions": [
       {
-        "name": "_run_threadpool_branches",
+        "name": "run_threadpool_branches",
         "complexity": 23
       }
     ]

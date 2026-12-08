@@ -24,7 +24,7 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.core.beta.parallel.worker import _dispatch_worker_branches
+from orchestrator.core.beta.parallel.worker import dispatch_worker_branches
 from orchestrator.core.workflow import StepList, Waiting, step
 
 
@@ -42,7 +42,7 @@ def _step_b() -> dict:
 
 
 @pytest.mark.parametrize("is_task", [pytest.param(True, id="task"), pytest.param(False, id="workflow")])
-@patch("orchestrator.core.beta.parallel.worker._succeeded_branch_indices", return_value=set())
+@patch("orchestrator.core.beta.parallel.worker.succeeded_branch_indices", return_value=set())
 @patch("orchestrator.core.services.tasks.get_celery_task")
 def test_worker_branches_submits_tasks_and_returns_waiting(
     mock_get_task: MagicMock, _mock_succeeded: MagicMock, is_task: bool
@@ -55,7 +55,7 @@ def test_worker_branches_submits_tasks_and_returns_waiting(
     process_id = uuid4()
 
     # when
-    result = _dispatch_worker_branches(
+    result = dispatch_worker_branches(
         branches=[StepList([_step_a]), StepList([_step_b])],
         initial_state={"x": 1},
         process_id=process_id,

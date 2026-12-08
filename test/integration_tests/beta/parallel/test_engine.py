@@ -476,7 +476,7 @@ def test_conditional_step_in_branch():
 # --- Test: parallel steps the tree walk cannot see (safety net) ---
 #
 # _validate_unique_parallel_group_names only sees the steps the walk reaches. A parallel step hidden by a wrapper
-# is not checked, and a worker cannot look it up by name. The safety net in _exec_parallel_branches fails loudly
+# is not checked, and a worker cannot look it up by name. The safety net in exec_parallel_branches fails loudly
 # when such a step runs, instead of letting a worker rebuild the wrong branch.
 
 
@@ -1056,7 +1056,7 @@ def test_parallel_join_preserves_branch_row_state(branch_count):
         assert not missing, f"branch rows missing step return state: {[(c.name, c.state) for c in missing]}"
 
         # Fork step's completed_at must not have been bumped past the branches; it was set
-        # by _create_fork_step before branches ran and must stay there so the UI displays
+        # by create_fork_step before branches ran and must stay there so the UI displays
         # the fork step before its children.
         assert all(fork_step.completed_at <= child.completed_at for child in children), (
             "fork step completed_at was bumped after branches — ordering broken"
@@ -1122,7 +1122,7 @@ def test_last_step_of_a_branch_decides_the_branch_result():
 
 
 def _make_fork_step(process_id, name: str, branch_count: int, state: dict) -> ProcessStepTable:
-    """Insert a fork step that is waiting for ``branch_count`` branches, like ``_create_fork_step`` does.
+    """Insert a fork step that is waiting for ``branch_count`` branches, like ``create_fork_step`` does.
 
     Branches are not dispatched: each test runs a branch with ``run_worker_branch`` itself.
     """
@@ -1290,7 +1290,7 @@ def test_run_worker_branch_runs_a_nested_parallel_step_under_its_process():
 
     ``run_worker_branch`` installs ``process_stat_var`` before the branch runs. A nested parallel step reads
     ``process_id``, ``current_user`` and ``workflow.name`` from it to create the nested fork row and dispatch its
-    branches. Without it, ``_exec_parallel_branches`` gets ``process_id = None``, writes no fork row and runs the
+    branches. Without it, ``exec_parallel_branches`` gets ``process_id = None``, writes no fork row and runs the
     nested branches without database logging.
     """
 
@@ -1437,10 +1437,10 @@ def test_worker_crash_before_the_join_leaves_the_process_stuck_in_waiting():
     From ``runwf`` to the patched ``get_celery_task``, the call path is::
 
         runwf → _exec_steps → _exec_step → process.execute_step
-              → (the parallel step's func) → _exec_parallel_branches
-              → _create_fork_step, then _dispatch_worker_branches → get_celery_task
+              → (the parallel step's func) → exec_parallel_branches
+              → create_fork_step, then dispatch_worker_branches → get_celery_task
 
-    ``_dispatch_worker_branches`` imports ``get_celery_task`` inside the function, at call time, so patching it on
+    ``dispatch_worker_branches`` imports ``get_celery_task`` inside the function, at call time, so patching it on
     ``orchestrator.core.services.tasks`` is seen here; a module-level import would have bound the real one already and
     would need Celery to be initialised.
     """

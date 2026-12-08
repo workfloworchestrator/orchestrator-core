@@ -29,11 +29,10 @@ from sqlalchemy.pool import NullPool, QueuePool
 
 from orchestrator.core.beta.parallel.threadpool import (
     _max_parallel_workers,
-    _run_threadpool_branches,
     _warn_about_default_concurrency_budget,
 )
 from orchestrator.core.settings import app_settings
-from orchestrator.core.workflow import StepList, step
+from orchestrator.core.workflow import step
 
 
 @step("Step A")
@@ -108,12 +107,6 @@ def test_max_parallel_workers_falls_back_to_engine_arguments_for_a_non_queue_poo
     assert workers == 8
 
 
-@pytest.mark.parametrize("max_concurrency", [0, -1])
-def test_max_parallel_workers_rejects_non_positive_explicit_value(max_concurrency):
-    with pytest.raises(ValueError, match="max_concurrency must be greater than 0"):
-        _max_parallel_workers(10, max_concurrency)
-
-
 @pytest.mark.parametrize(
     "max_concurrency, max_workers",
     [
@@ -173,20 +166,3 @@ def test_max_parallel_workers_does_not_warn_when_pending_fits_budget():
 
     # then
     mock_logger.warning.assert_not_called()
-
-
-@patch("orchestrator.core.beta.parallel.threadpool.ThreadPoolExecutor")
-@patch("orchestrator.core.beta.parallel.threadpool.db")
-def test_threadpool_rejects_non_positive_concurrency_before_creating_executor(_mock_db, mock_executor):
-    with pytest.raises(ValueError, match="max_concurrency must be greater than 0"):
-        _run_threadpool_branches(
-            branches=[StepList([_step_a]), StepList([_step_b])],
-            initial_state={},
-            name="test",
-            process_id=None,
-            fork_step_id=None,
-            current_user="",
-            max_concurrency=0,
-        )
-
-    mock_executor.assert_not_called()

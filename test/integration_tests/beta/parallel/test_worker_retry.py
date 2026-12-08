@@ -18,7 +18,7 @@ Covers three bugs surfaced by the SURF orchestrator parallel-demo workflow:
 1. Threadpool path writes a duplicate "main-log" row for the parallel step
    in addition to the fork row, so a query by name on a failed parallel
    step finds two rows.
-2. ``_create_fork_step`` is non-idempotent across retries: each retry inserts
+2. ``create_fork_step`` is non-idempotent across retries: each retry inserts
    a fresh fork row, leaving the original fork (and its branch children)
    orphaned alongside the new one.
 3. ``_update_main_parallel_step`` only matches ``status == WAITING``. After a
@@ -254,7 +254,7 @@ def test_nested_parallel_in_map_parallel_retries_only_its_own_failed_branches() 
 
     Here item 0's ``Provision`` fails and item 1's ``Record`` fails, so both items leave a failed ``Inner`` fork.
     With ``max_concurrency=1``, item 0 runs and then item 1, so item 1's failed ``Inner`` fork is the newest
-    failed ``Inner`` row of the process. On the retry, ``_create_fork_step`` looks for the newest failed fork by
+    failed ``Inner`` row of the process. On the retry, ``create_fork_step`` looks for the newest failed fork by
     ``(process_id, name, branch_kind)`` only, so item 0's new ``Inner`` fork picks item 1's failed fork. It copies
     that fork's successful branch 0 (item 1's ``Provision``) and skips branch 0. Item 0's own ``Provision`` never
     runs again, and item 0 succeeds although its provisioning never did.

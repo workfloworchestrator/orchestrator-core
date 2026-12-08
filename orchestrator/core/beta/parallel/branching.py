@@ -49,7 +49,7 @@ logger = structlog.get_logger(__name__)
 _STATUS_PRIORITY: list[str] = ["isfailed", "iswaiting", "issuspend", "isawaitingcallback"]
 
 
-def _worst_status(branch_results: list[Process]) -> Process | None:
+def worst_status(branch_results: list[Process]) -> Process | None:
     """Return the branch with the worst non-success status, or None if all succeeded."""
     return next(
         (result for check in _STATUS_PRIORITY for result in branch_results if getattr(result, check)()),
@@ -87,7 +87,7 @@ def reconstruct_branch(parallel_step: Step, branch_index: int) -> StepList:
     return parallel_step.branching.reconstruct_branch(branch_index)
 
 
-def _make_branch_dblogstep(
+def make_branch_dblogstep(
     process_id: UUID,
     parent_step_id: UUID,
     branch_index: int,
@@ -102,7 +102,7 @@ def _make_branch_dblogstep(
 
     Starts the per-branch ``order_id`` counter above any existing order_ids for this
     (fork, branch_index) so retry attempts are sortable as "latest" by
-    ``_collect_branch_results`` (which picks the row with the highest order_id per
+    ``collect_branch_results`` (which picks the row with the highest order_id per
     branch_index).
     """
     existing_max = db.session.scalars(
@@ -169,21 +169,21 @@ def _latest_branch_results(relations: Iterable[ProcessStepRelationTable]) -> dic
     }
 
 
-def _collect_branch_results(fork_step_id: UUID) -> dict[int, Process]:
+def collect_branch_results(fork_step_id: UUID) -> dict[int, Process]:
     """Collect the latest branch result per branch index from DB via ProcessStepRelationTable."""
     return _latest_branch_results(_select_branch_relations(fork_step_id))
 
 
-def _succeeded_branch_indices(fork_step_id: UUID) -> set[int]:
+def succeeded_branch_indices(fork_step_id: UUID) -> set[int]:
     """Return the set of branch indices whose most recent attempt succeeded.
 
     Used by retry logic to skip branches that already completed successfully
     on a previous attempt of the same parallel group.
     """
-    return {idx for idx, result in _collect_branch_results(fork_step_id).items() if result.issuccess()}
+    return {idx for idx, result in collect_branch_results(fork_step_id).items() if result.issuccess()}
 
 
-def _create_fork_step(
+def create_fork_step(
     process_id: UUID,
     name: str,
     initial_state: State,
@@ -263,7 +263,7 @@ def _create_fork_step(
         return fork_step.step_id
 
 
-def _update_fork_step(fork_step_id: UUID, status: str, state: State, n_branches: int) -> None:
+def update_fork_step(fork_step_id: UUID, status: str, state: State, n_branches: int) -> None:
     """Update the fork step status via direct SQL UPDATE.
 
     Uses a separate ``database_scope()`` session so the UPDATE is committed

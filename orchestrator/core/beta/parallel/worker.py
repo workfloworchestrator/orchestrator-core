@@ -28,11 +28,11 @@ import structlog
 from sqlalchemy import select, update
 
 from orchestrator.core.beta.parallel.branching import (
-    _collect_branch_results,
-    _make_branch_dblogstep,
-    _succeeded_branch_indices,
-    _worst_status,
+    collect_branch_results,
+    make_branch_dblogstep,
     reconstruct_branch,
+    succeeded_branch_indices,
+    worst_status,
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.db.database import transactional
@@ -131,7 +131,7 @@ def run_worker_branch(
     parallel_group_name, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
 
     # process_stat_var is how the engine knows this process when a branch runs a nested parallel step:
-    # _exec_parallel_branches reads process_id, current_user and workflow.name from it to create a fork row and
+    # exec_parallel_branches reads process_id, current_user and workflow.name from it to create a fork row and
     # dispatch its branches (to Celery workers when EXECUTOR=WORKER). state and log are placeholders, because the
     # branch runs its own step list (and its own step log) rather than the workflow's.
     pstat = ProcessStat(
@@ -144,7 +144,7 @@ def run_worker_branch(
     process_stat_var.set(pstat)
 
     branch_state = deepcopy(initial_state)
-    dblogstep = _make_branch_dblogstep(process_id, fork_step_id, branch_index, user, seed_state=seed_state)
+    dblogstep = make_branch_dblogstep(process_id, fork_step_id, branch_index, user, seed_state=seed_state)
     try:
         _exec_steps(branch, Success(branch_state), dblogstep)
     except Exception as e:
@@ -187,7 +187,7 @@ def _resolve_fork_step(
     """
     fork_step = db.session.get_one(ProcessStepTable, fork_step_id)
 
-    worst = _worst_status(list(_collect_branch_results(fork_step_id).values()))
+    worst = worst_status(list(collect_branch_results(fork_step_id).values()))
 
     resolved_status = worst.status if worst else StepStatus.SUCCESS
     resolved_state = worst.unwrap() if worst else initial_state
@@ -203,7 +203,7 @@ def _resume(process_id: UUID, user: str) -> None:
     the RESUME executor opens. That transaction rolls back when resuming fails (for
     example with "incorrect status to resume"), which would also roll back the fork
     update. The fork row would then stay ``waiting``: ``_recoverwf`` treats the parallel
-    step as not done and ``_create_fork_step`` only inherits branches from *failed*
+    step as not done and ``create_fork_step`` only inherits branches from *failed*
     forks, so a manual resume would run every branch again.
     """
     from orchestrator.core.services.executors.types import ExecutorFunction
@@ -214,7 +214,7 @@ def _resume(process_id: UUID, user: str) -> None:
     resume_func(process, user=user)
 
 
-def _dispatch_worker_branches(
+def dispatch_worker_branches(
     branches: list[StepList],
     initial_state: State,
     process_id: UUID,
@@ -239,7 +239,7 @@ def _dispatch_worker_branches(
     trigger_task = get_celery_task(task_name)
 
     n_branches = len(seeds) if seeds else len(branches)
-    already_succeeded = _succeeded_branch_indices(fork_step_id)
+    already_succeeded = succeeded_branch_indices(fork_step_id)
     pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
     for idx in pending:
         branch_initial = (initial_state | seeds[idx]) if seeds else initial_state

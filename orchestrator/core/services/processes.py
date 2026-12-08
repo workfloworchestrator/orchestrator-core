@@ -379,7 +379,7 @@ def _get_current_step_to_update(
             created_by=stat.current_user,
         )
     # Preserve a fork step's original timestamps. Its started_at/completed_at were
-    # set by ``_create_fork_step`` before branches ran. Bumping them here would push
+    # set by ``create_fork_step`` before branches ran. Bumping them here would push
     # the fork step after its child branch rows in the UI, which orders by completed_at.
     is_fork_step = current_step.branch_kind is not None
     if not is_fork_step:

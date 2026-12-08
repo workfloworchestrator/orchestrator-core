@@ -218,7 +218,7 @@ branch_state.update(seed)   # seed = item dict, or {"item": value, "item_index":
 
 Branch results are **NOT merged** back into the main workflow state. Instead:
 
-1. `_worst_status` scans all branch results for the worst non-success status
+1. `worst_status` scans all branch results for the worst non-success status
 2. If any branch failed/waiting/suspended, the parallel group returns that status
 3. If all branches succeeded, the group returns `Success(initial_state)` — the **pre-parallel state**
 
@@ -227,7 +227,7 @@ Branch result data is accessible from the DB via `fork_step.child_steps` (an `as
 ```python
 _STATUS_PRIORITY = ["isfailed", "iswaiting", "issuspend", "isawaitingcallback"]
 
-def _worst_status(branch_results: list[Process]) -> Process | None:
+def worst_status(branch_results: list[Process]) -> Process | None:
     """Return the branch with the worst non-success status, or None if all succeeded."""
     return next(
         (result for check in _STATUS_PRIORITY for result in branch_results if getattr(result, check)()),
@@ -242,31 +242,31 @@ All parallel tracking — branch results, completion counts, branch-to-fork rela
 The execution strategy is determined by the global `app_settings.EXECUTOR` setting. The engine dispatches to the appropriate executor at the fork point:
 
 ```python
-def _exec_parallel_branches(branching, initial_state, max_concurrency=None, seeds=None):
+def exec_parallel_branches(branching, initial_state, max_concurrency=None, seeds=None):
     pstat = process_stat_var.get(None)
     process_id = pstat.process_id if pstat else None
     branches = list(branching.branches)
     n_branches = len(seeds) if seeds else len(branches)
 
-    fork_step_id = _create_fork_step(..., branching.kind) if process_id else None
+    fork_step_id = create_fork_step(..., branching.kind) if process_id else None
 
     match app_settings.EXECUTOR:
         case ExecutorType.WORKER if process_id is not None and fork_step_id is not None:
-            return _dispatch_worker_branches(branches, initial_state, process_id, ...)
+            return dispatch_worker_branches(branches, initial_state, process_id, ...)
         case _:
-            return _run_threadpool_branches(branches, initial_state, branching.name, ...)
+            return run_threadpool_branches(branches, initial_state, branching.name, ...)
 ```
 
 Both paths share the same setup:
 
 1. Create a **fork step** in `ProcessStepTable` (with `branch_count` and `branch_kind` set) via `database_scope()`
-2. Each branch writes its own `ProcessStepTable` rows via `_make_branch_dblogstep`
+2. Each branch writes its own `ProcessStepTable` rows via `make_branch_dblogstep`
 3. Branch steps are linked to the fork step via `ProcessStepRelationTable`
-4. After all branches complete, `_worst_status` determines the group outcome
+4. After all branches complete, `worst_status` determines the group outcome
 
 #### 4.3.1 `transactional` Wrapping
 
-Both `_make_parallel_step` and `foreach_parallel` wrap their execution in `transactional(db, logger)`. This ensures:
+Both `make_parallel_step` and `foreach_parallel` wrap their execution in `transactional(db, logger)`. This ensures:
 - `disable_commit` is active on the main session during parallel execution
 - Fork step creation and updates use `database_scope()` to bypass `disable_commit` (separate connection)
 - Branch threads get their own sessions via `database_scope()` (not affected by `disable_commit`)
@@ -274,10 +274,10 @@ Both `_make_parallel_step` and `foreach_parallel` wrap their execution in `trans
 - On failure, `transactional` rolls back
 
 ```python
-def _make_parallel_step(name, branches, ...):
+def make_parallel_step(name, branches, ...):
     def func(initial_state):
         with transactional(db, logger):
-            return _exec_parallel_branches(branching, initial_state, ...)
+            return exec_parallel_branches(branching, initial_state, ...)
     ...
 ```
 
@@ -286,7 +286,7 @@ def _make_parallel_step(name, branches, ...):
 Each branch runs in its own thread with its own database session (via `database_scope()`). Branch steps are logged individually to the DB.
 
 ```python
-def _run_threadpool_branches(branches, initial_state, name, process_id,
+def run_threadpool_branches(branches, initial_state, name, process_id,
                              fork_step_id, current_user, max_concurrency=None, seeds=None):
     n_branches = len(seeds) if seeds else len(branches)
     pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
@@ -311,11 +311,11 @@ def _run_threadpool_branches(branches, initial_state, name, process_id,
                 branch_results[idx] = Failed(error_state_to_dict(e))
 
     results = [r for r in branch_results if r is not None]
-    worst = _worst_status(results)
+    worst = worst_status(results)
 
     if fork_step_id is not None:
         fork_status = worst.status if worst is not None else StepStatus.SUCCESS
-        _update_fork_step(fork_step_id, fork_status, initial_state, n_branches)
+        update_fork_step(fork_step_id, fork_status, initial_state, n_branches)
 
     if worst is not None:
         return worst
@@ -327,10 +327,10 @@ def _run_threadpool_branches(branches, initial_state, name, process_id,
 
 The fork step must be visible to branch threads before they start. Since branch threads get their own connections from the synchronous database connection pool of `db.engine`, the fork step must be committed to the DB independently of the caller's transaction (which may have `disable_commit` active from `transactional`).
 
-`_create_fork_step` uses a separate `database_scope()` session to commit the fork step on its own connection:
+`create_fork_step` uses a separate `database_scope()` session to commit the fork step on its own connection:
 
 ```python
-def _create_fork_step(process_id, name, initial_state, total_branches, current_user, branch_kind):
+def create_fork_step(process_id, name, initial_state, total_branches, current_user, branch_kind):
     with db.database_scope():
         fork_step = ProcessStepTable(
             process_id=process_id,
@@ -347,10 +347,10 @@ def _create_fork_step(process_id, name, initial_state, total_branches, current_u
         return fork_step.step_id
 ```
 
-Similarly, `_update_fork_step` uses `database_scope()` to commit the status update:
+Similarly, `update_fork_step` uses `database_scope()` to commit the status update:
 
 ```python
-def _update_fork_step(fork_step_id, status, state, n_branches):
+def update_fork_step(fork_step_id, status, state, n_branches):
     with db.database_scope():
         stmt = (
             update(ProcessStepTable)
@@ -366,7 +366,7 @@ def _update_fork_step(fork_step_id, status, state, n_branches):
 Each branch gets its own DB session via `db.database_scope()` and a dedicated step logger that writes real `ProcessStepTable` rows linked to the parent fork step:
 
 ```python
-def _make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=None):
+def make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=None):
     order_counter = itertools.count()
 
     def branch_dblogstep(step_, p):
@@ -406,7 +406,7 @@ def _run_branch(branch, initial_state, *, process_id, parent_step_id, branch_ind
             branch_state.update(state_seed)
 
         branch_logstep = (
-            _make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=state_seed)
+            make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=state_seed)
             if process_id is not None and parent_step_id is not None
             else lambda step_, p: p
         )
@@ -426,14 +426,14 @@ The `Database` class uses `ContextVar`-scoped sessions. Each branch thread calls
 | `ProcessStepTable` writes | YES | Each branch writes to different rows on its own connection |
 | `ProcessStepRelationTable` writes | YES | Each branch writes its own relation rows on its own connection |
 | Fork step | YES | Created before threads start via separate `database_scope()` |
-| `_worst_status` | YES | Runs in parent thread after all branches complete |
+| `worst_status` | YES | Runs in parent thread after all branches complete |
 
 #### 4.3.3 Celery Execution (Branch-as-Task)
 
 When `EXECUTOR == ExecutorType.WORKER`, parallel branches are submitted as Celery tasks. Each branch steplist runs to completion on a Celery worker. The parent workflow suspends until all branches finish.
 
 ```python
-def _dispatch_worker_branches(branches, initial_state, process_id,
+def dispatch_worker_branches(branches, initial_state, process_id,
                                current_user, fork_step_id, is_task, seeds=None):
     task_name = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     trigger_task = get_celery_task(task_name)
@@ -508,7 +508,7 @@ When a branch fails, the parallel group reports `Failed`. Since each branch writ
 If a branch returns `Waiting`, the parallel group returns `Waiting`. On retry, the engine queries the fork step's child relations to determine which branches completed successfully.
 
 #### Status priority
-`_worst_status` checks branch results in priority order: `Failed > Waiting > Suspend > AwaitingCallback > Success`. The first non-success result found (in priority order) becomes the group's result.
+`worst_status` checks branch results in priority order: `Failed > Waiting > Suspend > AwaitingCallback > Success`. The first non-success result found (in priority order) becomes the group's result.
 
 #### Disallowed step types in parallel branches
 Parallel branches **must not contain `inputstep`s or `callback_step`s**. Both are validated at workflow definition time:
@@ -522,7 +522,7 @@ A `ValueError` is raised if either is found inside a `parallel()` block.
 
 There is no separate branch container type and no `|` operator. A parallel block is written as a dict right after
 `>>`: one key with the step's name and one `StepList` per branch. `StepList._rshift_dict` checks that form (exactly one
-key, a string name, a list of `StepList`) and calls `_make_parallel_step` to create a single `Step` that encapsulates
+key, a string name, a list of `StepList`) and calls `make_parallel_step` to create a single `Step` that encapsulates
 the parallel execution:
 
 ```python
@@ -534,7 +534,7 @@ class StepList(list[Step]):
         if not isinstance(name, str):
             raise ValueError(f"Parallel dict key must be a string, got {type(name)}")
         if isinstance(value, list) and all(isinstance(v, StepList) for v in value):
-            return StepList([*self, _make_parallel_step(name, value)])
+            return StepList([*self, make_parallel_step(name, value)])
         raise ValueError(f"Parallel dict value must be list[StepList], got {type(value)}")
 ```
 
@@ -557,7 +557,7 @@ def foreach_parallel(name, items_key, branch, max_concurrency=None):
                 item if isinstance(item, dict) else {"item": item, "item_index": idx}
                 for idx, item in enumerate(items)
             ]
-            return _exec_parallel_branches(branching, initial_state,
+            return exec_parallel_branches(branching, initial_state,
                                            max_concurrency=max_concurrency, seeds=seeds)
 
     # MAP_PARALLEL is a template kind: one branch list that runs once per item
@@ -677,8 +677,8 @@ The same migration adds
 
 | File | Purpose |
 |------|---------|
-| `orchestrator/workflow.py` | Core parallel engine: `_make_parallel_step`, `_exec_parallel_branches`, `_run_threadpool_branches`, `_dispatch_worker_branches`, `_run_branch`, `_create_fork_step`, `_update_fork_step`, `_worst_status`, `branch_step_name`, `_make_branch_dblogstep`, `reconstruct_branch`, `parallel()`, `foreach_parallel()` |
-| `orchestrator/services/parallel.py` | Celery worker branch execution: `run_worker_branch`, `_atomic_increment_completed`, `_collect_branch_results`, `_resolve_branch_from_db`, `_resolve_fork_step`, `_resume` |
+| `orchestrator/workflow.py` | Core parallel engine: `make_parallel_step`, `exec_parallel_branches`, `run_threadpool_branches`, `dispatch_worker_branches`, `_run_branch`, `create_fork_step`, `update_fork_step`, `worst_status`, `branch_step_name`, `make_branch_dblogstep`, `reconstruct_branch`, `parallel()`, `foreach_parallel()` |
+| `orchestrator/services/parallel.py` | Celery worker branch execution: `run_worker_branch`, `_atomic_increment_completed`, `collect_branch_results`, `_resolve_branch_from_db`, `_resolve_fork_step`, `_resume` |
 | `orchestrator/db/models.py` | `ProcessStepTable` (parallel columns), `ProcessStepRelationTable` |
 | `orchestrator/utils/enrich_process.py` | `enrich_step_details` — recursive serialization of fork + child steps for API |
 | `orchestrator/settings.py` | `ExecutorType` enum, `EXECUTOR` setting |

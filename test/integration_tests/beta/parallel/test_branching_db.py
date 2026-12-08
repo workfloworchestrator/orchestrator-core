@@ -32,7 +32,7 @@ from orchestrator.core.beta.parallel import (
 from orchestrator.core.beta.parallel.branching import (
     branch_step_name,
 )
-from orchestrator.core.beta.parallel.engine import _exec_parallel_branches
+from orchestrator.core.beta.parallel.engine import exec_parallel_branches
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.testing import WorkflowInstanceForTests, assert_complete, run_workflow
@@ -414,14 +414,14 @@ def _step_b() -> dict:
 def test_threadpool_executor_is_default(db_session) -> None:  # noqa: ARG001 — fixture needed for db.database_scope
     """The default executor runs a fork's branches in-process and returns their joined status.
 
-    Merged from the former ``test_parallel_executor.py``: it lives here because ``_exec_parallel_branches`` opens a
+    Merged from the former ``test_parallel_executor.py``: it lives here because ``exec_parallel_branches`` opens a
     ``db.database_scope()`` per branch, which needs a real database connection.
     """
-    # Clear any stale process context from previous tests so _exec_parallel_branches
+    # Clear any stale process context from previous tests so exec_parallel_branches
     # runs without fork-step creation (process_stat_var=None skips the DB write).
     token = process_stat_var.set(None)  # type: ignore[arg-type]
     try:
-        result = _exec_parallel_branches(
+        result = exec_parallel_branches(
             branching=BranchSpec(
                 "test",
                 BranchKind.PARALLEL,
