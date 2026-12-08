@@ -49,6 +49,15 @@ def _step_b() -> dict:
     return {"b": 2}
 
 
+def test_dict_form_of_a_parallel_step_is_rejected() -> None:
+    """A dict on the right of ``>>`` is not a step: parallel steps are built with ``parallel()``."""
+    with pytest.raises(
+        ValueError, match="Expected @step decorated function or type Step or StepList, got <class 'dict'>"
+    ):
+        # The type checker rejects a dict here as well; this is the runtime error for the same mistake.
+        begin >> {"Parallel": [begin >> _step_a, begin >> _step_b]}  # type: ignore[operator]
+
+
 @pytest.mark.parametrize(
     "construct",
     [

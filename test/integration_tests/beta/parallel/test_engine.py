@@ -204,61 +204,15 @@ def failing_branch_step():
     raise ValueError("Branch failed")
 
 
-# --- Test: Dict naming syntax ---
-
-
-def test_dict_with_list_of_steplists():
-    """{"name": [branch_a, branch_b]} also works as alternative."""
-    # given
-    wf = workflow()(
-        lambda: (
-            init
-            >> {
-                "Provision ports": [
-                    begin >> branch_a_step1,
-                    begin >> branch_b_step1,
-                ]
-            }
-            >> done
-        )
-    )
-
-    with register_test_workflow(wf) as wf_table:
-        log = []
-        pstat = create_new_process_stat(wf_table, {})
-
-        # when
-        result = runwf(pstat, store(log))
-
-    # then
-    assert_complete(result)
-    state = result.unwrap()
-    assert "a1" not in state
-    assert "b1" not in state
-
-
-def test_dict_with_multiple_keys_raises():
-    """Dict with more than one key raises ValueError."""
-    with pytest.raises(ValueError, match="exactly one key"):
-        begin >> {
-            "a": [begin >> branch_a_step1, begin >> branch_b_step1],
-            "b": [begin >> branch_a_step1, begin >> branch_b_step1],
-        }
-
-
-def test_dict_with_non_string_key_raises():
-    """Dict with non-string key raises ValueError."""
-    with pytest.raises(ValueError):
-        begin >> {42: [begin >> branch_a_step1, begin >> branch_b_step1]}
-
-
 # --- Test: Basic parallel execution ---
 
 
 def test_two_branches_pass_initial_state():
     """Two branches execute; post-parallel state is the pre-parallel state."""
     wf = workflow()(
-        lambda: init >> seq_before >> {"Parallel block": [begin >> branch_a_step1, begin >> branch_b_step1]} >> done
+        lambda: (
+            init >> seq_before >> parallel("Parallel block", begin >> branch_a_step1, begin >> branch_b_step1) >> done
+        )
     )
 
     with register_test_workflow(wf) as wf_table:
@@ -717,7 +671,9 @@ def test_branches_receive_state_from_previous_step():
 
 def test_named_parallel_group_appears_in_log():
     """A named parallel group appears with its name in the step log."""
-    wf = workflow()(lambda: init >> {"My parallel block": [begin >> branch_a_step1, begin >> branch_b_step1]} >> done)
+    wf = workflow()(
+        lambda: init >> parallel("My parallel block", begin >> branch_a_step1, begin >> branch_b_step1) >> done
+    )
 
     with register_test_workflow(wf) as wf_table:
         log = []

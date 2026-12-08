@@ -25,15 +25,10 @@ Two patterns are needed:
 
 Two complementary primitives cover both patterns.
 
-#### 3.1.1 Static parallel: dict naming and `parallel()`
+#### 3.1.1 Static parallel: `parallel()`
 
-Static parallel is expressed in two ways: a dict right after `>>`, whose single key names the parallel step and whose
-value lists the branches, or the `parallel()` function. It is implemented as a special `step_group` variant — from the
-outside it looks like a single step.
-
-#### Syntax A: Dict naming
-
-`StepList.__rshift__` recognises a dict of one entry: a string name with a list of `StepList` branches.
+Static parallel is expressed with the `parallel()` function. It is implemented as a special `step_group` variant —
+from the outside it looks like a single step.
 
 ```python
 from orchestrator.core.workflow import step, begin, init, done, workflow
@@ -56,28 +51,6 @@ def create_dual_port():
     return (
         init
         >> provision_initial_data
-        >> {
-            "Provision both ports": [
-                begin >> provision_port_a,
-                begin >> provision_port_b,
-            ]
-        }
-        >> link_ports
-        >> done
-    )
-```
-
-#### Syntax B: `parallel()` function (explicit, full control)
-
-For advanced options like `retry_auth_callback`, a `parallel()` function is also available:
-
-```python
-from orchestrator.core.workflow import parallel
-
-@workflow("Create Dual Port", target=Target.CREATE)
-def create_dual_port():
-    return (
-        init
         >> parallel(
             "Provision both ports",
             begin >> provision_port_a,
@@ -90,12 +63,11 @@ def create_dual_port():
 ```
 
 **Key properties (static parallel):**
-- Every parallel step has an explicit name: the dict key or the first argument of `parallel()`
-- `StepList.__rshift__` recognizes `dict[str, list[StepList]]` (one key, a string name, one `StepList` per branch)
+- Every parallel step has an explicit name: the first argument of `parallel()`
 - Branches share the **same input state** (the state at the fork point, deep-copied per branch)
 - Branch results are **NOT merged** back into the main workflow state — they are persisted in the DB
 - The step after the parallel block receives the **pre-parallel (initial) state**
-- Existing workflows that don't use the dict form or `parallel()` are completely unaffected
+- Existing workflows that don't use `parallel()` are completely unaffected
 
 #### 3.1.2 Dynamic parallel: `foreach_parallel()`
 
@@ -142,7 +114,7 @@ def provision_n_ports():
 
 ### 3.2 Visual Representation
 
-**Static parallel** (`parallel()` / dict naming) — fixed branches, defined at definition time:
+**Static parallel** (`parallel()`) — fixed branches, defined at definition time:
 
 ```
     ┌──────────────────────┐
@@ -520,26 +492,6 @@ Parallel branches **must not contain `inputstep`s or `callback_step`s**. Both ar
 
 A `ValueError` is raised if either is found inside a `parallel()` block.
 
-### 4.5 `StepList.__rshift__` — Recognizing the Dict Form
-
-There is no separate branch container type and no `|` operator. A parallel block is written as a dict right after
-`>>`: one key with the step's name and one `StepList` per branch. `StepList._rshift_dict` checks that form (exactly one
-key, a string name, a list of `StepList`) and calls `make_parallel_step` to create a single `Step` that encapsulates
-the parallel execution:
-
-```python
-class StepList(list[Step]):
-    def _rshift_dict(self, other: dict) -> StepList:
-        if len(other) != 1:
-            raise ValueError("Parallel dict must have exactly one key (the name)")
-        name, value = next(iter(other.items()))
-        if not isinstance(name, str):
-            raise ValueError(f"Parallel dict key must be a string, got {type(name)}")
-        if isinstance(value, list) and all(isinstance(v, StepList) for v in value):
-            return StepList([*self, make_parallel_step(name, value)])
-        raise ValueError(f"Parallel dict value must be list[StepList], got {type(value)}")
-```
-
 ### 4.6 `foreach_parallel` — Internal Design
 
 `foreach_parallel` is built on the same infrastructure as `parallel`, wrapped in `transactional`:
@@ -691,8 +643,6 @@ The same migration adds
 
 | Aspect | Impact | Notes |
 |--------|--------|-------|
-| `StepList` class | Additive | No new public methods; `>>` also accepts a one-key dict of branches (private `_rshift_dict`) |
-| `>>` operator | Extended | Now also accepts `dict[str, list[StepList]]`; existing behavior unchanged |
 | `ProcessStepTable` schema | Additive | Two new nullable columns; existing rows unaffected |
 | `ProcessStepRelationTable` | New | New table; no impact on existing data |
 | `parallel()` / `foreach_parallel()` | New | New functions; no changes to existing workflows |

@@ -138,7 +138,6 @@ These stay in stable code because they are generic branching support or fall und
 | child steps in `enrich_step_details` | `utils/enrich_process.py` |
 | `PARALLEL_BRANCH_QUEUE`, `PARALLEL_BRANCH_WORKFLOW_QUEUE` | `settings.py` |
 | `execute_parallel_branch*` task registration (wiring import) | `services/tasks.py` |
-| `StepList._rshift_dict`'s deferred `make_parallel_step` import (wiring import; serves the `{"Name": [...]}` dict form, which is beta too) | `workflow.py` |
 
 `reconstruct_branch` and `branch_step_name` live in `branching.py` rather than `dsl.py`: they rebuild and name a
 branch from a `BranchSpec`, which is what `branching.py` owns, and `worker.py` needs them without importing the DSL.
