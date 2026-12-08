@@ -681,8 +681,9 @@ materialized in a small companion table, `ai_search_paths`:
 
 The primary key is `(entity_type, path, value_type)`, so there is exactly one row per distinct
 path, typically a few thousand against millions of index rows. The endpoint filters this table
-by `entity_type`, matches an optional `ltree` prefix, and can rank the result by trigram
-similarity to a search term, so it stays fast no matter how many subscriptions exist.
+by `entity_type`, matches an optional `ltree` prefix and, given a search term `q`, keeps the paths
+that contain it (case-insensitive) and ranks them by `word_similarity`, so it stays fast no matter
+how many subscriptions exist.
 
 The response groups the paths by leaf (the field name). `limit` counts leaves, each returned with
 all of its paths, so a field that occurs in many blocks cannot crowd out the other matching fields.
