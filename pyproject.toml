@@ -166,7 +166,7 @@ build-backend = "uv_build"
 
 [tool.tox]
 # Keep in sync with `requires-python`
-env_list = ["py311", "py312", "py313", "py314"]
+env_list = ["py311", "py312", "py313", "py314", "py315"]
 requires = ["tox-uv"]
 
 [tool.tox.env_run_base]
