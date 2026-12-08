@@ -24,6 +24,8 @@ that wants an exact answer turns broadening off with ``allow_fallback=False``.
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from orchestrator.core.search.core.types import EntityType, RetrieverType
@@ -80,8 +82,8 @@ async def _run_broadening_fallback(
 ) -> tuple[SearchResponse, SelectQuery] | None:
     """Climb the broadening ladder, returning the first rung that produced rows (with its query).
 
-    A rung is the exact query with looser filters: the retriever is unchanged and the query
-    embedding of the exact pass is reused, so the query text is embedded once.
+    A rung is the exact query with looser filters: the retriever and the ``entity_ids`` scope are
+    unchanged and the query embedding of the exact pass is reused, so the query text is embedded once.
     """
     for step_filters in _broadening_ladder(exact.filters):
         query = exact.model_copy(update={"filters": step_filters})
@@ -100,12 +102,14 @@ async def execute_search_with_fallback(
     retriever: RetrieverType | None,
     allow_fallback: bool,
     db_session: AsyncSession,
+    entity_ids: list[UUID] | None = None,
 ) -> tuple[SearchResponse, SelectQuery, bool]:
     """Run the exact pass, then broaden the filters progressively when it returns zero rows.
 
     Broadening first relaxes the loose text filters while keeping the high-signal exact
     filters, then drops all filters; the retriever stays as requested and the query embedding
-    of the exact pass is reused. ``allow_fallback=False`` disables broadening. Returns
+    of the exact pass is reused. ``entity_ids`` scopes every pass, broadening included: it is part
+    of the query, so it never widens to other entities. ``allow_fallback=False`` disables broadening. Returns
     ``(response, executed_query, fallback_used)`` where ``executed_query`` is the query that
     produced the returned rows (the broadened one when ``fallback_used``) so the caller can
     persist it for export/pagination.
@@ -114,6 +118,7 @@ async def execute_search_with_fallback(
         entity_type=entity_type,
         query_text=query_text,
         filters=filters,
+        entity_ids=entity_ids,
         limit=limit,
         # A retriever only ranks free text; without any there is nothing for it to override.
         retriever=retriever if query_text else None,

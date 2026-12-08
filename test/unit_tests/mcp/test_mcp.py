@@ -34,6 +34,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any
 from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -53,8 +54,13 @@ from orchestrator.core.exception_handlers import query_validation_handler
 from orchestrator.core.forms import FormPage
 from orchestrator.core.forms.validators import Choice, Label
 from orchestrator.core.mcp.server import AGENT_EXPOSED_TAG
+from orchestrator.core.schemas.mcp_search import AggregateToolRequest
 from orchestrator.core.schemas.mcp_tools import GetWorkflowFormRequest, WorkflowFormPage
+from orchestrator.core.search.core.types import EntityType, SearchMetadata
 from orchestrator.core.search.query.exceptions import InvalidLtreePatternError, PathNotFoundError, QueryValidationError
+from orchestrator.core.search.query.queries import SelectQuery
+from orchestrator.core.search.query.results import SearchResponse
+from orchestrator.core.search.query.state import QueryState
 from pydantic_forms.core import page_schema
 from pydantic_forms.exception_handlers.fastapi import form_error_handler
 from pydantic_forms.exceptions import FormException
@@ -312,6 +318,54 @@ def test_search_without_criteria_rejected_as_422(app_with_agent_routes: FastAPI)
     client = TestClient(app_with_agent_routes)
     response = client.post("/api/agent/search", json={"entity_type": "SUBSCRIPTION"})
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+_ENTITY_IDS = [UUID("7f0e0b5c-2a3e-4b6a-9a59-1c3c6e9e4a01"), UUID("0d9b1d2e-8f4c-4c1a-b2a7-5e6f7a8b9c02")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["search", "aggregate"])
+async def test_search_tools_take_entity_ids(app_with_agent_routes: FastAPI, tool_name: str) -> None:
+    pytest.importorskip("fastmcp")
+    tools = await _tools_by_name(app_with_agent_routes)
+
+    assert "entity_ids" in tools[tool_name].parameters["properties"]
+
+
+def test_search_with_entity_ids_alone_is_scoped_to_them(app_with_agent_routes: FastAPI) -> None:
+    """Ids alone are search criteria, scope the search, and set the default limit to their number."""
+    executed = SelectQuery(entity_type=EntityType.PROCESS, entity_ids=_ENTITY_IDS, limit=len(_ENTITY_IDS))
+    empty = SearchResponse(results=[], metadata=SearchMetadata.empty())
+    with (
+        patch.object(
+            mcp_tools, "execute_search_with_fallback", AsyncMock(return_value=(empty, executed, False))
+        ) as mock_search,
+        patch.object(QueryState, "save", AsyncMock(return_value=uuid4())) as mock_save,
+    ):
+        response = TestClient(app_with_agent_routes).post(
+            "/api/agent/search",
+            json={"entity_type": "PROCESS", "entity_ids": [str(entity_id) for entity_id in _ENTITY_IDS]},
+        )
+
+    assert response.status_code == HTTPStatus.OK
+    assert mock_search.call_args.kwargs["entity_ids"] == _ENTITY_IDS
+    assert mock_search.call_args.kwargs["limit"] == len(_ENTITY_IDS)
+    mock_save.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["count", "aggregate"])
+def test_aggregate_query_carries_entity_ids(operation: str) -> None:
+    """The ids go into the saved query, so a re-run of its query_id stays scoped."""
+    params = AggregateToolRequest.model_validate(
+        {
+            "entity_type": "PROCESS",
+            "operation": operation,
+            "entity_ids": [str(entity_id) for entity_id in _ENTITY_IDS],
+            "aggregations": [{"type": "count", "alias": "n"}],
+        }
+    )
+
+    assert mcp_tools._build_aggregate_query(params).entity_ids == _ENTITY_IDS
 
 
 # --- the form tool: a page as one JSON Schema, a verdict as a result -------------------------------------

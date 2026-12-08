@@ -20,16 +20,17 @@ that it uses the trigram index; see `test.integration_tests.search.performance._
 from collections.abc import Mapping, Sequence
 
 from more_itertools import one
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
-from orchestrator.core.db import db
+from orchestrator.core.db import SubscriptionTable, db
 from orchestrator.core.search.core.types import EntityType, RetrieverType
 from orchestrator.core.search.indexing.indexer import Indexer
 from orchestrator.core.search.query.engine import execute_search
 from orchestrator.core.search.query.queries import SelectQuery
 from orchestrator.core.search.query.results import SearchResult
-from test.benchmarks.search.corpus import CORPUS_ENTITY_CONFIG, Corpus
+from test.benchmarks.search.corpus import Corpus, corpus_entity_config
 from test.benchmarks.search.metrics import CategoryMetrics, Hit, QueryResult, metrics_per_category
 from test.benchmarks.search.perturb import LabelledQuery
 from test.integration_tests.search.performance._plans import (
@@ -53,7 +54,7 @@ BENCHMARK_SETTINGS = {**PLAN_SETTINGS, "pg_trgm.word_similarity_threshold": WORD
 
 
 def load_corpus(corpus: Corpus) -> int:
-    """Replace the search index by `corpus`, indexed by the real `Indexer`.
+    """Index the prepared, committed corpus source roots through the real `Indexer`.
 
     Embeddings are off (``EMBEDDING_API_ENABLED``), so the rows carry none: only the text retrievers are measured.
     Once committed, `settle_index` readies the table for plan reading.
@@ -61,11 +62,19 @@ def load_corpus(corpus: Corpus) -> int:
     Returns:
         The number of index rows written.
     """
-    db.session.execute(text("TRUNCATE ai_search_index"))
-    written = Indexer(CORPUS_ENTITY_CONFIG, dry_run=False, force_index=True).run(corpus.entities)  # type: ignore[arg-type]
+    with Session(db.engine) as reader:
+        entities = list(
+            reader.scalars(
+                select(SubscriptionTable).where(
+                    SubscriptionTable.subscription_id.in_([entity.entity_id for entity in corpus.entities])
+                )
+            )
+        )
+    written = Indexer(corpus_entity_config(corpus), dry_run=False, force_index=True).run(entities)
     # Rebuilt, so the index sizes do not depend on insertion order; see `_plans.seed_index`.
-    for index in (GIST_INDEX, TRIGRAM_INDEX):
-        db.session.execute(text(f"REINDEX INDEX {index}"))
+    with db.engine.begin() as connection:
+        for index in (GIST_INDEX, TRIGRAM_INDEX):
+            connection.execute(text(f"REINDEX INDEX {index}"))
     return written
 
 

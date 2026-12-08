@@ -17,17 +17,17 @@ The baseline is ``baseline/accuracy.md``, so a change shows as a readable diff. 
 ``pytest test/benchmarks/search --inline-snapshot=fix``; see the README.
 """
 
-from contextlib import closing
 from pathlib import Path
 
 import pytest
 from inline_snapshot import external_file
-from sqlalchemy import text
-from sqlalchemy.orm import close_all_sessions, scoped_session, sessionmaker
+from sqlalchemy import select, text
 
 from orchestrator.core.db import db
-from orchestrator.core.db.database import SESSION_ARGUMENTS
+from orchestrator.core.db.models import AiSearchIndex
 from orchestrator.core.search.core.types import RetrieverType
+from orchestrator.core.search.indexing.traverse import BaseTraverser
+from test.benchmarks.search._database import indexed_corpus
 from test.benchmarks.search.corpus import build_corpus
 from test.benchmarks.search.perturb import Category, generate_queries
 from test.benchmarks.search.profiles.network_services import NetworkServicesProfile
@@ -36,11 +36,9 @@ from test.benchmarks.search.rankings import render_rankings
 from test.benchmarks.search.runner import (
     accuracy_by_category,
     apply_benchmark_settings,
-    load_corpus,
     render_accuracy,
     run_queries,
     seq_scans_index_table,
-    settle_index,
     uses_trigram_index,
 )
 from test.benchmarks.search.settings import BASELINE, CORPUS_SIZE, GENERATED_PER_CATEGORY, SEED
@@ -65,24 +63,8 @@ def loaded(corpus, database):
     The per-test transaction of `db_session` would roll the index back after every test. The module's tests only read
     it, and it is emptied again after them.
     """
-    test_database = db.wrapped_database
-    with closing(test_database.engine.connect()) as connection:
-        # Bound to this connection as `db_session` binds the test connection, so the indexer joins its transaction.
-        test_database.session_factory = sessionmaker(bind=connection, **SESSION_ARGUMENTS)
-        test_database.scoped_session = scoped_session(test_database.session_factory, test_database._scopefunc)
-        with connection.begin():
-            # A vacuum or analyze at some moment during the tests would change their plans, so only `settle_index`
-            # does them. Disabled in the load's own transaction, so the rows are never committed with autovacuum on.
-            connection.execute(text("ALTER TABLE ai_search_index SET (autovacuum_enabled = false)"))
-            written = load_corpus(corpus)
-        close_all_sessions()
-    with test_database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-        settle_index(connection)
-    yield written
-    # TRUNCATE fires no row triggers, so the paths the trigger derived from the index are emptied too.
-    with test_database.engine.begin() as connection:
-        connection.execute(text("TRUNCATE ai_search_index, ai_search_paths"))
-        connection.execute(text("ALTER TABLE ai_search_index RESET (autovacuum_enabled)"))
+    with indexed_corpus(corpus) as written:
+        yield written
 
 
 @pytest.fixture
@@ -109,7 +91,13 @@ def test_every_category_has_queries(queries):
 
 
 def test_corpus_is_indexed_through_the_real_indexer(loaded, corpus):
-    assert loaded > len(corpus.entities)
+    expected = sum(sum(1 for _ in BaseTraverser.traverse(entity.model, "subscription")) for entity in corpus.entities)
+    assert loaded == expected
+    with db.engine.connect() as reader:
+        assert reader.scalar(text("SELECT count(*) FROM ai_search_index")) == expected
+        assert set(reader.scalars(select(AiSearchIndex.entity_id).distinct())) == {
+            entity.entity_id for entity in corpus.entities
+        }
 
 
 def test_accuracy_is_unchanged(query_results, corpus):

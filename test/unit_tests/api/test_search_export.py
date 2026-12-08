@@ -21,6 +21,7 @@ from http import HTTPStatus
 from types import SimpleNamespace
 from typing import AsyncIterator
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -33,7 +34,7 @@ from orchestrator.core.exception_handlers import query_validation_handler
 from orchestrator.core.search.core.types import EntityType, SearchMetadata
 from orchestrator.core.search.query.exceptions import InvalidOrderByElementError, QueryValidationError
 from orchestrator.core.search.query.page import SearchPage
-from orchestrator.core.search.query.queries import BaseQuery, ExportQuery
+from orchestrator.core.search.query.queries import BaseQuery, ExportQuery, SelectQuery
 from orchestrator.core.search.query.results import SearchResponse, SearchResult
 from test.unit_tests.search.fixtures.helpers import SIMPLE_SUBSCRIPTION_FILTER
 
@@ -191,7 +192,7 @@ def test_export_engine_error_is_not_handled(
 
 def test_saved_query_export_is_a_csv_file(test_client: TestClient) -> None:
     saved = SimpleNamespace(
-        query=SimpleNamespace(entity_type=EntityType.SUBSCRIPTION, filters=None, query_text="port"),
+        query=SimpleNamespace(entity_type=EntityType.SUBSCRIPTION, filters=None, entity_ids=None, query_text="port"),
         query_embedding=None,
     )
     records = [
@@ -215,3 +216,20 @@ def test_saved_query_export_is_a_csv_file(test_client: TestClient) -> None:
         '"s-1";"Port 1";"true";"";""',
         '"s-2";"Port ""2"" second line";"false";"";"LP"',
     ]
+
+
+def test_saved_query_export_keeps_the_entity_ids_scope(test_client: TestClient) -> None:
+    entity_ids = [UUID("7f0e0b5c-2a3e-4b6a-9a59-1c3c6e9e4a01")]
+    saved = SimpleNamespace(
+        query=SelectQuery(entity_type=EntityType.PROCESS, entity_ids=entity_ids), query_embedding=None
+    )
+    with (
+        patch(LOAD_QUERY_PATH, new=AsyncMock(return_value=saved)),
+        patch(EXPORT_PATH, new=AsyncMock(return_value=[])) as mock_export,
+    ):
+        response = test_client.get("/api/search/queries/2b1c9a52-6d0f-4c3e-9a57-0d2f8f3f7c11/export")
+
+    assert response.status_code == HTTPStatus.OK
+    export_query = mock_export.call_args.args[0]
+    assert isinstance(export_query, ExportQuery)
+    assert export_query.entity_ids == entity_ids

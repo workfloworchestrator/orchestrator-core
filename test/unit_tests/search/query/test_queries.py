@@ -14,6 +14,7 @@
 """Tests for orchestrator.core.search.query.queries -- query construction, validation, aggregation builders, and discriminated union routing."""
 
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -36,8 +37,10 @@ from orchestrator.core.search.query.queries import (
     CountQuery,
     ExportQuery,
     Query,
+    QueryAdapter,
     SelectQuery,
 )
+from orchestrator.core.utils.json import json_dumps, json_loads
 
 pytestmark = pytest.mark.search
 
@@ -573,3 +576,23 @@ def test_temporal_grouping_to_expression_select_col_labeled():
     pivot_cols.subscription_start_date = MagicMock()
     select_col, _, col_name = tg.to_expression(pivot_cols)
     assert select_col.key == col_name
+
+
+_SCOPE = [UUID("7f0e0b5c-2a3e-4b6a-9a59-1c3c6e9e4a01")]
+
+
+@pytest.mark.parametrize("query_cls", [SelectQuery, ExportQuery, CountQuery])
+def test_unscoped_query_saves_no_entity_ids(query_cls: type[BaseQuery]) -> None:
+    """Without a scope the saved parameters are the same as before the field existed, so older code can load them."""
+    assert "entity_ids" not in query_cls(entity_type=EntityType.PROCESS).model_dump()
+
+
+@pytest.mark.parametrize("query_cls", [SelectQuery, ExportQuery, CountQuery])
+def test_entity_ids_round_trip_through_the_saved_parameters(query_cls: type[BaseQuery]) -> None:
+    """The scope survives the JSONB round trip of a saved query, so a re-run or export by query_id keeps it."""
+    query = query_cls(entity_type=EntityType.PROCESS, entity_ids=_SCOPE)
+
+    loaded = QueryAdapter.validate_python(json_loads(json_dumps(query.model_dump())))
+
+    assert type(loaded) is query_cls
+    assert loaded.entity_ids == _SCOPE

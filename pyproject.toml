@@ -41,9 +41,9 @@ dependencies = [
     "anyio>=3.7.0",
     "apscheduler>=3.11.0,<4",
     "click==8.*",
-    "deepmerge==4.0.0",
+    "deepmerge==4.0.1",
     "deprecated>=1.2.18",
-    "fastapi~=0.162.0",
+    "fastapi~=0.165.0",
     "fastapi-etag==0.4.0",
     "httpx>=0.28.0,<1.0",
     "itsdangerous>=2.2.0",
@@ -70,7 +70,7 @@ dependencies = [
     "structlog>=25.4.0",
     "tabulate==0.10.0",
     "typer==0.29.3",
-    "uvicorn[standard]~=0.53.0",
+    "uvicorn[standard]~=0.55.0",
     "litellm>=1.100.4; python_version < '3.15'",  # GHSA-7hp6-4w63-5g45 is fixed in 1.100.4
     "litellm>=1.109.0; python_version >= '3.15'",  # first litellm release supporting Python 3.15
     "celery-types>=0.26.0",

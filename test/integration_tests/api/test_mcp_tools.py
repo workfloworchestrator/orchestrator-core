@@ -11,10 +11,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
+import io
 from http import HTTPStatus
 from unittest import mock
 from uuid import uuid4
 
+import pytest
+from sqlalchemy_utils import Ltree
+
+from orchestrator.core.db import db
+from orchestrator.core.db.models import AiSearchIndex
+from orchestrator.core.search.core.types import EntityType, FieldType
 from orchestrator.core.utils.errors import DBInternalError
 
 
@@ -67,3 +75,97 @@ def test_resolve_entity_gives_a_unique_subscription_with_its_header(product_type
     header = body["subscription"]
     assert (header["subscription_id"], header["description"]) == (subscription_id, "a resolved subscription")
     assert {"status", "insync", "product", "customer_id", "start_date", "end_date", "note"} <= header.keys()
+
+
+# --- search and aggregate scoped to entity_ids ----------------------------------------------------------------------
+# Filter-only searches (structured retriever) over hand-written index rows, so no embeddings are needed.
+
+HIT_FILTER = {
+    "op": "AND",
+    "children": [{"path": "subscription.marker", "condition": {"op": "eq", "value": "hit"}, "value_kind": "string"}],
+}
+
+
+def _index_row(entity_id, value):
+    return AiSearchIndex(
+        entity_type=EntityType.SUBSCRIPTION,
+        entity_id=entity_id,
+        entity_title=f"title {entity_id}",
+        path=Ltree("subscription.marker"),
+        value=value,
+        value_type=FieldType.STRING,
+        content_hash=uuid4().hex,
+    )
+
+
+@pytest.fixture
+def indexed_subscriptions(product_type_1_subscriptions_factory):
+    """Three subscriptions indexed as hits plus one as a miss, which HIT_FILTER excludes; each group sorted by id."""
+    *hits, miss = sorted(product_type_1_subscriptions_factory(4))
+    db.session.add_all([_index_row(sub_id, "hit") for sub_id in hits] + [_index_row(miss, "miss")])
+    db.session.commit()
+    return hits, miss
+
+
+def _search(test_client, **params):
+    response = test_client.post("/api/agent/search", json={"entity_type": "SUBSCRIPTION", **params})
+    assert response.status_code == HTTPStatus.OK, response.text
+    return response.json()
+
+
+def test_search_entity_ids_alone_return_those_entities(test_client, indexed_subscriptions):
+    hits, miss = indexed_subscriptions
+    wanted = [miss, hits[0]]  # not in id order, the results are
+
+    body = _search(test_client, entity_ids=wanted)
+
+    assert [r["entity_id"] for r in body["results"]] == sorted(wanted)
+    assert body["has_more"] is False
+    assert body["fallback_used"] is False
+
+
+def test_search_entity_ids_with_filters_keep_the_matching_ones(test_client, indexed_subscriptions):
+    hits, miss = indexed_subscriptions
+
+    body = _search(test_client, entity_ids=[hits[0], hits[1], miss], filters=HIT_FILTER)
+
+    assert sorted(r["entity_id"] for r in body["results"]) == sorted(hits[:2])
+
+
+def test_search_entity_ids_default_limit_returns_every_id(test_client, indexed_subscriptions):
+    hits, miss = indexed_subscriptions
+
+    body = _search(test_client, entity_ids=[*hits, miss])
+
+    assert body["returned"] == 4
+    assert body["has_more"] is False
+
+
+def test_search_entity_ids_export_keeps_the_scope(test_client, indexed_subscriptions):
+    hits, _miss = indexed_subscriptions
+    body = _search(test_client, entity_ids=hits[:2], filters=HIT_FILTER)
+
+    export = test_client.post("/api/agent/export_query", json={"query_id": body["query_id"]})
+    assert export.status_code == HTTPStatus.OK
+    csv_response = test_client.get(export.json()["download_path"])
+
+    assert csv_response.status_code == HTTPStatus.OK
+    rows = list(csv.DictReader(io.StringIO(csv_response.text), delimiter=";"))
+    assert sorted(row["subscription_id"] for row in rows) == sorted(hits[:2])
+
+
+def test_aggregate_count_is_limited_to_entity_ids(test_client, indexed_subscriptions):
+    hits, miss = indexed_subscriptions
+
+    response = test_client.post(
+        "/api/agent/aggregate",
+        json={
+            "entity_type": "SUBSCRIPTION",
+            "operation": "count",
+            "entity_ids": [hits[0], miss],
+            "filters": HIT_FILTER,
+        },
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert response.json()["results"][0]["aggregations"] == {"total_count": 1}
