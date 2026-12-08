@@ -102,10 +102,10 @@ def _run_branch(
     initial_state: State,
     *,
     process_id: UUID | None = None,
-    parent_step_id: UUID | None = None,
+    fork_step_id: UUID | None = None,
     branch_index: int = 0,
     current_user: str = "",
-    state_seed: State | None = None,
+    seed_state: State | None = None,
 ) -> Process:
     """Execute a single parallel branch in its own database scope.
 
@@ -113,19 +113,19 @@ def _run_branch(
         branch: The step list to execute.
         initial_state: The base state to deep-copy for this branch.
         process_id: Process ID for DB logging (None = no DB logging).
-        parent_step_id: Fork step ID to link child steps to.
+        fork_step_id: Fork step ID to link child steps to.
         branch_index: Index of this branch (0-based).
         current_user: User who started the workflow.
-        state_seed: Optional per-branch state overrides (used by map_parallel).
+        seed_state: Optional per-branch state overrides (used by map_parallel).
     """
     with db.database_scope():
         branch_state = deepcopy(initial_state)
-        if state_seed is not None:
-            branch_state.update(state_seed)
+        if seed_state is not None:
+            branch_state.update(seed_state)
 
         branch_logstep: StepLogFuncInternal = (
-            make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=state_seed)
-            if process_id is not None and parent_step_id is not None
+            make_branch_dblogstep(process_id, fork_step_id, branch_index, current_user, seed_state=seed_state)
+            if process_id is not None and fork_step_id is not None
             else lambda step_, p: p  # noqa: E731
         )
 
@@ -146,7 +146,7 @@ def _run_pending_branches(
     initial_state: State,
     pending: list[int],
     *,
-    name: str,
+    parallel_group_name: str,
     process_id: UUID | None,
     fork_step_id: UUID | None,
     current_user: str,
@@ -170,10 +170,10 @@ def _run_pending_branches(
                 _branch_step_list(branches, idx),
                 initial_state,
                 process_id=process_id,
-                parent_step_id=fork_step_id,
+                fork_step_id=fork_step_id,
                 branch_index=idx,
                 current_user=current_user,
-                state_seed=seeds[idx] if seeds else None,
+                seed_state=seeds[idx] if seeds else None,
             ): idx
             for idx in pending
         }
@@ -182,15 +182,20 @@ def _run_pending_branches(
             try:
                 results[idx] = future.result()
             except Exception as e:
-                logger.error("Parallel branch exception", branch_idx=idx, parallel_group=name)
+                logger.error(
+                    "Threadpool branch execution failed",
+                    branch_index=idx,
+                    parallel_group=parallel_group_name,
+                    error=str(e),
+                )
                 results[idx] = Failed(error_state_to_dict(e))
     return results
 
 
-def run_threadpool_branches(
+def run_branches(
     branches: list[StepList],
     initial_state: State,
-    name: str,
+    parallel_group_name: str,
     process_id: UUID | None,
     fork_step_id: UUID | None,
     current_user: str,
@@ -203,7 +208,7 @@ def run_threadpool_branches(
     Args:
         branches: The step lists of the branching step: one per branch, or the one template every branch runs.
         initial_state: The state each branch starts from.
-        name: Group name of the branching step.
+        parallel_group_name: Group name of the branching step.
         process_id: Process ID for DB logging (None = no DB logging).
         fork_step_id: Fork step ID to link child steps to (None = no fork step).
         current_user: User who started the workflow.
@@ -218,7 +223,7 @@ def run_threadpool_branches(
         branches,
         initial_state,
         pending,
-        name=name,
+        parallel_group_name=parallel_group_name,
         process_id=process_id,
         fork_step_id=fork_step_id,
         current_user=current_user,

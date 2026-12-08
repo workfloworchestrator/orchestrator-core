@@ -119,8 +119,8 @@ orchestrator/core/beta/
     │                    collect_branch_results, pending_branch_indices, worst_status,
     │                    reconstruct_branch, branch_step_name                               → execution/branching/
     ├── engine.py        exec_parallel_branches (executor selection)                       → execution/parallel/
-    ├── threadpool.py    _run_branch, run_threadpool_branches                              → execution/parallel/
-    └── worker.py        dispatch_worker_branches, run_worker_branch, _resolve_fork_step, _resume,
+    ├── threadpool.py    _run_branch, run_branches                              → execution/parallel/
+    └── worker.py        dispatch_branches, run_branch, _resolve_fork_step, _resume,
                          _resolve_branch_from_db,
                          _atomic_increment_completed (from services/parallel.py)           → execution/parallel/
 ```

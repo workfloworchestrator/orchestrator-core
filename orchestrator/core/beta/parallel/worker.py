@@ -57,7 +57,7 @@ def _atomic_increment_completed(fork_step_id: UUID) -> tuple[int, int | None]:
     """Atomically increment branches_completed and return (new_count, branch_count).
 
     Uses UPDATE...RETURNING for atomic last-finisher detection, avoiding an extra SELECT. Does not commit: the row
-    lock taken by the UPDATE is held until :func:`run_worker_branch` commits, so the last finisher can update the fork
+    lock taken by the UPDATE is held until :func:`run_branch` commits, so the last finisher can update the fork
     row in the same transaction.
     """
     stmt = (
@@ -108,14 +108,14 @@ def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: 
     return parallel_group_name, reconstruct_branch(parallel_step, branch_index), wf
 
 
-def run_worker_branch(
+def run_branch(
     *,
     process_id: UUID,
     branch_index: int,
     fork_step_id: UUID,
-    initial_state: dict,
-    user: str,
-    seed_state: dict | None = None,
+    initial_state: State,
+    current_user: str,
+    seed_state: State | None = None,
 ) -> None:
     """Execute a single parallel branch in a distributed worker.
 
@@ -139,16 +139,21 @@ def run_worker_branch(
         workflow=wf,
         state=Success(initial_state),
         log=wf.steps,
-        current_user=user,
+        current_user=current_user,
     )
     process_stat_var.set(pstat)
 
     branch_state = deepcopy(initial_state)
-    dblogstep = make_branch_dblogstep(process_id, fork_step_id, branch_index, user, seed_state=seed_state)
+    dblogstep = make_branch_dblogstep(process_id, fork_step_id, branch_index, current_user, seed_state=seed_state)
     try:
         _exec_steps(branch, Success(branch_state), dblogstep)
     except Exception as e:
-        logger.error("Celery branch execution failed", branch_index=branch_index, error=str(e))
+        logger.error(
+            "Worker branch execution failed",
+            branch_index=branch_index,
+            parallel_group=parallel_group_name,
+            error=str(e),
+        )
 
     with transactional(db, logger):
         completed, total = _atomic_increment_completed(fork_step_id)
@@ -167,13 +172,13 @@ def run_worker_branch(
 
     # The commit above is the hand-off point, so the process is only resumed after it.
     if is_last_branch:
-        _resume(process_id, user)
+        _resume(process_id, current_user)
 
 
 def _resolve_fork_step(
     *,
     fork_step_id: UUID,
-    initial_state: dict,
+    initial_state: State,
 ) -> None:
     """Called by the last-finishing branch to resolve the parallel block in the DB.
 
@@ -214,7 +219,7 @@ def _resume(process_id: UUID, user: str) -> None:
     resume_func(process, user=user)
 
 
-def dispatch_worker_branches(
+def dispatch_branches(
     initial_state: State,
     process_id: UUID,
     current_user: str,

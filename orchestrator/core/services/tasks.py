@@ -20,7 +20,7 @@ from celery.app.control import Inspect
 from celery.utils.log import get_task_logger
 from kombu.serialization import registry  # type: ignore[attr-defined]  # runtime-only, absent from celery-types stub
 
-from orchestrator.core.beta.parallel.worker import run_worker_branch
+from orchestrator.core.beta.parallel import worker
 from orchestrator.core.db import db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.schemas.engine_settings import WorkerStatus
@@ -143,12 +143,12 @@ def initialise_celery(celery: Celery) -> None:  # noqa: C901
             branch_index=branch_index,
         )
         try:
-            run_worker_branch(
+            worker.run_branch(
                 process_id=process_id,
                 branch_index=branch_index,
                 fork_step_id=fork_step_id,
                 initial_state=initial_state,
-                user=user,
+                current_user=user,
                 seed_state=seed_state,
             )
         except Exception as exc:

@@ -252,9 +252,9 @@ def exec_parallel_branches(branching, initial_state, max_concurrency=None, seeds
 
     match app_settings.EXECUTOR:
         case ExecutorType.WORKER if process_id is not None and fork_step_id is not None:
-            return dispatch_worker_branches(initial_state, process_id, ..., n_branches, seeds=seeds)
+            return worker.dispatch_branches(initial_state, process_id, ..., n_branches, seeds=seeds)
         case _:
-            return run_threadpool_branches(branches, initial_state, branching.name, ...)
+            return threadpool.run_branches(branches, initial_state, branching.name, ...)
 ```
 
 Both paths share the same setup:
@@ -286,7 +286,8 @@ def make_parallel_step(name, branches, ...):
 Each branch runs in its own thread with its own database session (via `database_scope()`). Branch steps are logged individually to the DB.
 
 ```python
-def run_threadpool_branches(branches, initial_state, name, process_id,
+# threadpool.py
+def run_branches(branches, initial_state, name, process_id,
                              fork_step_id, current_user, max_concurrency=None, seeds=None):
     n_branches = len(seeds) if seeds else len(branches)
     pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
@@ -433,7 +434,8 @@ The `Database` class uses `ContextVar`-scoped sessions. Each branch thread calls
 When `EXECUTOR == ExecutorType.WORKER`, parallel branches are submitted as Celery tasks. Each branch steplist runs to completion on a Celery worker. The parent workflow suspends until all branches finish.
 
 ```python
-def dispatch_worker_branches(initial_state, process_id, current_user,
+# worker.py
+def dispatch_branches(initial_state, process_id, current_user,
                                fork_step_id, is_task, n_branches, seeds=None):
     task_name = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     trigger_task = get_celery_task(task_name)

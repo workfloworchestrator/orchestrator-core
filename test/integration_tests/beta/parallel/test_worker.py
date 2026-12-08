@@ -302,7 +302,7 @@ def test_map_parallel_worker_dispatches_all_branches(setup_test_celery) -> None:
     def fe_worker_wf():
         return init >> seed_fe_items_worker >> map_parallel("fe worker group", "items", begin >> track_fe_item) >> done
 
-    from orchestrator.core.beta.parallel.worker import run_worker_branch as _original_run_worker_branch
+    from orchestrator.core.beta.parallel.worker import run_branch as _original_run_worker_branch
 
     resume_log: list[object] = []
 
@@ -313,7 +313,7 @@ def test_map_parallel_worker_dispatches_all_branches(setup_test_celery) -> None:
     noop_execution_context = {"start": lambda *a, **kw: None, "resume": _noop_resume, "validate": lambda *a, **kw: None}
 
     def _scoped_run_worker_branch(**kwargs):
-        """Wrap run_worker_branch in database_scope to match production Celery worker isolation.
+        """Wrap run_branch in database_scope to match production Celery worker isolation.
 
         In production, each Celery worker task runs with its own DB connection. In tests with
         task_always_eager=True, all tasks share the test connection. The database_scope() ensures
@@ -325,7 +325,7 @@ def test_map_parallel_worker_dispatches_all_branches(setup_test_celery) -> None:
 
     with (
         patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-        patch("orchestrator.core.beta.parallel.worker.run_worker_branch", _scoped_run_worker_branch),
+        patch("orchestrator.core.beta.parallel.worker.run_branch", _scoped_run_worker_branch),
         # Stub only the resume dispatch so the fork lookup and the join's DB logic are tested.
         patch("orchestrator.core.services.processes.get_execution_context", return_value=noop_execution_context),
     ):
@@ -559,7 +559,7 @@ def test_worker_resume_after_parallel_executes_remaining_steps(setup_test_celery
             >> done
         )
 
-    from orchestrator.core.beta.parallel.worker import run_worker_branch as _original_run_worker_branch
+    from orchestrator.core.beta.parallel.worker import run_branch as _original_run_worker_branch
 
     resume_log: list[object] = []
 
@@ -582,7 +582,7 @@ def test_worker_resume_after_parallel_executes_remaining_steps(setup_test_celery
     try:
         with (
             patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-            patch("orchestrator.core.beta.parallel.worker.run_worker_branch", _scoped_run_worker_branch),
+            patch("orchestrator.core.beta.parallel.worker.run_branch", _scoped_run_worker_branch),
             patch("orchestrator.core.services.processes.get_execution_context", return_value=noop_execution_context),
         ):
             # First run: start the workflow — it will suspend at the parallel step (Waiting)
@@ -654,7 +654,7 @@ def test_join_writes_no_duplicate_main_row(setup_test_celery) -> None:  # noqa: 
 
     Previously safe_logstep wrote a Waiting row alongside the fork in WORKER mode, and
     ``_update_main_parallel_step`` was responsible for syncing them. With the unified
-    design ``dispatch_worker_branches`` sets ``__replace_last_state`` so safe_logstep
+    design ``dispatch_branches`` sets ``__replace_last_state`` so safe_logstep
     overwrites the fork in-place, and ``_resolve_fork_step`` resolves the same row.
     """
 
@@ -671,7 +671,7 @@ def test_join_writes_no_duplicate_main_row(setup_test_celery) -> None:  # noqa: 
     def join_update_wf():
         return init >> parallel("join group", begin >> join_branch_a, begin >> join_branch_b) >> done
 
-    from orchestrator.core.beta.parallel.worker import run_worker_branch as _original_run_worker_branch
+    from orchestrator.core.beta.parallel.worker import run_branch as _original_run_worker_branch
 
     resume_log: list[object] = []
 
@@ -686,7 +686,7 @@ def test_join_writes_no_duplicate_main_row(setup_test_celery) -> None:  # noqa: 
 
     with (
         patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-        patch("orchestrator.core.beta.parallel.worker.run_worker_branch", _scoped_run_worker_branch),
+        patch("orchestrator.core.beta.parallel.worker.run_branch", _scoped_run_worker_branch),
         patch("orchestrator.core.services.processes.get_execution_context", return_value=noop_execution_context),
     ):
         with WorkflowInstanceForTests(join_update_wf, "join_update_wf"):
@@ -757,15 +757,15 @@ def test_load_process_excludes_fork_and_branch_steps() -> None:
 
 
 def _run_worker_branch_inline(**kwargs) -> None:
-    """Run a dispatched branch inline via run_worker_branch instead of through Celery.
+    """Run a dispatched branch inline via run_branch instead of through Celery.
 
     Each branch gets its own database session, matching production worker isolation. The resume dispatch is stubbed
     by the caller, so only the branch lookup and the join are exercised.
     """
-    from orchestrator.core.beta.parallel.worker import run_worker_branch
+    from orchestrator.core.beta.parallel.worker import run_branch
 
     with db.database_scope():
-        run_worker_branch(**kwargs)
+        run_branch(**kwargs)
 
 
 class _WorkerRun(NamedTuple):
@@ -785,7 +785,7 @@ def _run_on_worker(workflow_key: str) -> _WorkerRun:
 
     with (
         patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-        patch("orchestrator.core.beta.parallel.worker.run_worker_branch", _run_worker_branch_inline),
+        patch("orchestrator.core.beta.parallel.worker.run_branch", _run_worker_branch_inline),
         patch(
             "orchestrator.core.services.processes.get_execution_context",
             return_value={"start": lambda *a, **kw: None, "resume": _noop_resume, "validate": lambda *a, **kw: None},

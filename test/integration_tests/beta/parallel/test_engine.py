@@ -41,7 +41,7 @@ from orchestrator.core.beta.parallel import (
 from orchestrator.core.beta.parallel.branching import (
     branch_step_name,
 )
-from orchestrator.core.beta.parallel.worker import run_worker_branch
+from orchestrator.core.beta.parallel.worker import run_branch
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.database import SESSION_ARGUMENTS, BaseModel, SearchQuery
@@ -1114,9 +1114,9 @@ def test_last_step_of_a_branch_decides_the_branch_result():
         assert fork_step.status == StepStatus.FAILED
 
 
-# --- Test: the transaction around the join in run_worker_branch ---
+# --- Test: the transaction around the join in run_branch ---
 #
-# The worker path runs each branch through ``run_worker_branch``. The increment of ``branches_completed`` and, for the
+# The worker path runs each branch through ``run_branch``. The increment of ``branches_completed`` and, for the
 # last finisher, the fork update form one transaction that is committed before the RESUME executor is called. The
 # resume dispatch is stubbed, so these tests cover only the DB work of the worker.
 
@@ -1124,7 +1124,7 @@ def test_last_step_of_a_branch_decides_the_branch_result():
 def _make_fork_step(process_id, name: str, branch_count: int, state: dict) -> ProcessStepTable:
     """Insert a fork step that is waiting for ``branch_count`` branches, like ``create_fork_step`` does.
 
-    Branches are not dispatched: each test runs a branch with ``run_worker_branch`` itself.
+    Branches are not dispatched: each test runs a branch with ``run_branch`` itself.
     """
     fork_step = ProcessStepTable(
         process_id=process_id,
@@ -1174,7 +1174,7 @@ class _ResumeCalls:
 
     def __getitem__(self, executor_function: ExecutorFunction) -> Callable:
         if executor_function is not ExecutorFunction.RESUME:
-            raise AssertionError(f"run_worker_branch must only call the RESUME executor, not {executor_function}")
+            raise AssertionError(f"run_branch must only call the RESUME executor, not {executor_function}")
         return self.resume
 
 
@@ -1182,7 +1182,7 @@ class _ResumeCalls:
 def _worker_branch_environment(
     workflow_key: str, join_group: str = "Worker join group", wf=None
 ) -> Iterator[_ResumeCalls]:
-    """Register a workflow with a two-branch parallel step and stub the resume dispatch of ``run_worker_branch``.
+    """Register a workflow with a two-branch parallel step and stub the resume dispatch of ``run_branch``.
 
     Args:
         workflow_key: Name to register the workflow under.
@@ -1220,12 +1220,12 @@ def test_run_worker_branch_non_last_branch_increments_without_resuming():
         _make_branch_result(fork_step, branch_index=0, status=StepStatus.SUCCESS)
 
         # when
-        run_worker_branch(
+        run_branch(
             process_id=pstat.process_id,
             branch_index=0,
             fork_step_id=fork_step.step_id,
             initial_state=initial_state,
-            user=SYSTEM_USER,
+            current_user=SYSTEM_USER,
         )
 
         # then
@@ -1269,12 +1269,12 @@ def test_run_worker_branch_last_finisher_resolves_fork_and_resumes_once(branch_s
 
         # when
         # Branch 1 is the last finisher and succeeds.
-        run_worker_branch(
+        run_branch(
             process_id=pstat.process_id,
             branch_index=1,
             fork_step_id=fork_step.step_id,
             initial_state=initial_state,
-            user=SYSTEM_USER,
+            current_user=SYSTEM_USER,
         )
 
         # then
@@ -1288,7 +1288,7 @@ def test_run_worker_branch_last_finisher_resolves_fork_and_resumes_once(branch_s
 def test_run_worker_branch_runs_a_nested_parallel_step_under_its_process():
     """A parallel step nested in a worker branch runs, and creates its own fork row under the same process.
 
-    ``run_worker_branch`` installs ``process_stat_var`` before the branch runs. A nested parallel step reads
+    ``run_branch`` installs ``process_stat_var`` before the branch runs. A nested parallel step reads
     ``process_id``, ``current_user`` and ``workflow.name`` from it to create the nested fork row and dispatch its
     branches. Without it, ``exec_parallel_branches`` gets ``process_id = None``, writes no fork row and runs the
     nested branches without database logging.
@@ -1317,12 +1317,12 @@ def test_run_worker_branch_runs_a_nested_parallel_step_under_its_process():
         outer_fork = _make_fork_step(pstat.process_id, "Outer", branch_count=2, state=initial_state)
 
         # when
-        run_worker_branch(
+        run_branch(
             process_id=pstat.process_id,
             branch_index=0,
             fork_step_id=outer_fork.step_id,
             initial_state=initial_state,
-            user=TEST_USER,
+            current_user=TEST_USER,
         )
 
         # then
@@ -1377,12 +1377,12 @@ def test_run_worker_branch_failing_resume_leaves_fork_resolved():
 
             # when
             with pytest.raises(ValueError, match="Process has incorrect status to resume: created"):
-                run_worker_branch(
+                run_branch(
                     process_id=pstat.process_id,
                     branch_index=0,
                     fork_step_id=fork_step.step_id,
                     initial_state=initial_state,
-                    user=SYSTEM_USER,
+                    current_user=SYSTEM_USER,
                 )
 
         # then
@@ -1408,12 +1408,12 @@ def test_run_worker_branch_with_unknown_fork_step_raises():
 
         # when
         with pytest.raises(ValueError, match=f"Fork step {fork_step_id} not found"):
-            run_worker_branch(
+            run_branch(
                 process_id=pstat.process_id,
                 branch_index=0,
                 fork_step_id=fork_step_id,
                 initial_state=initial_state,
-                user=SYSTEM_USER,
+                current_user=SYSTEM_USER,
             )
 
     # then
@@ -1438,9 +1438,9 @@ def test_worker_crash_before_the_join_leaves_the_process_stuck_in_waiting():
 
         runwf → _exec_steps → _exec_step → process.execute_step
               → (the parallel step's func) → exec_parallel_branches
-              → create_fork_step, then dispatch_worker_branches → get_celery_task
+              → create_fork_step, then dispatch_branches → get_celery_task
 
-    ``dispatch_worker_branches`` imports ``get_celery_task`` inside the function, at call time, so patching it on
+    ``dispatch_branches`` imports ``get_celery_task`` inside the function, at call time, so patching it on
     ``orchestrator.core.services.tasks`` is seen here; a module-level import would have bound the real one already and
     would need Celery to be initialised.
     """
