@@ -507,10 +507,10 @@ async def _subscription_details(session: AsyncSession, subscription_id: UUID) ->
 async def search_endpoint(
     params: SearchToolRequest, session: AsyncSession = Depends(get_async_session)
 ) -> SearchToolResponse:
-    """Find and rank entities (subscriptions, products, workflows, processes).
+    """Find and rank entities of any searchable type (subscriptions, processes, products, workflows, ...).
 
-    Pass ``query_text`` for semantic/fuzzy ranking and/or structured ``filters``; at least one is
-    required, a call without criteria is rejected, use the ``list_*`` tools (e.g.
+    Pass ``query_text`` for semantic/fuzzy ranking, structured ``filters`` and/or ``entity_ids``; at
+    least one is required, a call without criteria is rejected, use the ``list_*`` tools (e.g.
     ``list_subscriptions``) to enumerate entities instead. To filter: first call
     discover_filter_paths for the fields you need, check operators with get_valid_operators, then build
     the filter_tree from ONLY those exact paths. If a filtered search returns nothing, it automatically
@@ -530,8 +530,14 @@ async def search_endpoint(
       identifier the user gave; but if no discovered field clearly matches an opaque identifier, do NOT
       invent a filter — ``query_text`` already ranks on the full request.
 
-    Returns a ``query_id`` that export_query can turn into a CSV download. For counts or statistics use
-    ``aggregate`` instead.
+    Several known entities at once: pass their ids as ``entity_ids`` (at most 100, all of ``entity_type``),
+    alone to get those entities, or with filters/``query_text`` to keep only those that match (e.g.
+    "which of these failed"). The search never leaves that scope, broadening included. The results are not
+    in the order of ``entity_ids``; map them back by ``entity_id``. Ids missing from the results do not
+    match, or are not in the search index yet.
+
+    Returns a ``query_id`` that export_query can turn into a CSV download; it keeps the ``entity_ids``
+    scope. For counts or statistics use ``aggregate`` instead.
     """
     if params.filters is not None:
         await validate_filter_tree(params.filters, params.entity_type, session)
@@ -545,6 +551,7 @@ async def search_endpoint(
             retriever=params.retriever,
             allow_fallback=params.allow_fallback,
             db_session=session,
+            entity_ids=params.entity_ids,
         )
     except (ValidationError, ValueError) as exc:
         raise_status(HTTPStatus.UNPROCESSABLE_ENTITY, str(exc))
@@ -582,6 +589,7 @@ def _build_aggregate_query(params: AggregateToolRequest) -> CountQuery | Aggrega
             return AggregateQuery(
                 entity_type=params.entity_type,
                 filters=params.filters,
+                entity_ids=params.entity_ids,
                 aggregations=params.aggregations or [],
                 group_by=params.group_by,
                 temporal_group_by=params.temporal_group_by,
@@ -591,6 +599,7 @@ def _build_aggregate_query(params: AggregateToolRequest) -> CountQuery | Aggrega
         return CountQuery(
             entity_type=params.entity_type,
             filters=params.filters,
+            entity_ids=params.entity_ids,
             group_by=params.group_by,
             temporal_group_by=params.temporal_group_by,
             cumulative=params.cumulative,
@@ -618,7 +627,7 @@ async def aggregate_endpoint(
     operation='count' counts rows (optionally grouped by ``group_by`` / ``temporal_group_by``);
     operation='aggregate' computes ``aggregations`` over the matching rows. To filter, first discover
     field paths with discover_filter_paths and check operators with get_valid_operators (same filter
-    guidance as search).
+    guidance as search). ``entity_ids`` limits the rows to those entities, e.g. the ones on the user's page.
 
     A comparison or breakdown ("X vs Y", "per status", "by product", "across regions") is a SINGLE
     ``group_by`` on that field — one call that returns one bucket per value. Do NOT issue separate

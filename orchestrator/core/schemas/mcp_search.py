@@ -54,9 +54,16 @@ def _decode_json_text(value: Any) -> Any:
 
 JsonText = BeforeValidator(_decode_json_text)
 
+# At most one page of results, so the default limit (the number of ids) is always a valid limit.
+MAX_ENTITY_IDS = BaseQuery.MAX_LIMIT
+
+ENTITY_TYPE_DESCRIPTION = (
+    "SUBSCRIPTION, PRODUCT, PRODUCT_BLOCK, RESOURCE_TYPE, WORKFLOW (workflows and tasks), PROCESS or SCHEDULE."
+)
+
 
 class SearchToolRequest(OrchestratorBaseModel):
-    entity_type: EntityType = Field(description="Type of entity to search: SUBSCRIPTION, PRODUCT, WORKFLOW or PROCESS.")
+    entity_type: EntityType = Field(description=f"Type of entity to search: {ENTITY_TYPE_DESCRIPTION}")
     query_text: str | None = Field(
         default=None,
         description="Free-text query for semantic/fuzzy ranking (e.g. a name, description fragment, or id).",
@@ -65,11 +72,21 @@ class SearchToolRequest(OrchestratorBaseModel):
         default=None,
         description="Structured filter tree. Use discover_filter_paths and get_valid_operators to build valid paths/operators first.",
     )
+    entity_ids: Annotated[list[UUID] | None, JsonText] = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_ENTITY_IDS,
+        description=f"Only search within these entities: at most {MAX_ENTITY_IDS} UUIDs of entity_type, for example "
+        "the rows shown on the user's page. Alone, it returns those entities; with query_text and/or filters, only "
+        "those of them that match. Results are not returned in the given order, so map them back by entity_id. "
+        "The scope is saved with the query, so export_query exports only these entities.",
+    )
     limit: int = Field(
         default=BaseQuery.DEFAULT_LIMIT,
         ge=BaseQuery.MIN_LIMIT,
         le=BaseQuery.MAX_LIMIT,
-        description="Maximum number of results to return.",
+        description=f"Maximum number of results to return. Defaults to {BaseQuery.DEFAULT_LIMIT}, or to the number "
+        "of entity_ids when those are given.",
     )
     retriever: RetrieverType | None = Field(
         default=None,
@@ -89,23 +106,37 @@ class SearchToolRequest(OrchestratorBaseModel):
         response) and LLM callers report "no data" as fact. Failing loudly here
         steers them to the enumeration tools instead.
         """
-        if not self.query_text and self.filters is None:
+        if not self.query_text and self.filters is None and self.entity_ids is None:
             raise ValueError(
-                "search requires query_text and/or filters; it does not enumerate entities. "
+                "search requires query_text, filters and/or entity_ids; it does not enumerate entities. "
                 "To list entities without search criteria use the list tools instead: "
                 "list_subscriptions, list_products, list_workflows or list_recent_processes."
             )
         return self
 
+    @model_validator(mode="after")
+    def default_limit_to_entity_ids(self) -> "SearchToolRequest":
+        """Return every given entity by default, instead of the first DEFAULT_LIMIT with ``has_more``."""
+        if self.entity_ids and "limit" not in self.model_fields_set:
+            self.limit = len(self.entity_ids)
+        return self
+
 
 class AggregateToolRequest(OrchestratorBaseModel):
-    entity_type: EntityType = Field(description="Type of entity to aggregate over.")
+    entity_type: EntityType = Field(description=f"Type of entity to aggregate over: {ENTITY_TYPE_DESCRIPTION}")
     operation: Literal["count", "aggregate"] = Field(
         default="count",
         description="'count' to count rows (optionally grouped); 'aggregate' to compute SUM/AVG/MIN/MAX (requires aggregations).",
     )
     filters: Annotated[FilterTree | None, JsonText] = Field(
         default=None, description="Structured filter tree to apply before aggregating."
+    )
+    entity_ids: Annotated[list[UUID] | None, JsonText] = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_ENTITY_IDS,
+        description=f"Only aggregate over these entities: at most {MAX_ENTITY_IDS} UUIDs of entity_type, for example "
+        "the rows shown on the user's page. Combined with filters, only those of them that match are counted.",
     )
     group_by: Annotated[list[str] | None, JsonText] = Field(default=None, description="Field paths to group by.")
     aggregations: Annotated[list[Aggregation] | None, JsonText] = Field(

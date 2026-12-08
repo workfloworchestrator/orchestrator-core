@@ -1,13 +1,14 @@
 ---
 # tutorial | how-to | reference | explanation | mixed
-diataxis:
+diataxis: mixed
 reviewed: false
 ---
 
 # Python versions
-<!-- diataxis: -->
+<!-- diataxis: mixed -->
 
-[![Supported Python versions](https://img.shields.io/pypi/pyversions/orchestrator-core.svg?color=%2334D058)](https://pypi.org/project/orchestrator-core)
+See the [package metadata on PyPI](https://pypi.org/project/orchestrator-core) for the Python versions
+supported by the current release.
 
 The orchestrator is ensured to work with multiple versions of Python 3. Currently the recommended version is 3.13.
 
