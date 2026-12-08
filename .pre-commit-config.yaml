@@ -28,7 +28,12 @@ repos:
       - id: debug-statements
       - id: detect-private-key
 
-  # This hook uses the `mypy` executable installed in your local environment
+  # This hook uses the `mypy` executable installed in your local environment.
+  # Like CI, it uses the strict [tool.mypy] settings from pyproject.toml with
+  # no relaxed-flag overrides, over the staged files. The exclude mirrors the
+  # [tool.mypy] exclude: mypy's config exclude does not apply to paths passed
+  # explicitly on the command line, so without this the hook would check files
+  # that CI's `mypy .` skips (e.g. scripts/vulture_whitelist.py).
   - repo: local
     hooks:
       - id: mypy
@@ -38,10 +43,7 @@ repos:
         types: [python]
         require_serial: true
         verbose: true
-        args:
-          - --no-warn-unused-ignores
-          - --allow-untyped-decorators
-        exclude: (test/.*|migrations/.*|scripts/vulture_whitelist\.py)
+        exclude: (venv|test/acceptance_tests/cli/data/generate|orchestrator/core/vendor|scripts/vulture_whitelist\.py)
 
   - repo: local
     hooks:
