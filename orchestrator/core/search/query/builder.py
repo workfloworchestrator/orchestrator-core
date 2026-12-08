@@ -12,6 +12,7 @@
 # limitations under the License.
 
 from collections import defaultdict
+from itertools import islice
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -60,6 +61,11 @@ class ComponentInfo(BaseModel):
         extra="forbid",
         use_enum_values=True,
     )
+
+
+# Callers limit the paths response by leaf, so the SQL query runs without a per-request LIMIT; this caps the
+# rows it can return when `q` is short or absent and matches most of ai_search_paths.
+MAX_PATH_ROWS = 1000
 
 
 def create_path_autocomplete_lquery(prefix: str) -> str:
@@ -131,13 +137,22 @@ def build_paths_query(entity_type: EntityType, prefix: str | None = None, q: str
     return stmt
 
 
-def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[ComponentInfo]]:
+def _clean_path_segments(path: str) -> list[str]:
+    """Split a path into its segments, dropping the numeric list-index segments."""
+    return [seg for seg in path.split(".") if not seg.isdigit()]
+
+
+def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tuple[list[LeafInfo], list[ComponentInfo]]:
     """Process query results to extract leaves and components information.
 
     Parameters
     ----------
     rows : Sequence[Row]
-        Database rows containing path and value_type information
+        Database rows containing path and value_type information, in ranking order
+    leaf_limit : int | None
+        Keep only the first `leaf_limit` leaves, in the order they first appear in `rows`, each with all of its
+        paths. A leaf usually has several paths (one per product, block and list index), so limiting rows instead
+        would let a few leaves fill the result. Components are taken from the kept leaves only. None keeps all.
 
     Returns:
     -------
@@ -146,16 +161,13 @@ def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[Compone
     """
     leaves_dict: dict[str, set[UIType]] = defaultdict(set)
     leaves_paths_dict: dict[str, set[str]] = defaultdict(set)
-    components_set: set[str] = set()
 
+    # Explicit loop: one pass fills two dicts keyed by leaf, whose insertion order is the ranking order.
     for row in rows:
         path, value_type = row
 
         path_str = str(path)
-        path_segments = path_str.split(".")
-
-        # Remove numeric segments
-        clean_segments = [seg for seg in path_segments if not seg.isdigit()]
+        clean_segments = _clean_path_segments(path_str)
 
         if clean_segments:
             # Last segment is a leaf
@@ -164,14 +176,14 @@ def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[Compone
             leaves_dict[leaf_name].add(ui_type)
             leaves_paths_dict[leaf_name].add(path_str)
 
-            # All segments except the first/last are components
-            for component in clean_segments[1:-1]:
-                components_set.add(component)
-
     leaves = [
         LeafInfo(name=leaf, ui_types=list(types), paths=sorted(leaves_paths_dict[leaf]))
-        for leaf, types in leaves_dict.items()
+        for leaf, types in islice(leaves_dict.items(), leaf_limit)
     ]
+    # All segments except the first/last are components
+    components_set = {
+        component for leaf in leaves for path in leaf.paths for component in _clean_path_segments(path)[1:-1]
+    }
     components = [ComponentInfo(name=component, ui_types=[UIType.COMPONENT]) for component in sorted(components_set)]
 
     return leaves, components
