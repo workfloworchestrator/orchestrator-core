@@ -26,11 +26,11 @@ import structlog
 from sqlalchemy.pool import QueuePool
 
 from orchestrator.core.beta.parallel.branching import (
-    _collect_branch_results,
-    _make_branch_dblogstep,
-    _succeeded_branch_indices,
-    _update_fork_step,
-    _worst_status,
+    collect_branch_results,
+    make_branch_dblogstep,
+    succeeded_branch_indices,
+    update_fork_step,
+    worst_status,
 )
 from orchestrator.core.db import db
 from orchestrator.core.db.database import ENGINE_ARGUMENTS
@@ -67,15 +67,8 @@ def _warn_about_default_concurrency_budget(capacity: int, max_workers: int, requ
     )
 
 
-def _check_max_concurrency(value: int | None) -> None:
-    if value is not None and value <= 0:
-        raise ValueError("max_concurrency must be greater than 0")
-
-
 def _max_parallel_workers(pending: int, max_concurrency: int | None) -> int:
     """Bound one fork's branch threads by the synchronous database connection pool of ``db.engine``."""
-    _check_max_concurrency(max_concurrency)
-
     pool = db.engine.pool
     pool_size = pool.size() if isinstance(pool, QueuePool) else cast(int, ENGINE_ARGUMENTS["pool_size"])
     max_overflow = getattr(pool, "_max_overflow", cast(int, ENGINE_ARGUMENTS.get("max_overflow", 0)))
@@ -131,7 +124,7 @@ def _run_branch(
             branch_state.update(state_seed)
 
         branch_logstep: StepLogFuncInternal = (
-            _make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=state_seed)
+            make_branch_dblogstep(process_id, parent_step_id, branch_index, current_user, seed_state=state_seed)
             if process_id is not None and parent_step_id is not None
             else lambda step_, p: p  # noqa: E731
         )
@@ -139,7 +132,7 @@ def _run_branch(
         return _exec_steps(branch, Success(branch_state), branch_logstep)
 
 
-def _run_threadpool_branches(
+def run_threadpool_branches(
     branches: list[StepList],
     initial_state: State,
     name: str,
@@ -158,7 +151,7 @@ def _run_threadpool_branches(
     """
     n_branches = len(seeds) if seeds else len(branches)
 
-    already_succeeded = _succeeded_branch_indices(fork_step_id) if fork_step_id is not None else set()
+    already_succeeded = succeeded_branch_indices(fork_step_id) if fork_step_id is not None else set()
     pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
 
     branch_results: list[Process | None] = [None] * n_branches
@@ -197,15 +190,15 @@ def _run_threadpool_branches(
     # Aggregate from the DB so previously-succeeded branches contribute to the worst-status
     # calculation alongside the branches that just ran in this attempt.
     if fork_step_id is not None:
-        results = list(_collect_branch_results(fork_step_id).values())
+        results = list(collect_branch_results(fork_step_id).values())
     else:
         results = [r for r in branch_results if r is not None]
 
-    worst = _worst_status(results)
+    worst = worst_status(results)
 
     if fork_step_id is not None:
         fork_status = worst.status if worst is not None else StepStatus.SUCCESS
-        _update_fork_step(fork_step_id, fork_status, initial_state, n_branches)
+        update_fork_step(fork_step_id, fork_status, initial_state, n_branches)
 
     # Tell safe_logstep to update the fork row in-place rather than write a
     # separate main-log row (which would collide with the fork by name).

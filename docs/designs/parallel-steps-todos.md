@@ -26,7 +26,7 @@ Two parallel steps with the same name can currently mix up each other's branches
 
 - `services/parallel.py:128`: *is it guaranteed that parallel group names are unique?*
   No. The name is the lookup key for rebuilding a branch on a worker (`_find_parallel_step`, first match) and for
-  inheriting successful branches from a prior failed fork (`_create_fork_step`, by `(process_id, name)`).
+  inheriting successful branches from a prior failed fork (`create_fork_step`, by `(process_id, name)`).
 
   Fix: `make_workflow` walks the step tree, including nested branches and `map_parallel` templates, and raises
   `ValueError` on a duplicate group name. `_find_parallel_step` uses the same walk. Tests: duplicates at the top
@@ -36,7 +36,7 @@ Two parallel steps with the same name can currently mix up each other's branches
   `callback_step` and user wrappers hide their steps: duplicate names go undetected, and a worker can't find the
   branch.
 
-  Fix: a safety net in `_exec_parallel_branches`. When a process runs, the step found under the group name must carry
+  Fix: a safety net in `exec_parallel_branches`. When a process runs, the step found under the group name must carry
   this step's own branches, compared by identity because `conditional` returns a wrapper; otherwise raise
   `ValueError`. A hidden parallel step then fails on its first run instead of mixing up branches.
 
@@ -49,7 +49,7 @@ Two parallel steps with the same name can currently mix up each other's branches
   branches from a sibling item's failed fork. Out of scope for phase 1: scope the prior-fork lookup to the enclosing
   branch in a follow-up. `test_nested_parallel_in_map_parallel_retries_only_its_own_failed_branches` in
   `test_parallel_retry.py` is a strict xfail test of the intended behaviour.
-- `workflow.py:642` (no TODO): `_create_fork_step` detects a prior fork with `branch_count.isnot(None)`. Match on
+- `workflow.py:642` (no TODO): `create_fork_step` detects a prior fork with `branch_count.isnot(None)`. Match on
   `ProcessStepTable.branch_kind == branch_kind` instead, like `processes.py:380` and `enrich_process.py:76`.
 - `services/parallel.py:269`: *retrieve fork_step at the start and raise if None?*
   Yes. `_join_and_resume` loads the fork step first, and logs the ids and raises `ValueError` when it is missing,
@@ -69,7 +69,7 @@ Decision: one transaction for the increment and the fork update, committed right
 - `services/parallel.py:276`: *remove commit? RESUME already commits.*
   Keep exactly one commit before calling the RESUME executor. Don't rely on the executor's `transactional()`: when it
   fails (for example "incorrect status to resume"), it rolls back the fork update too. The fork row then stays
-  `waiting`, `_recoverwf` treats the parallel step as not done, and `_create_fork_step` only inherits branches from
+  `waiting`, `_recoverwf` treats the parallel step as not done, and `create_fork_step` only inherits branches from
   *failed* forks, so a manual resume runs every branch again. Write the reason in a comment in place of the TODO.
 - `services/parallel.py:274`: *add `fork_step.save()`?*
   No. The row comes from `db.session.get`, so the session already tracks the change. Remove the TODO.
@@ -90,22 +90,22 @@ follow-up has a starting point.
 ## Phase 3: Branch results and branch lookup
 <!-- diataxis: how-to -->
 
-- `services/parallel.py:91`: *convert status to `Process` in `_collect_branch_results`.*
-  `workflow.py:800`: *`type: ignore[attr-defined]` — fix this in `_collect_branch_results`.*
+- `services/parallel.py:91`: *convert status to `Process` in `collect_branch_results`.*
+  `workflow.py:800`: *`type: ignore[attr-defined]` — fix this in `collect_branch_results`.*
   - Return `dict[int, Process]` (branch index → latest result). Build it once with
     `_STATUSES.get(StepStatus(status), Success)(state)`.
-  - Callers drop their own conversion: `_join_and_resume`, `_run_threadpool_branches`, and `_succeeded_branch_indices`
+  - Callers drop their own conversion: `_join_and_resume`, `run_threadpool_branches`, and `succeeded_branch_indices`
     (which becomes an `issuccess()` filter).
   - Remove `_STATUSES` from the import in `workflow.py:800`. It is defined in `workflow.py` itself and was only
     re-imported through `services/parallel.py`, which is what caused the mypy error. The `type: ignore` goes with it.
-  - Let `_create_fork_step` (`workflow.py:648–668`) reuse the same "latest relation per branch" logic instead of its
+  - Let `create_fork_step` (`workflow.py:648–668`) reuse the same "latest relation per branch" logic instead of its
     own copy.
 - `services/parallel.py:160, 167`: *select the step name and workflow name directly.*
   Use two scalar selects (`ProcessStepTable.name` by `fork_step_id`; the workflow name by `process_id`, joined through
   `ProcessTable.workflow`). Drop `process` from the return value of `_resolve_branch_from_db`, because the caller
   doesn't use it. Keep the "not found" `ValueError`s and their tests.
 - `services/parallel.py:212`: *is the global var necessary?*
-  Yes. `_exec_parallel_branches` (`workflow.py:875`) reads `process_id`, `current_user` and `workflow.name` from it to
+  Yes. `exec_parallel_branches` (`workflow.py:875`) reads `process_id`, `current_user` and `workflow.name` from it to
   support nested parallel steps on a worker. Replace the TODO with a comment saying so, and that `state`/`log` of this
   `ProcessStat` are placeholders. Add a test with a nested parallel step on the worker path, if none exists yet.
 
@@ -172,14 +172,14 @@ Do this last, as pure moves, so the earlier diffs stay readable.
 - `reconstruct_branch` and `branch_step_name` live in `branching.py`, not `dsl.py`: they rebuild and name a branch
   from a `BranchSpec`, which `branching.py` owns, and `worker.py` needs them without importing the DSL. The module
   graph stays acyclic: `dsl → engine → {threadpool, worker} → branching`.
-- `_dispatch_worker_branches` stayed in `worker.py`, next to `run_worker_branch`, mirroring how `threadpool.py` holds
-  both `_run_threadpool_branches` (parent side) and `_run_branch` (branch side). `engine.py` is executor selection
+- `dispatch_worker_branches` stayed in `worker.py`, next to `run_worker_branch`, mirroring how `threadpool.py` holds
+  both `run_threadpool_branches` (parent side) and `_run_branch` (branch side). `engine.py` is executor selection
   only.
 
 **Still open:** the nested parallel steps decision below. The worker code moved regardless, since this phase changes
 no behaviour; the decision changes what `worker.py` does, not where it lives.
 
-- `workflow.py:701`: *move to a separate module along with `_exec_parallel_branches` and make it public.*
+- `workflow.py:701`: *move to a separate module along with `exec_parallel_branches` and make it public.*
   `workflow.py:866`: *move to a separate module with submodules for the threadpool/Celery executor.*
   - Move the code to `orchestrator/core/beta/parallel/` (`__init__.py`, `dsl.py`, `branching.py`, `engine.py`,
     `threadpool.py`, `worker.py`), following
@@ -190,8 +190,8 @@ no behaviour; the decision changes what `worker.py` does, not where it lives.
     those sections `{: .beta }`.
   - This ends the import cycle between `workflow.py` and `services/parallel.py`, and the function-level imports that
     work around it.
-- `test/unit_tests/test_workflow.py:131`: *move this test when `_dispatch_worker_branches` is moved, and fix the DB
-  error.* Fix the DB error now (phase 3): patch `_succeeded_branch_indices`, which is the function hitting the DB, and
+- `test/unit_tests/test_workflow.py:131`: *move this test when `dispatch_worker_branches` is moved, and fix the DB
+  error.* Fix the DB error now (phase 3): patch `succeeded_branch_indices`, which is the function hitting the DB, and
   remove the `xfail`. Move the test along with the code in this phase.
 - `test/integration_tests/test_parallel_*.py` (6 files): *move to the correct place, or to acceptance tests.*
   Move them together with the code above, so they only move once:

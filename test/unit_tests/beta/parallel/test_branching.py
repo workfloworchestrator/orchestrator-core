@@ -23,8 +23,8 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.core.beta.parallel import map_parallel, parallel
-from orchestrator.core.beta.parallel.branching import _worst_status as worst_status
 from orchestrator.core.beta.parallel.branching import branch_step_name, reconstruct_branch
+from orchestrator.core.beta.parallel.branching import worst_status as worst_status
 from orchestrator.core.workflow import (
     AwaitingCallback,
     Failed,

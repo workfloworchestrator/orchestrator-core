@@ -30,8 +30,8 @@ from orchestrator.core.beta.parallel import (
     parallel,
 )
 from orchestrator.core.beta.parallel.branching import (
-    _collect_branch_results,
     branch_step_name,
+    collect_branch_results,
 )
 from orchestrator.core.beta.parallel.worker import (
     _atomic_increment_completed,
@@ -207,7 +207,7 @@ def test_map_parallel_branch_results_in_db() -> None:
         fork_step = _get_fork_step(pstat.process_id)
 
         # when
-        branch_results = _collect_branch_results(fork_step.step_id)
+        branch_results = collect_branch_results(fork_step.step_id)
 
         # then
         assert len(branch_results) == 3
@@ -348,7 +348,7 @@ def test_map_parallel_worker_dispatches_all_branches(setup_test_celery) -> None:
             assert fork_step.branches_completed == 3
 
             # DB: all branch results must be present
-            branch_results = _collect_branch_results(fork_step.step_id)
+            branch_results = collect_branch_results(fork_step.step_id)
             assert len(branch_results) == 3
 
             indices = set(branch_results)
@@ -377,7 +377,7 @@ def test_parallel_branch_failure_does_not_retry_with_worker(setup_test_celery) -
 
     NOTE: The production retry bug may only manifest with a real Celery worker and
     task_acks_late=True or broker visibility_timeout. This test guards the in-process path.
-    DB-level fork step verification is skipped because _create_fork_step's database_scope()
+    DB-level fork step verification is skipped because create_fork_step's database_scope()
     commit invalidates the shared test connection's transaction when a branch fails.
     """
 
@@ -408,7 +408,7 @@ def test_parallel_branch_failure_does_not_retry_with_worker(setup_test_celery) -
     from orchestrator.core.workflows import ALL_WORKFLOWS
 
     # Register workflow manually to control cleanup (database_scope() commits in
-    # _create_fork_step can invalidate the test transaction, making ORM-based cleanup fail).
+    # create_fork_step can invalidate the test transaction, making ORM-based cleanup fail).
     ALL_WORKFLOWS["fail_worker_wf"] = WorkflowInstanceForTests(fail_worker_wf, "fail_worker_wf")
     wf_table = store_workflow(fail_worker_wf, name="fail_worker_wf")
     try:
@@ -437,7 +437,7 @@ def test_parallel_branch_failure_does_not_retry_with_worker(setup_test_celery) -
     finally:
         del ALL_WORKFLOWS["fail_worker_wf"]
         # Clean up DB row; use raw SQL to avoid ObjectDeletedError when the
-        # test transaction has been invalidated by _create_fork_step's commit.
+        # test transaction has been invalidated by create_fork_step's commit.
         try:
             from sqlalchemy import delete as sa_delete
 
@@ -654,7 +654,7 @@ def test_join_writes_no_duplicate_main_row(setup_test_celery) -> None:  # noqa: 
 
     Previously safe_logstep wrote a Waiting row alongside the fork in WORKER mode, and
     ``_update_main_parallel_step`` was responsible for syncing them. With the unified
-    design ``_dispatch_worker_branches`` sets ``__replace_last_state`` so safe_logstep
+    design ``dispatch_worker_branches`` sets ``__replace_last_state`` so safe_logstep
     overwrites the fork in-place, and ``_resolve_fork_step`` resolves the same row.
     """
 

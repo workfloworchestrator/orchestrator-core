@@ -30,7 +30,7 @@ Wiring imports (the exceptions to "stable code doesn't import beta code"):
 
 - ``services/tasks.py`` registers the Celery tasks that call through to
   :mod:`orchestrator.core.beta.parallel.worker`.
-- ``workflow.py``'s ``StepList._rshift_dict`` imports ``_make_parallel_step`` inside the function, so the dict form
+- ``workflow.py``'s ``StepList._rshift_dict`` imports ``make_parallel_step`` inside the function, so the dict form
   ``init >> {"Name": [branch_a, branch_b]}`` keeps working. That form is beta too: it builds the same step as
   :func:`parallel`, it just has no ``beta`` in its import path. Both are listed in ``docs/designs/package-structure.md``.
 """

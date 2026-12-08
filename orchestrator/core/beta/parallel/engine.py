@@ -19,9 +19,9 @@ Creates the fork step and dispatches the branches to the thread pool (default) o
 
 from __future__ import annotations
 
-from orchestrator.core.beta.parallel.branching import _create_fork_step
-from orchestrator.core.beta.parallel.threadpool import _run_threadpool_branches
-from orchestrator.core.beta.parallel.worker import _dispatch_worker_branches
+from orchestrator.core.beta.parallel.branching import create_fork_step
+from orchestrator.core.beta.parallel.threadpool import run_threadpool_branches
+from orchestrator.core.beta.parallel.worker import dispatch_worker_branches
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
     BranchSpec,
@@ -32,7 +32,7 @@ from orchestrator.core.workflow import (
 from pydantic_forms.types import State
 
 
-def _exec_parallel_branches(
+def exec_parallel_branches(
     branching: BranchSpec,
     initial_state: State,
     max_concurrency: int | None = None,
@@ -52,7 +52,7 @@ def _exec_parallel_branches(
         _assert_parallel_step_is_visible(pstat.workflow.steps, branching)
 
     fork_step_id = (
-        _create_fork_step(process_id, branching.name, initial_state, n_branches, current_user, branching.kind)
+        create_fork_step(process_id, branching.name, initial_state, n_branches, current_user, branching.kind)
         if process_id
         else None
     )
@@ -63,12 +63,12 @@ def _exec_parallel_branches(
 
             wf_table = get_workflow_by_name(pstat.workflow.name) if pstat else None
             is_task = wf_table.is_task if wf_table else False
-            return _dispatch_worker_branches(
+            return dispatch_worker_branches(
                 branches, initial_state, process_id, current_user, fork_step_id, is_task, seeds=seeds
             )
 
         case _:
-            return _run_threadpool_branches(
+            return run_threadpool_branches(
                 branches,
                 initial_state,
                 branching.name,

@@ -21,8 +21,7 @@ from __future__ import annotations
 
 import structlog
 
-from orchestrator.core.beta.parallel.engine import _exec_parallel_branches
-from orchestrator.core.beta.parallel.threadpool import _check_max_concurrency
+from orchestrator.core.beta.parallel.engine import exec_parallel_branches
 from orchestrator.core.db import db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.utils.auth import Authorizer
@@ -41,7 +40,7 @@ from pydantic_forms.types import State
 logger = structlog.get_logger(__name__)
 
 
-def _make_parallel_step(
+def make_parallel_step(
     name: str,
     branches: list[StepList],
     retry_auth_callback: Authorizer | None = None,
@@ -71,9 +70,14 @@ def _make_parallel_step(
 
     def func(initial_state: State) -> Process:
         with transactional(db, logger):
-            return _exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency)
+            return exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency)
 
     return make_step_function(func, name, retry_auth_callback=retry_auth_callback, branching=branching)
+
+
+def _check_max_concurrency(value: int | None) -> None:
+    if value is not None and value <= 0:
+        raise ValueError("max_concurrency must be greater than 0")
 
 
 def parallel(
@@ -111,7 +115,7 @@ def parallel(
         ValueError: If ``max_concurrency`` is not positive
     """
     branch_steplists = [begin >> branch for branch in branches]
-    return _make_parallel_step(
+    return make_parallel_step(
         name, list(branch_steplists), retry_auth_callback=retry_auth_callback, max_concurrency=max_concurrency
     )
 
@@ -208,6 +212,6 @@ def map_parallel(
                 item if isinstance(item, dict) else {"item": item, "item_index": idx} for idx, item in enumerate(items)
             ]
 
-            return _exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency, seeds=seeds)
+            return exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency, seeds=seeds)
 
     return make_step_function(func, name, branching=branching)

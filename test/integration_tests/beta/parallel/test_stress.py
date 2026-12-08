@@ -1267,7 +1267,7 @@ def test_mixed_one_nested_group_fails_another_succeeds_outer_fails() -> None:
             begin >> parallel("Inner Fail", begin >> fail_inner, begin >> ok_step),
         ) >> done
 
-    Failed takes precedence over Success in _worst_status, so the outer parallel fails.
+    Failed takes precedence over Success in worst_status, so the outer parallel fails.
 
     Verifies:
     - Workflow fails

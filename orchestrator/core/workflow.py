@@ -233,7 +233,7 @@ class StepList(list[Step]):
         raise ValueError(f"Expected @step decorated function or type Step or StepList, got {type(other)} instead.")
 
     def _rshift_dict(self, other: dict) -> StepList:
-        from orchestrator.core.beta.parallel.dsl import _make_parallel_step
+        from orchestrator.core.beta.parallel.dsl import make_parallel_step
 
         if len(other) != 1:
             raise ValueError("Parallel dict must have exactly one key (the name)")
@@ -241,7 +241,7 @@ class StepList(list[Step]):
         if not isinstance(name, str):
             raise ValueError(f"Parallel dict key must be a string, got {type(name)}")
         if isinstance(value, list) and all(isinstance(v, StepList) for v in value):
-            return StepList([*self, _make_parallel_step(name, value)])
+            return StepList([*self, make_parallel_step(name, value)])
         raise ValueError(f"Parallel dict value must be list[StepList], got {type(value)}")
 
     def __str__(self) -> str:
