@@ -18,5 +18,5 @@ A beta feature is a package ``orchestrator/core/beta/<feature>/``. Its public AP
 code, and stable code doesn't import beta code, except in wiring modules that register a beta feature with the
 framework. Such wiring imports are listed in the feature's ``__init__.py`` docstring.
 
-See ``docs/designs/package-structure.md`` for the full policy.
+See https://github.com/workfloworchestrator/orchestrator-core/issues/2123 for the full policy.
 """
