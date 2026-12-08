@@ -30,8 +30,8 @@ from sqlalchemy import select, update
 from orchestrator.core.beta.parallel.branching import (
     collect_branch_results,
     make_branch_dblogstep,
+    pending_branch_indices,
     reconstruct_branch,
-    succeeded_branch_indices,
     worst_status,
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
@@ -215,15 +215,15 @@ def _resume(process_id: UUID, user: str) -> None:
 
 
 def dispatch_worker_branches(
-    branches: list[StepList],
     initial_state: State,
     process_id: UUID,
     current_user: str,
     fork_step_id: UUID,
     is_task: bool,
+    n_branches: int,
     seeds: list[State] | None = None,
 ) -> Process:
-    """Submit parallel branches as worker tasks and return Waiting.
+    """Submit the branches of a fork that have not succeeded yet as worker tasks and return Waiting.
 
     The parent workflow suspends (Waiting). Each branch executes in its own worker
     task. The last finisher detects completion via atomic counter and resumes
@@ -238,10 +238,7 @@ def dispatch_worker_branches(
     task_name = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     trigger_task = get_celery_task(task_name)
 
-    n_branches = len(seeds) if seeds else len(branches)
-    already_succeeded = succeeded_branch_indices(fork_step_id)
-    pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
-    for idx in pending:
+    for idx in pending_branch_indices(fork_step_id, n_branches):
         branch_initial = (initial_state | seeds[idx]) if seeds else initial_state
         seed = seeds[idx] if seeds else None
         trigger_task.delay(process_id, idx, fork_step_id, branch_initial, current_user, seed)

@@ -64,7 +64,7 @@ def exec_parallel_branches(
             wf_table = get_workflow_by_name(pstat.workflow.name) if pstat else None
             is_task = wf_table.is_task if wf_table else False
             return dispatch_worker_branches(
-                branches, initial_state, process_id, current_user, fork_step_id, is_task, seeds=seeds
+                initial_state, process_id, current_user, fork_step_id, is_task, n_branches, seeds=seeds
             )
 
         case _:
@@ -77,4 +77,5 @@ def exec_parallel_branches(
                 current_user,
                 max_concurrency=max_concurrency,
                 seeds=seeds,
+                n_branches=n_branches,
             )

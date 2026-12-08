@@ -252,7 +252,7 @@ def exec_parallel_branches(branching, initial_state, max_concurrency=None, seeds
 
     match app_settings.EXECUTOR:
         case ExecutorType.WORKER if process_id is not None and fork_step_id is not None:
-            return dispatch_worker_branches(branches, initial_state, process_id, ...)
+            return dispatch_worker_branches(initial_state, process_id, ..., n_branches, seeds=seeds)
         case _:
             return run_threadpool_branches(branches, initial_state, branching.name, ...)
 ```
@@ -433,12 +433,12 @@ The `Database` class uses `ContextVar`-scoped sessions. Each branch thread calls
 When `EXECUTOR == ExecutorType.WORKER`, parallel branches are submitted as Celery tasks. Each branch steplist runs to completion on a Celery worker. The parent workflow suspends until all branches finish.
 
 ```python
-def dispatch_worker_branches(branches, initial_state, process_id,
-                               current_user, fork_step_id, is_task, seeds=None):
+def dispatch_worker_branches(initial_state, process_id, current_user,
+                               fork_step_id, is_task, n_branches, seeds=None):
     task_name = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     trigger_task = get_celery_task(task_name)
 
-    for idx, _ in enumerate(branches):
+    for idx in pending_branch_indices(fork_step_id, n_branches):
         branch_initial = (initial_state | seeds[idx]) if seeds else initial_state
         seed = seeds[idx] if seeds else None
         trigger_task.delay(process_id, idx, fork_step_id, branch_initial, current_user, seed)

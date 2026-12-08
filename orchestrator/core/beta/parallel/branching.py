@@ -174,13 +174,23 @@ def collect_branch_results(fork_step_id: UUID) -> dict[int, Process]:
     return _latest_branch_results(_select_branch_relations(fork_step_id))
 
 
-def succeeded_branch_indices(fork_step_id: UUID) -> set[int]:
-    """Return the set of branch indices whose most recent attempt succeeded.
+def pending_branch_indices(fork_step_id: UUID | None, n_branches: int) -> list[int]:
+    """Return the indices of the branches of a fork that have not succeeded yet, in branch order.
 
-    Used by retry logic to skip branches that already completed successfully
-    on a previous attempt of the same parallel group.
+    Used by retry logic to skip branches that already completed successfully on a previous attempt of the same
+    parallel group: a branch is skipped when its most recent attempt, recorded under ``fork_step_id`` in
+    ``ProcessStepRelationTable``, succeeded. Without a fork step no attempt was recorded, so every branch is pending.
+
+    Args:
+        fork_step_id: Step ID of the fork the branches belong to, or None when the branches run without one.
+        n_branches: Number of branches of the fork.
     """
-    return {idx for idx, result in collect_branch_results(fork_step_id).items() if result.issuccess()}
+    succeeded = (
+        {idx for idx, result in collect_branch_results(fork_step_id).items() if result.issuccess()}
+        if fork_step_id is not None
+        else set()
+    )
+    return [idx for idx in range(n_branches) if idx not in succeeded]
 
 
 def create_fork_step(
