@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import functools
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 from copy import deepcopy
 from typing import cast
@@ -28,7 +28,7 @@ from sqlalchemy.pool import QueuePool
 from orchestrator.core.beta.parallel.branching import (
     collect_branch_results,
     make_branch_dblogstep,
-    succeeded_branch_indices,
+    pending_branch_indices,
     update_fork_step,
     worst_status,
 )
@@ -132,6 +132,61 @@ def _run_branch(
         return _exec_steps(branch, Success(branch_state), branch_logstep)
 
 
+def _branch_step_list(branches: list[StepList], branch_index: int) -> StepList:
+    """Return the step list that branch ``branch_index`` runs.
+
+    A step that fans out from a template (``map_parallel``) holds the one template that every branch runs; the other
+    kinds hold one step list per branch.
+    """
+    return branches[branch_index] if len(branches) > 1 else branches[0]
+
+
+def _run_pending_branches(
+    branches: list[StepList],
+    initial_state: State,
+    pending: list[int],
+    *,
+    name: str,
+    process_id: UUID | None,
+    fork_step_id: UUID | None,
+    current_user: str,
+    max_concurrency: int | None,
+    seeds: list[State] | None,
+) -> dict[int, Process]:
+    """Run the branches at the indices in ``pending`` on a thread pool and wait for all of them.
+
+    Returns the result of each branch under its branch index. A branch that raises does not stop the others: it is
+    logged and returned as ``Failed``.
+    """
+    if not pending:
+        return {}
+
+    results: dict[int, Process] = {}
+    with ThreadPoolExecutor(max_workers=_max_parallel_workers(len(pending), max_concurrency)) as executor:
+        futures = {
+            executor.submit(
+                copy_context().run,
+                _run_branch,
+                _branch_step_list(branches, idx),
+                initial_state,
+                process_id=process_id,
+                parent_step_id=fork_step_id,
+                branch_index=idx,
+                current_user=current_user,
+                state_seed=seeds[idx] if seeds else None,
+            ): idx
+            for idx in pending
+        }
+        for future in as_completed(futures):
+            idx = futures[future]
+            try:
+                results[idx] = future.result()
+            except Exception as e:
+                logger.error("Parallel branch exception", branch_idx=idx, parallel_group=name)
+                results[idx] = Failed(error_state_to_dict(e))
+    return results
+
+
 def run_threadpool_branches(
     branches: list[StepList],
     initial_state: State,
@@ -141,58 +196,43 @@ def run_threadpool_branches(
     current_user: str,
     max_concurrency: int | None = None,
     seeds: list[State] | None = None,
+    n_branches: int = 0,
 ) -> Process:
     """Execute branches in a thread pool and collect results synchronously.
 
-    On retry, branches that already succeeded on a prior attempt (recorded under the
-    same fork via ``ProcessStepRelationTable``) are skipped. The aggregate result is
-    computed from each branch's *latest* attempt in the DB so successful prior
-    branches contribute alongside the freshly-executed pending ones.
+    Args:
+        branches: The step lists of the branching step: one per branch, or the one template every branch runs.
+        initial_state: The state each branch starts from.
+        name: Group name of the branching step.
+        process_id: Process ID for DB logging (None = no DB logging).
+        fork_step_id: Fork step ID to link child steps to (None = no fork step).
+        current_user: User who started the workflow.
+        max_concurrency: Maximum number of branches to run at the same time.
+        seeds: Optional per-branch state overrides (used by map_parallel).
+        n_branches: Number of branches, which is the number of seeds when there are any.
     """
-    n_branches = len(seeds) if seeds else len(branches)
-
-    already_succeeded = succeeded_branch_indices(fork_step_id) if fork_step_id is not None else set()
-    pending = [idx for idx in range(n_branches) if idx not in already_succeeded]
-
-    branch_results: list[Process | None] = [None] * n_branches
-
-    if pending:
-        workers = _max_parallel_workers(len(pending), max_concurrency)
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(
-                    copy_context().run,
-                    _run_branch,
-                    branches[idx] if len(branches) > 1 else branches[0],
-                    initial_state,
-                    process_id=process_id,
-                    parent_step_id=fork_step_id,
-                    branch_index=idx,
-                    current_user=current_user,
-                    state_seed=seeds[idx] if seeds else None,
-                ): idx
-                for idx in pending
-            }
-
-            def _collect_result(future: Future[Process]) -> None:
-                idx = futures[future]
-                try:
-                    branch_results[idx] = future.result()
-                except Exception as e:
-                    logger.error("Parallel branch exception", branch_idx=idx, parallel_group=name)
-                    branch_results[idx] = Failed(error_state_to_dict(e))
-
-            for future in as_completed(futures):
-                _collect_result(future)
+    pending = pending_branch_indices(fork_step_id, n_branches)
 
     parallel_start_time = nowtz().timestamp()
+    in_memory = _run_pending_branches(
+        branches,
+        initial_state,
+        pending,
+        name=name,
+        process_id=process_id,
+        fork_step_id=fork_step_id,
+        current_user=current_user,
+        max_concurrency=max_concurrency,
+        seeds=seeds,
+    )
 
     # Aggregate from the DB so previously-succeeded branches contribute to the worst-status
     # calculation alongside the branches that just ran in this attempt.
     if fork_step_id is not None:
         results = list(collect_branch_results(fork_step_id).values())
     else:
-        results = [r for r in branch_results if r is not None]
+        # Nothing was logged, so the results of the branches that just ran are all there is.
+        results = [in_memory[idx] for idx in pending]
 
     worst = worst_status(results)
 

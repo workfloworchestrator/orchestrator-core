@@ -19,7 +19,7 @@ and ``MAX_WORKERS``; nothing here touches a real database.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import patch
@@ -28,11 +28,16 @@ import pytest
 from sqlalchemy.pool import NullPool, QueuePool
 
 from orchestrator.core.beta.parallel.threadpool import (
+    _branch_step_list,
     _max_parallel_workers,
+    _run_pending_branches,
     _warn_about_default_concurrency_budget,
+    run_threadpool_branches,
 )
 from orchestrator.core.settings import app_settings
-from orchestrator.core.workflow import step
+from orchestrator.core.utils.datetime import nowtz
+from orchestrator.core.workflow import Process, StepList, Success, begin, step
+from pydantic_forms.types import State
 
 
 @step("Step A")
@@ -143,6 +148,129 @@ def test_max_parallel_workers_warns_once_when_budget_throttles(max_concurrency, 
         connection_pool_capacity=70,
         max_workers=max_workers,
     )
+
+
+# -- running the branches --
+
+
+def test_threadpool_branches_reports_when_the_branches_started() -> None:
+    """``__last_step_started_at`` is the moment the branches were started, not the moment they finished."""
+    branch_ran_at: list[float] = []
+
+    def record_when_the_branch_ran(*args, **kwargs) -> Success:
+        branch_ran_at.append(nowtz().timestamp())
+        return Success({})
+
+    with (
+        _connection_pool(_queue_pool(60, 10), max_workers=5),
+        patch("orchestrator.core.beta.parallel.threadpool._run_branch", side_effect=record_when_the_branch_ran),
+    ):
+        result = run_threadpool_branches(
+            [StepList([_step_a])], {"x": 1}, "group", None, None, "test_user", n_branches=1
+        )
+
+    assert result.unwrap()["__last_step_started_at"] <= branch_ran_at[0]
+
+
+def _record_branch_run(calls: list[dict], failing: frozenset[int] = frozenset()) -> Callable[..., Process]:
+    """A stand-in for ``_run_branch`` that records how it was called and fails for the branches in ``failing``."""
+
+    def run_branch(branch: StepList, initial_state: State, **kwargs: Any) -> Process:
+        calls.append({"branch": branch, "initial_state": initial_state, **kwargs})
+        if kwargs["branch_index"] in failing:
+            raise ValueError(f"branch {kwargs['branch_index']} failed")
+        return Success({"branch": kwargs["branch_index"]})
+
+    return run_branch
+
+
+@pytest.mark.parametrize(
+    "branches, branch_index, expected",
+    [
+        pytest.param([begin >> _step_a, begin >> _step_b], 1, begin >> _step_b, id="one-list-per-branch"),
+        pytest.param([begin >> _step_a], 3, begin >> _step_a, id="one-template-for-every-branch"),
+        pytest.param([begin >> _step_a], 0, begin >> _step_a, id="a-single-branch"),
+    ],
+)
+def test_branch_step_list_returns_the_step_list_of_the_branch(branches, branch_index, expected) -> None:
+    assert _branch_step_list(branches, branch_index) == expected
+
+
+def test_run_pending_branches_without_pending_branches_runs_nothing() -> None:
+    """Nothing to run means no thread pool: it would be created without a single worker."""
+    with patch("orchestrator.core.beta.parallel.threadpool._run_branch") as mock_run_branch:
+        results = _run_pending_branches(
+            [StepList([_step_a])],
+            {},
+            [],
+            name="group",
+            process_id=None,
+            fork_step_id=None,
+            current_user="test_user",
+            max_concurrency=None,
+            seeds=None,
+        )
+
+    assert results == {}
+    mock_run_branch.assert_not_called()
+
+
+def test_run_pending_branches_returns_one_result_per_pending_branch() -> None:
+    """Every pending branch runs with its own index and seed; branches that are not pending are skipped."""
+    calls: list[dict] = []
+    template = StepList([_step_a])
+    seeds = [{"item": "a"}, {"item": "b"}, {"item": "c"}]
+
+    with (
+        _connection_pool(_queue_pool(60, 10), max_workers=5),
+        patch("orchestrator.core.beta.parallel.threadpool._run_branch", side_effect=_record_branch_run(calls)),
+    ):
+        results = _run_pending_branches(
+            [template],
+            {"x": 1},
+            [1, 2],
+            name="group",
+            process_id=None,
+            fork_step_id=None,
+            current_user="test_user",
+            max_concurrency=None,
+            seeds=seeds,
+        )
+
+    assert {idx: result.unwrap() for idx, result in results.items()} == {1: {"branch": 1}, 2: {"branch": 2}}
+    assert [(call["branch"], call["branch_index"], call["initial_state"], call["state_seed"]) for call in calls] == [
+        (template, 1, {"x": 1}, {"item": "b"}),
+        (template, 2, {"x": 1}, {"item": "c"}),
+    ]
+
+
+def test_run_pending_branches_turns_a_branch_exception_into_a_failed_result() -> None:
+    """A branch that raises fails on its own; the other branches keep their result."""
+    calls: list[dict] = []
+
+    with (
+        _connection_pool(_queue_pool(60, 10), max_workers=5),
+        patch(
+            "orchestrator.core.beta.parallel.threadpool._run_branch",
+            side_effect=_record_branch_run(calls, failing=frozenset({0})),
+        ),
+        patch("orchestrator.core.beta.parallel.threadpool.logger") as mock_logger,
+    ):
+        results = _run_pending_branches(
+            [StepList([_step_a]), StepList([_step_b])],
+            {},
+            [0, 1],
+            name="group",
+            process_id=None,
+            fork_step_id=None,
+            current_user="test_user",
+            max_concurrency=None,
+            seeds=None,
+        )
+
+    assert results[0].isfailed()
+    assert results[1].unwrap() == {"branch": 1}
+    mock_logger.error.assert_called_once_with("Parallel branch exception", branch_idx=0, parallel_group="group")
 
 
 def test_max_parallel_workers_does_not_warn_when_pending_fits_budget():

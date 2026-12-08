@@ -25,27 +25,16 @@ from uuid import uuid4
 import pytest
 
 from orchestrator.core.beta.parallel.worker import dispatch_worker_branches
-from orchestrator.core.workflow import StepList, Waiting, step
-
-
-@step("Step A")
-def _step_a() -> dict:
-    return {"a": 1}
-
-
-@step("Step B")
-def _step_b() -> dict:
-    return {"b": 2}
-
+from orchestrator.core.workflow import Waiting
 
 # -- executor dispatch --
 
 
 @pytest.mark.parametrize("is_task", [pytest.param(True, id="task"), pytest.param(False, id="workflow")])
-@patch("orchestrator.core.beta.parallel.worker.succeeded_branch_indices", return_value=set())
+@patch("orchestrator.core.beta.parallel.worker.pending_branch_indices", return_value=[0, 1])
 @patch("orchestrator.core.services.tasks.get_celery_task")
 def test_worker_branches_submits_tasks_and_returns_waiting(
-    mock_get_task: MagicMock, _mock_succeeded: MagicMock, is_task: bool
+    mock_get_task: MagicMock, _mock_pending: MagicMock, is_task: bool
 ) -> None:
     # given
     mock_task = MagicMock()
@@ -56,12 +45,12 @@ def test_worker_branches_submits_tasks_and_returns_waiting(
 
     # when
     result = dispatch_worker_branches(
-        branches=[StepList([_step_a]), StepList([_step_b])],
         initial_state={"x": 1},
         process_id=process_id,
         current_user="test_user",
         fork_step_id=fork_id,
         is_task=is_task,
+        n_branches=2,
     )
 
     # then
@@ -78,3 +67,26 @@ def test_worker_branches_submits_tasks_and_returns_waiting(
 
     expected_task = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     mock_get_task.assert_called_once_with(expected_task)
+
+
+@patch("orchestrator.core.beta.parallel.worker.pending_branch_indices", return_value=[1])
+@patch("orchestrator.core.services.tasks.get_celery_task")
+def test_worker_branches_only_submits_the_pending_branches(mock_get_task: MagicMock, _mock_pending: MagicMock) -> None:
+    """On a retry only the branches that did not succeed yet are submitted, each with its index and seed."""
+    mock_task = MagicMock()
+    mock_get_task.return_value = mock_task
+    fork_id = uuid4()
+    process_id = uuid4()
+
+    result = dispatch_worker_branches(
+        initial_state={"x": 1},
+        process_id=process_id,
+        current_user="test_user",
+        fork_step_id=fork_id,
+        is_task=False,
+        n_branches=3,
+        seeds=[{"item": "a"}, {"item": "b"}, {"item": "c"}],
+    )
+
+    assert isinstance(result, Waiting)
+    mock_task.delay.assert_called_once_with(process_id, 1, fork_id, {"x": 1, "item": "b"}, "test_user", {"item": "b"})

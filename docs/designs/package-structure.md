@@ -116,7 +116,7 @@ orchestrator/core/beta/
     ├── __init__.py      public API: parallel, map_parallel
     ├── dsl.py           parallel, map_parallel, make_parallel_step                        → workflow/parallel.py
     ├── branching.py     create_fork_step, update_fork_step, make_branch_dblogstep,
-    │                    collect_branch_results, succeeded_branch_indices, worst_status,
+    │                    collect_branch_results, pending_branch_indices, worst_status,
     │                    reconstruct_branch, branch_step_name                               → execution/branching/
     ├── engine.py        exec_parallel_branches (executor selection)                       → execution/parallel/
     ├── threadpool.py    _run_branch, run_threadpool_branches                              → execution/parallel/

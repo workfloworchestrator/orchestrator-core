@@ -20,10 +20,13 @@ step tree walk and the group-name check) are tested in ``test/unit_tests/test_wo
 
 from __future__ import annotations
 
+from unittest.mock import patch
+from uuid import uuid4
+
 import pytest
 
 from orchestrator.core.beta.parallel import map_parallel, parallel
-from orchestrator.core.beta.parallel.branching import branch_step_name, reconstruct_branch
+from orchestrator.core.beta.parallel.branching import branch_step_name, pending_branch_indices, reconstruct_branch
 from orchestrator.core.beta.parallel.branching import worst_status as worst_status
 from orchestrator.core.workflow import (
     AwaitingCallback,
@@ -173,3 +176,30 @@ def test_reconstruct_branch_of_map_parallel_returns_the_template(branch_index: i
 def test_branch_step_name_prefixes_the_branch_index(branch_index: int, step_name: str, expected: str) -> None:
     """A branch step row is named after its step, prefixed with the branch the step belongs to."""
     assert branch_step_name(branch_index, step_name) == expected
+
+
+# -- pending branches --
+
+
+@pytest.mark.parametrize(
+    "branch_results, expected",
+    [
+        pytest.param({0: Success({"a": 1}), 1: Failed({"error": "boom"})}, [1], id="only-the-failed-branch"),
+        pytest.param({0: Success({"a": 1}), 1: Waiting({"w": 1})}, [1], id="a-waiting-branch-runs-again"),
+        pytest.param({0: Failed({"error": "boom"}), 1: Failed({"error": "boom"})}, [0, 1], id="no-branch-succeeded"),
+        pytest.param({0: Success({"a": 1}), 1: Success({"b": 2})}, [], id="every-branch-succeeded"),
+    ],
+)
+def test_pending_branch_indices_skips_the_branches_that_succeeded(branch_results: dict, expected: list[int]) -> None:
+    """On a retry, a branch whose latest attempt succeeded is not run again; every other branch is."""
+    fork_step_id = uuid4()
+    with patch("orchestrator.core.beta.parallel.branching.collect_branch_results", return_value=branch_results):
+        assert pending_branch_indices(fork_step_id, len(branch_results)) == expected
+
+
+def test_pending_branch_indices_runs_every_branch_without_a_fork_step() -> None:
+    """Without a fork step no attempt was logged, so there is nothing to skip and nothing to look up."""
+    with patch("orchestrator.core.beta.parallel.branching.collect_branch_results") as mock_collect:
+        assert pending_branch_indices(None, 3) == [0, 1, 2]
+
+    mock_collect.assert_not_called()
