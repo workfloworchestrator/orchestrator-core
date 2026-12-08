@@ -52,6 +52,19 @@ class StoredHashes(NamedTuple):
     embedding_hash: str | None
 
 
+def _index_entity_id(entity_id: UUID) -> str:
+    """The lowercase canonical string of an entity id from the `ai_search_index` UUID column."""
+    return str(entity_id)
+
+
+def _source_entity_id(entity_id: str) -> str:
+    """The lowercase canonical string of a source primary key, via a `UUID()` round-trip.
+
+    A source table can spell the same UUID differently, e.g. in uppercase; the index column cannot.
+    """
+    return str(UUID(entity_id))
+
+
 @contextmanager
 def _maybe_begin(session: Session | None) -> Iterator[None]:
     if session is None:
@@ -413,10 +426,12 @@ class Indexer:
         # UUIDs never reach this point: the query above compares them against the UUID column, which rejects them.
         rows_by_canonical_id: dict[str, dict[str, StoredHashes]] = {}
         for entity_id, path, content_hash, embedding_hash in results:
-            rows_by_canonical_id.setdefault(str(entity_id), {})[str(path)] = StoredHashes(content_hash, embedding_hash)
+            rows_by_canonical_id.setdefault(_index_entity_id(entity_id), {})[str(path)] = StoredHashes(
+                content_hash, embedding_hash
+            )
 
         # A copy per spelling, so two spellings of one UUID never share a mutable inner dict.
-        return {eid: dict(rows_by_canonical_id.get(str(UUID(eid)), {})) for eid in entity_ids}
+        return {eid: dict(rows_by_canonical_id.get(_source_entity_id(eid), {})) for eid in entity_ids}
 
     def _embedding_hash(self, field: ExtractedField) -> str:
         """The hash that identifies the vector of an embeddable field."""
