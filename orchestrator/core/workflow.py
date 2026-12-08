@@ -219,30 +219,16 @@ class StepList(list[Step]):
             retval = type(self)(retval)
         return retval
 
-    def __rshift__(self, other: StepList | Step | dict) -> StepList:
+    def __rshift__(self, other: StepList | Step) -> StepList:
         if isinstance(other, Step):
             return StepList([*self, other])
         if isinstance(other, StepList):
             return StepList([*self, *other])
-        if isinstance(other, dict):
-            return self._rshift_dict(other)
         if hasattr(other, "__name__"):  # type:ignore[unreachable]
             raise ValueError(
                 f"Expected @step decorated function or type Step or StepList, got {type(other)} with name {other.__name__} instead."
             )
         raise ValueError(f"Expected @step decorated function or type Step or StepList, got {type(other)} instead.")
-
-    def _rshift_dict(self, other: dict) -> StepList:
-        from orchestrator.core.beta.parallel.dsl import make_parallel_step
-
-        if len(other) != 1:
-            raise ValueError("Parallel dict must have exactly one key (the name)")
-        name, value = next(iter(other.items()))
-        if not isinstance(name, str):
-            raise ValueError(f"Parallel dict key must be a string, got {type(name)}")
-        if isinstance(value, list) and all(isinstance(v, StepList) for v in value):
-            return StepList([*self, make_parallel_step(name, value)])
-        raise ValueError(f"Parallel dict value must be list[StepList], got {type(value)}")
 
     def __str__(self) -> str:
         return f"StepList [{', '.join(x.name for x in self)}]"

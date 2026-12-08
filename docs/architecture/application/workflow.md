@@ -160,16 +160,6 @@ Parallel execution supports two backends:
 
 Use when the set of branches is known at definition time (e.g., always provision port A and port B together).
 
-**Dict naming** — one key with a list of branches (the dict form is beta too):
-```python
-@create_workflow(...)
-def create_dual_port():
-    return init >> {
-        "Provision ports": [begin >> provision_port_a, begin >> provision_port_b]
-    } >> link_ports >> done
-```
-
-**Explicit `parallel()` function** (for advanced options like `retry_auth_callback`):
 ```python
 from orchestrator.core.beta.parallel import parallel
 
@@ -183,7 +173,7 @@ def create_dual_port():
     return init >> par >> link_ports >> done
 ```
 
-Every parallel step has an explicit name, either as the dict key or as the first argument of `parallel()` and
+Every parallel step has an explicit name, the first argument of `parallel()` and
 `map_parallel()`.
 
 #### Dynamic parallel — one branch per item {: .beta }
