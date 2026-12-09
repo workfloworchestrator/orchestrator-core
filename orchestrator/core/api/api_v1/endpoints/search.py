@@ -294,6 +294,12 @@ async def list_paths(
     prefix: str = Query("", min_length=0),
     q: str | None = Query(None, description="Query for path suggestions"),
     entity_type: EntityType = Query(EntityType.SUBSCRIPTION),
+    limit: int | None = Query(
+        None,
+        ge=1,
+        le=10,
+        description="Maximum number of fields (leaves), each with all of its paths. Omit to return every field.",
+    ),
     session: AsyncSession = Depends(get_async_session),
 ) -> PathsResponse:
 
@@ -310,7 +316,7 @@ async def list_paths(
     execute_result = await session.execute(stmt)
     rows = execute_result.all()
 
-    leaves, components = process_path_rows(rows)
+    leaves, components = process_path_rows(rows, leaf_limit=limit)
     return PathsResponse(leaves=leaves, components=components)
 
 

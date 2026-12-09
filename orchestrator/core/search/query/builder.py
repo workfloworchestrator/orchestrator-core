@@ -12,6 +12,7 @@
 # limitations under the License.
 
 from collections import defaultdict
+from itertools import islice
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -142,7 +143,7 @@ def _clean_path_segments(path: str) -> list[str]:
     return [seg for seg in path.split(".") if not (seg.isdigit() or seg == LIST_INDEX_WILDCARD)]
 
 
-def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[ComponentInfo]]:
+def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tuple[list[LeafInfo], list[ComponentInfo]]:
     """Process query results to extract leaves and components information.
 
     Parameters
@@ -150,6 +151,9 @@ def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[Compone
     rows : Sequence[Row]
         Database rows containing path and value_type information, in ranking order. Leaves are returned in the
         order they first appear in `rows`, each with all of its paths.
+    leaf_limit : int | None
+        Keep only the first `leaf_limit` leaves, each with all of its paths. Counting leaves rather than rows
+        keeps a field with many paths from filling the limit. None keeps all leaves.
 
     Paths that differ only in a list index are returned once, with the index replaced by the list-index wildcard
     (`subscription.port.*.node.name`); a filter on that path matches every list element.
@@ -178,7 +182,7 @@ def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[Compone
 
     leaves = [
         LeafInfo(name=leaf, ui_types=list(types), paths=sorted(leaves_paths_dict[leaf]))
-        for leaf, types in leaves_dict.items()
+        for leaf, types in islice(leaves_dict.items(), leaf_limit)
     ]
     # All segments except the first/last are components
     components_set = {
