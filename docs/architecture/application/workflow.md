@@ -150,10 +150,7 @@ The workflow engine supports two kinds of parallel execution, both implemented a
 > **Beta.** Parallel steps are a beta feature: import them from `orchestrator.core.beta.parallel`. The API may change
 > incompatibly in a minor release; each such change is listed in the changelog and the upgrade guide.
 
-Parallel execution supports two backends:
-
-- **ThreadPool** (default): Branches run in-process using a `ThreadPoolExecutor`. Each branch thread gets its own database session via `db.database_scope()`.
-- **Celery** (distributed): When `EXECUTOR=celery`, each branch is submitted as a separate Celery task. The parent workflow suspends (`Waiting`) until all branches complete. The last branch to finish atomically detects completion and resumes the parent workflow.
+Parallel steps only run with the Celery executor (`EXECUTOR=celery`); see *Execution* below.
 
 #### Static parallel — fixed branches {: .beta }
 <!-- diataxis: reference -->
@@ -168,8 +165,7 @@ def create_dual_port():
     par = parallel("Provision ports",
                    begin >> provision_port_a,
                    begin >> provision_port_b,
-                   retry_auth_callback=my_callback,
-                   max_concurrency=4)
+                   retry_auth_callback=my_callback)
     return init >> par >> link_ports >> done
 ```
 
@@ -219,25 +215,15 @@ Seed keys are injected into the branch's initial state as input-only context for
 <!-- diataxis: reference -->
 
 - **State isolation**: Each branch receives a deep copy of the input state. Mutations in one branch do not affect other branches.
-- **Concurrent execution**: With ThreadPool, `max_concurrency` defaults to `MAX_WORKERS` and bounds the threadpool executor's threads per fork. With Celery (`EXECUTOR=celery`, `ExecutorType.WORKER`), each pending branch is submitted as a task; `max_concurrency` is ignored and worker concurrency controls execution.
+- **Execution**: Parallel steps need the Celery executor (`EXECUTOR=celery`). Each branch is a separate Celery task; the parent workflow waits until every branch has finished, and the last branch to finish resumes the parent. How many branches run at the same time is set by the concurrency of the Celery workers. On any other executor a parallel step fails when it runs, with `ParallelStepsUnsupportedError`.
 - **Per-branch DB logging**: Each branch writes its own `ProcessStepTable` rows, linked to the parent fork step via `ProcessStepRelationTable`. This gives fine-grained visibility into branch execution and enables the UI to render parallel branches as a tree.
 - **No state merging**: Branch results are **not** merged back into the main workflow state. Each branch's final state is persisted in its own `ProcessStepTable` row, linked to the fork step via `ProcessStepRelationTable`. The main workflow continues with its pre-fork state. Branch results are accessible via the DB (and visible in the UI) but do not pollute the parent state.
-- **Error propagation**: If any branch fails, the entire parallel group fails. All branches run to completion before the worst status is determined. Status priority is: Failed > Waiting > Suspend > AwaitingCallback > Success.
+- **Error propagation**: If any branch fails, the entire parallel group fails. All branches run to completion before the worst status is determined. Status priority is: Failed > Waiting > Suspend > AwaitingCallback > Success. A group that does not succeed gives its status to the process (failed, waiting or suspended); the process is then not resumed. After a failed group, a retry starts at the parallel step and runs only the branches that did not succeed.
+- **Known limitations** (tracked in [#1780](https://github.com/workfloworchestrator/orchestrator-core/issues/1780)): do not put a parallel step inside another parallel step or inside a `step_group`. The workflow then does not continue correctly after the group: the next step can be skipped, branch state can end up in the main state, or the process can complete although a branch failed. After a group in which a branch waits, a resume runs every branch again, also the branches that already succeeded.
 - **No user interaction in branches**: Parallel branches must not contain `inputstep` or `callback_step` steps. This is validated at workflow definition time.
 - **Logging**: The parallel group creates a fork step in the process log, named after the parallel step's name. That name is required and must be unique within the workflow; it is the step's only identifier at runtime. Branch sub-steps appear as child rows linked via `ProcessStepRelationTable`.
 - **Three or more branches**: Pass more branches to `parallel(name, a, b, c)`, or add more entries to the dict's list.
-- **Empty list** (`map_parallel`): An empty `items_key` list returns `Success` with the unchanged state — no threads are created.
-
-**Database connection pool sizing**: ThreadPool `max_concurrency` must be positive. The synchronous database
-connection pool is shared with HTTP requests, the scheduler and other non-fork users; one process-level
-`max(4, capacity // 4)` connections are excluded from fork budgets for them, where `capacity = pool_size +
-max_overflow`. Each fork allows `max(1, (capacity - reserve) // MAX_WORKERS - 1)` threads, reducing but not
-guaranteeing against database connection pool exhaustion.
-The final `- 1` covers the parent connection; fork create/update scopes do not overlap running branches, so their
-extra slack is not a permanent reservation. A request above the budget is throttled; an explicit value logs once
-per fork, while a capped default logs once per process for each `(capacity, MAX_WORKERS)` combination. High
-`MAX_WORKERS` values may fall back to serial forks. With defaults (capacity 70, `MAX_WORKERS=5`), the budget is 9
-and the default request is 5. Nested forks and multiple processes are not globally bounded.
+- **Empty list** (`map_parallel`): An empty `items_key` list returns `Success` with the unchanged state — no branch tasks are dispatched.
 
 #### Database schema
 <!-- diataxis: -->

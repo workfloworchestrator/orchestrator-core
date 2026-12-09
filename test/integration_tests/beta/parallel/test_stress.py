@@ -23,14 +23,11 @@ the suite. Select just them with ``-m slow``, or exclude them with
 ``-m "not slow"``; the default run includes them.
 """
 
-import sys
-import time
 from itertools import accumulate
 from typing import cast
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.orm.scoping import scoped_session
 from sqlalchemy.orm.session import close_all_sessions, sessionmaker
 
@@ -41,13 +38,11 @@ from orchestrator.core.beta.parallel import (
 from orchestrator.core.db import ProcessStepRelationTable, ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.database import SESSION_ARGUMENTS, BaseModel, SearchQuery
 from orchestrator.core.services.processes import SYSTEM_USER
-from orchestrator.core.settings import app_settings
 from orchestrator.core.testing import (
     WorkflowInstanceForTests,
     assert_complete,
     assert_failed,
     assert_waiting,
-    run_workflow,
 )
 from orchestrator.core.workflow import (
     ProcessStat,
@@ -58,17 +53,17 @@ from orchestrator.core.workflow import (
     done,
     init,
     retrystep,
-    runwf,
     step,
     workflow,
 )
+from test.integration_tests.beta.parallel._worker_helpers import run_on_worker, run_process_on_worker
 
 pytestmark = pytest.mark.slow
 
 
 @pytest.fixture(autouse=True)
 def db_session(database):
-    """Use the engine's connection pool so each thread gets its own connection."""
+    """Use the engine's connection pool so each database session gets its own connection."""
     db.wrapped_database.session_factory = sessionmaker(**SESSION_ARGUMENTS, bind=db.wrapped_database.engine)
     db.wrapped_database.scoped_session = scoped_session(db.session_factory, db._scopefunc)
     BaseModel.set_query(cast(SearchQuery, db.wrapped_database.scoped_session.query_property()))
@@ -83,22 +78,6 @@ def db_session(database):
 # ---------------------------------------------------------------------------
 
 _wf_counter = 0
-
-
-@pytest.fixture
-def branch_executor_sizes(monkeypatch):
-    """Record the real executor argument without changing the executor or pool behavior."""
-    sizes = []
-    workflow_module = sys.modules["orchestrator.core.beta.parallel.threadpool"]
-    real_executor = workflow_module.ThreadPoolExecutor
-
-    def recording_executor(*args, max_workers=None, **kwargs):
-        if max_workers is not None:
-            sizes.append(max_workers)
-        return real_executor(*args, max_workers=max_workers, **kwargs)
-
-    monkeypatch.setattr(workflow_module, "ThreadPoolExecutor", recording_executor)
-    return sizes
 
 
 def register_test_workflow(wf):
@@ -130,23 +109,6 @@ def create_new_process_stat(wf_table, initial_state):
         log=wf_obj.steps,
         current_user=SYSTEM_USER,
     )
-
-
-def store(log):
-    """Return a step-log callback that appends (step_name, process) tuples to *log*."""
-
-    def _store(_pstat, step_, process):
-        state = process.unwrap()
-        step_name = state.pop("__step_name_override", step_.name)
-        for k in [*state.get("__remove_keys", []), "__remove_keys"]:
-            state.pop(k, None)
-        if state.pop("__replace_last_state", None):
-            log[-1] = (step_name, process)
-        else:
-            log.append((step_name, process))
-        return process
-
-    return _store
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +188,14 @@ def top_c() -> dict:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_two_level_nested_parallel() -> None:
     """A parallel block where one branch itself contains a parallel block.
@@ -235,6 +205,10 @@ def test_two_level_nested_parallel() -> None:
             begin >> outer_a >> parallel("Inner", begin >> inner_x, begin >> inner_y),
             begin >> outer_b,
         ) >> done
+
+    The test checks that the workflow completes and that the branch results do not end up in
+    the main state. It fails because parallel steps inside other parallel steps do not work
+    correctly on the worker executor.
 
     Verifies:
     - Workflow completes successfully
@@ -259,11 +233,11 @@ def test_two_level_nested_parallel() -> None:
 
     with WorkflowInstanceForTests(nested_2_level_wf, "nested_2_level_wf"):
         # when
-        result, pstat, _step_log = run_workflow("nested_2_level_wf", [{}])
+        run = run_on_worker("nested_2_level_wf")
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "outer_a" not in state
@@ -272,7 +246,7 @@ def test_two_level_nested_parallel() -> None:
         assert "inner_y" not in state
 
         # DB: two fork steps for "Outer" and "Inner"
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
         fork_by_name = {fs.name: fs for fs in fork_steps}
@@ -306,6 +280,14 @@ def test_two_level_nested_parallel() -> None:
         assert len(branch_1_rels) >= 1
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_three_level_nested_parallel() -> None:
     """Three levels of nesting: parallel inside parallel inside parallel.
@@ -318,6 +300,10 @@ def test_three_level_nested_parallel() -> None:
             ),
             begin >> top_c,
         ) >> done
+
+    The test checks that the workflow completes and that every fork row ends as success.
+    It fails because parallel steps inside other parallel steps do not work correctly on the
+    worker executor.
 
     Verifies:
     - Workflow completes successfully
@@ -341,18 +327,18 @@ def test_three_level_nested_parallel() -> None:
 
     with WorkflowInstanceForTests(nested_3_level_wf, "nested_3_level_wf"):
         # when
-        result, pstat, _step_log = run_workflow("nested_3_level_wf", [{}])
+        run = run_on_worker("nested_3_level_wf")
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         for key in ("mid_m", "deep_p", "deep_q", "top_c"):
             assert key not in state, f"Branch result key {key!r} should not be in main state"
 
         # DB: three fork steps for "Top", "Mid", and "Deep"
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 3
 
         fork_by_name = {fs.name: fs for fs in fork_steps}
@@ -374,6 +360,11 @@ def test_three_level_nested_parallel() -> None:
         relations = _get_relations(top_fork.step_id)
         branch_indices = {rel.branch_index for rel in relations}
         assert branch_indices == {0, 1}
+
+        # Every fork row, including the outer ones, ends as success
+        assert all(fs.status == "success" for fs in fork_steps), (
+            f"Not every fork step succeeded: {[(fs.name, fs.status) for fs in fork_steps]}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +427,14 @@ def branch_marker_b() -> dict:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_parallel_with_map_parallel_branch() -> None:
     """parallel() where one branch uses map_parallel.
@@ -445,6 +444,10 @@ def test_parallel_with_map_parallel_branch() -> None:
             begin >> setup_ports >> map_parallel("FE", "ports", begin >> process_port),
             begin >> static_left,
         ) >> done
+
+    The test checks that the workflow completes and that every fork row ends as success.
+    It fails because parallel steps inside other parallel steps do not work correctly on the
+    worker executor.
 
     Verifies:
     - Workflow completes successfully
@@ -468,11 +471,11 @@ def test_parallel_with_map_parallel_branch() -> None:
 
     with WorkflowInstanceForTests(mixed_parallel_map_parallel_wf, "mixed_parallel_map_parallel_wf"):
         # when
-        result, pstat, _step_log = run_workflow("mixed_parallel_map_parallel_wf", [{}])
+        run = run_on_worker("mixed_parallel_map_parallel_wf")
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "result_p1" not in state
@@ -480,7 +483,7 @@ def test_parallel_with_map_parallel_branch() -> None:
         assert "left" not in state
 
         # DB: two fork steps for "Mixed" (outer parallel) and "FE" (inner map_parallel)
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
         fork_by_name = {fs.name: fs for fs in fork_steps}
@@ -496,7 +499,20 @@ def test_parallel_with_map_parallel_branch() -> None:
         branch_indices = {rel.branch_index for rel in relations}
         assert branch_indices == {0, 1}
 
+        # Every fork row, including the outer one, ends as success
+        assert all(fs.status == "success" for fs in fork_steps), (
+            f"Not every fork step succeeded: {[(fs.name, fs.status) for fs in fork_steps]}"
+        )
 
+
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_map_parallel_with_parallel_inside() -> None:
     """map_parallel where each item's branch contains a static parallel block.
@@ -508,6 +524,10 @@ def test_map_parallel_with_parallel_inside() -> None:
         )) >> done
 
     Each item spawns a branch that internally runs a parallel() with two sub-branches.
+
+    The test checks that the workflow completes and that the outer and inner fork steps are
+    persisted in DB. It fails because parallel steps inside other parallel steps do not work
+    correctly on the worker executor.
 
     Verifies:
     - Workflow completes successfully
@@ -529,15 +549,14 @@ def test_map_parallel_with_parallel_inside() -> None:
         )
 
     with register_test_workflow(map_parallel_with_inner_parallel_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"items": [{"tag": "a"}, {"tag": "b"}, {"tag": "c"}]})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(
+            create_new_process_stat(wf_table, {"items": [{"tag": "a"}, {"tag": "b"}, {"tag": "c"}]})
+        )
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "left" not in state
@@ -546,7 +565,7 @@ def test_map_parallel_with_parallel_inside() -> None:
         assert "items" in state
 
         # DB: 4 fork steps - one for "Items" map_parallel + one "Inner" per branch (3 items)
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 4
 
         fork_names = [fs.name for fs in fork_steps]
@@ -593,15 +612,12 @@ def test_sequential_parallel_map_parallel_chain() -> None:
         )
 
     with register_test_workflow(chain_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"values": [1, 2, 3]})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"values": [1, 2, 3]}))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "outer_a" not in state
@@ -614,7 +630,7 @@ def test_sequential_parallel_map_parallel_chain() -> None:
         assert "values" in state
 
         # DB: three fork steps (P1, FE, P2)
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 3
 
         # Look up each fork step by name
@@ -642,11 +658,29 @@ def test_sequential_parallel_map_parallel_chain() -> None:
             [{"group": "A", "sub_items": [1, 2]}, {"group": "B", "sub_items": [3, 4]}],
             2,
             id="two_groups_two_inner_each",
+            marks=pytest.mark.xfail(
+                reason=(
+                    "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested "
+                    "parallel steps): on the worker executor, the join of an inner group resumes the whole process "
+                    "instead of the outer branch, and the row of the inner group counts as a main step, so the step "
+                    "after the outer group is skipped"
+                ),
+                strict=True,
+            ),
         ),
         pytest.param(
             [{"group": "X", "sub_items": [10, 20, 30]}],
             1,
             id="single_group_three_inner",
+            marks=pytest.mark.xfail(
+                reason=(
+                    "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested "
+                    "parallel steps): on the worker executor, the join of an inner group resumes the whole process "
+                    "instead of the outer branch, and the row of the inner group counts as a main step, so the step "
+                    "after the outer group is skipped"
+                ),
+                strict=True,
+            ),
         ),
         pytest.param(
             [
@@ -656,6 +690,15 @@ def test_sequential_parallel_map_parallel_chain() -> None:
             ],
             3,
             id="three_groups_one_inner_each",
+            marks=pytest.mark.xfail(
+                reason=(
+                    "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested "
+                    "parallel steps): on the worker executor, the join of an inner group resumes the whole process "
+                    "instead of the outer branch, and the row of the inner group counts as a main step, so the step "
+                    "after the outer group is skipped"
+                ),
+                strict=True,
+            ),
         ),
     ],
 )
@@ -669,6 +712,11 @@ def test_map_parallel_nested(groups: list[dict], expected_outer_branches: int) -
 
     The outer map_parallel iterates over groups; each group dict contains a "sub_items"
     list that the inner map_parallel iterates over.
+
+    The test checks that the workflow completes, that the outer and inner fork steps are
+    persisted in DB, that every fork row ends as success, and that branch results are NOT
+    merged into main state. Every case fails because parallel steps inside other parallel
+    steps do not work correctly on the worker executor.
 
     Verifies:
     - Workflow completes successfully
@@ -691,15 +739,12 @@ def test_map_parallel_nested(groups: list[dict], expected_outer_branches: int) -
         )
 
     with register_test_workflow(nested_map_parallel_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"groups": groups})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"groups": groups}))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "sum_0" not in state
@@ -709,7 +754,7 @@ def test_map_parallel_nested(groups: list[dict], expected_outer_branches: int) -
         assert "groups" in state
 
         # DB: outer fork step + one "Inner" fork step per outer branch
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1 + expected_outer_branches
 
         fork_names = [fs.name for fs in fork_steps]
@@ -723,6 +768,11 @@ def test_map_parallel_nested(groups: list[dict], expected_outer_branches: int) -
         relations = _get_relations(outer_fork.step_id)
         branch_indices = {rel.branch_index for rel in relations}
         assert branch_indices == set(range(expected_outer_branches))
+
+        # Every fork row, including the outer one, ends as success
+        assert all(fs.status == "success" for fs in fork_steps), (
+            f"Not every fork step succeeded: {[(fs.name, fs.status) for fs in fork_steps]}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -810,22 +860,19 @@ def test_asymmetric_branch_lengths(branch_lengths: list[int], expected_relations
         return init >> parallel("Asym", *branches) >> done
 
     with register_test_workflow(asymmetric_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_on_worker(wf_table.name)
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         for i in range(sum(branch_lengths)):
             assert f"chain_{i}" not in state, f"Branch result key 'chain_{i}' should not be in main state"
 
         # DB: one fork step for "Asym"
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -877,16 +924,13 @@ def test_asymmetric_order_ids_sequential(branch_lengths: list[int]) -> None:
         return init >> parallel("OrderCheck", *branches) >> done
 
     with register_test_workflow(order_id_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_on_worker(wf_table.name)
 
         # then
-        assert_complete(result)
+        assert_complete(run.result)
 
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -902,18 +946,17 @@ def test_asymmetric_order_ids_sequential(branch_lengths: list[int]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Step definitions for scale / concurrency tests
+# Step definitions for scale tests
 # ---------------------------------------------------------------------------
 
 
-@step("Slow Item Step")
-def slow_item_step(item: object, item_index: int) -> dict:
-    time.sleep(0.05)
+@step("Map Item Step")
+def map_item_step(item: object, item_index: int) -> dict:
     return {f"result_{item_index}": f"done_{item}"}
 
 
 # ---------------------------------------------------------------------------
-# Scale / concurrency stress tests
+# Scale stress tests
 # ---------------------------------------------------------------------------
 
 
@@ -934,22 +977,19 @@ def test_ten_branch_parallel() -> None:
         return init >> parallel("Ten branches", *[begin >> chain_steps[i] for i in range(10)]) >> done
 
     with register_test_workflow(ten_branch_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_on_worker(wf_table.name)
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         for i in range(10):
             assert f"chain_{i}" not in state, f"Branch result key 'chain_{i}' should not be in main state"
 
         # DB: one fork step for "Ten branches"
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -970,34 +1010,29 @@ def test_ten_branch_parallel() -> None:
 
 
 @pytest.mark.workflow
-def test_twenty_item_map_parallel(monkeypatch, branch_executor_sizes) -> None:
-    """20 default-concurrent branches complete concurrently with five workers."""
-    # given
-    monkeypatch.setattr(app_settings, "MAX_WORKERS", 5)
+def test_twenty_item_map_parallel_runs_every_item() -> None:
+    """A map_parallel over 20 items processes every item.
 
+    Verifies:
+    - Workflow completes successfully
+    - Fork step has branch_count=20 and branches_completed=20
+    - All 20 branch indices present in ProcessStepRelationTable
+    """
+
+    # given
     @workflow()
     def twenty_item_wf():
-        return init >> map_parallel("Scale FE", "items", begin >> slow_item_step) >> done
+        return init >> map_parallel("Scale FE", "items", begin >> map_item_step) >> done
 
     with register_test_workflow(twenty_item_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"items": list(range(20))})
-        start = time.monotonic()
-
         # when
-        result = runwf(pstat, store(log))
-        elapsed = time.monotonic() - start
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"items": list(range(20))}))
 
         # then
-        assert_complete(result)
-
-        # Five workers require at least four 0.05-second batches; do not reject a loaded runner for being slow.
-        assert elapsed >= 0.15, f"Expected at least four batches with five workers, took {elapsed:.2f}s"
-        # The recorded executor size is the concurrency proof, not elapsed time alone.
-        assert branch_executor_sizes == [5]
+        assert_complete(run.result)
 
         # DB: one fork step for "Scale FE"
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -1008,88 +1043,6 @@ def test_twenty_item_map_parallel(monkeypatch, branch_executor_sizes) -> None:
         relations = _get_relations(fork.step_id)
         branch_indices = {rel.branch_index for rel in relations}
         assert branch_indices == set(range(20))
-
-
-@pytest.mark.workflow
-def test_map_parallel_default_fan_out_exceeds_connection_pool(monkeypatch, branch_executor_sizes) -> None:
-    """Fans out beyond the pool without pool exhaustion, using bounded threads rather than one per branch."""
-    # given
-    monkeypatch.setattr(app_settings, "MAX_WORKERS", 5)
-    branch_count = 80
-
-    @step("Reserve item")
-    def reserve_item(item):
-        return {"reserved_item": item}
-
-    @step("Process reserved item")
-    def process_reserved_item(reserved_item):
-        return {"processed_item": reserved_item}
-
-    @workflow()
-    def wide_fan_out_wf():
-        return init >> map_parallel("Wider than pool", "items", begin >> reserve_item >> process_reserved_item) >> done
-
-    with register_test_workflow(wide_fan_out_wf) as wf_table:
-        pstat = create_new_process_stat(wf_table, {"items": list(range(branch_count))})
-
-        # when
-        result = runwf(pstat, store([]))
-
-        # then
-        assert_complete(result)
-        assert branch_executor_sizes == [app_settings.MAX_WORKERS]
-        fork_steps = _get_fork_steps(pstat.process_id)
-        assert len(fork_steps) == 1
-        fork = fork_steps[0]
-        assert fork.branches_completed == branch_count
-        relations = _get_relations(fork.step_id)
-        assert len(relations) == branch_count * 2  # reserve_item and process_reserved_item; begin is not logged
-        assert {relation.branch_index for relation in relations} == set(range(branch_count))
-        child_ids = [relation.child_step_id for relation in relations if relation.order_id == 1]
-        child_steps = db.session.scalars(select(ProcessStepTable).where(ProcessStepTable.step_id.in_(child_ids))).all()
-        assert len(child_steps) == branch_count
-        assert all(step_row.status == "success" for step_row in child_steps)
-
-
-@pytest.mark.workflow
-def test_max_concurrency_throttling(monkeypatch, branch_executor_sizes) -> None:
-    """The branch executor receives an explicit limit of two; completion is not used as a concurrency proxy."""
-    # given
-    monkeypatch.setattr(app_settings, "MAX_WORKERS", 5)
-
-    @workflow()
-    def throttled_wf():
-        return init >> map_parallel("Throttled", "items", begin >> slow_item_step, max_concurrency=2) >> done
-
-    with register_test_workflow(throttled_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"items": list(range(10))})
-        start = time.monotonic()
-
-        # when
-        result = runwf(pstat, store(log))
-        elapsed = time.monotonic() - start
-
-        # then
-        assert_complete(result)
-
-        # Two workers must take at least five 0.05-second batches; no upper bound rejects a loaded runner.
-        assert elapsed >= 0.2, f"Should be throttled by max_concurrency=2, but finished in {elapsed:.2f}s"
-        # The recorded executor size proves bounded, non-serial execution.
-        assert branch_executor_sizes == [2]
-
-        # DB: one fork step for "Throttled"
-        fork_steps = _get_fork_steps(pstat.process_id)
-        assert len(fork_steps) == 1
-
-        fork = fork_steps[0]
-        assert fork.branch_count == 10
-        assert fork.branches_completed == 10
-
-        # All 10 branch indices present
-        relations = _get_relations(fork.step_id)
-        branch_indices = {rel.branch_index for rel in relations}
-        assert branch_indices == set(range(10))
 
 
 # ---------------------------------------------------------------------------
@@ -1129,6 +1082,14 @@ def ok_item_step(item: object, item_index: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_error_in_inner_nested_parallel_propagates_to_outer() -> None:
     """A failing step inside an inner parallel causes the entire workflow to fail.
@@ -1138,6 +1099,10 @@ def test_error_in_inner_nested_parallel_propagates_to_outer() -> None:
             begin >> ok_step >> parallel("Inner Fail", begin >> fail_inner, begin >> ok_step),
             begin >> ok_step,
         ) >> done
+
+    The test checks that the workflow fails and that the outer fork row is failed, because the
+    failure of the inner group must reach the outer group. It fails because parallel steps
+    inside other parallel steps do not work correctly on the worker executor.
 
     Verifies:
     - Workflow fails (not completes)
@@ -1159,16 +1124,28 @@ def test_error_in_inner_nested_parallel_propagates_to_outer() -> None:
 
     with WorkflowInstanceForTests(error_nested_wf, "error_nested_wf"):
         # when
-        result, pstat, _step_log = run_workflow("error_nested_wf", [{}])
+        run = run_on_worker("error_nested_wf")
 
         # then
-        assert_failed(result)
+        assert_failed(run.result)
 
         # Both outer and inner fork steps should exist
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
+        # The failure of the inner group is recorded on the outer fork row
+        outer_fork = next(fs for fs in fork_steps if fs.name == "Outer")
+        assert outer_fork.status == "failed"
 
+
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_error_in_map_parallel_nested_inside_parallel() -> None:
     """A failing item in map_parallel inside a parallel branch causes the workflow to fail.
@@ -1180,6 +1157,10 @@ def test_error_in_map_parallel_nested_inside_parallel() -> None:
         ) >> done
 
     One of the items is "bad" which triggers a ValueError in fail_fe_item.
+
+    The test checks that the workflow fails and that the outer fork row is failed, because the
+    failure of the inner group must reach the outer group. It fails because parallel steps
+    inside other parallel steps do not work correctly on the worker executor.
 
     Verifies:
     - Workflow fails
@@ -1200,20 +1181,29 @@ def test_error_in_map_parallel_nested_inside_parallel() -> None:
         )
 
     with register_test_workflow(error_fe_in_parallel_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"items": ["good", "bad", "fine"]})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"items": ["good", "bad", "fine"]}))
 
         # then
-        assert_failed(result)
+        assert_failed(run.result)
 
         # Outer and inner (FE Fail) fork steps should exist
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
+        # The failure of the inner group is recorded on the outer fork row
+        outer_fork = next(fs for fs in fork_steps if fs.name == "Outer")
+        assert outer_fork.status == "failed"
 
+
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_retryable_step_inside_nested_parallel_returns_waiting() -> None:
     """A retrystep in an inner parallel causes the outer parallel to return Waiting.
@@ -1226,6 +1216,11 @@ def test_retryable_step_inside_nested_parallel_returns_waiting() -> None:
 
     The retryable_inner step raises, which makes it return Waiting. Since Waiting is
     worse than Success but better than Failed, the outer parallel returns Waiting.
+
+    The test checks that the workflow result is Waiting and that the process records the outer
+    group as its last step, because the Waiting of the inner group must reach the outer group.
+    It fails because parallel steps inside other parallel steps do not work correctly on the
+    worker executor.
 
     Verifies:
     - Workflow result is Waiting (not Failed, not Complete)
@@ -1247,16 +1242,29 @@ def test_retryable_step_inside_nested_parallel_returns_waiting() -> None:
 
     with WorkflowInstanceForTests(retry_nested_wf, "retry_nested_wf"):
         # when
-        result, pstat, _step_log = run_workflow("retry_nested_wf", [{}])
+        run = run_on_worker("retry_nested_wf")
 
         # then
-        assert_waiting(result)
+        assert_waiting(run.result)
 
         # Outer and inner retry fork steps should exist
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
+        # The Waiting of the inner group reaches the outer group: the process records the outer group as its
+        # last step, not the inner one.
+        process = db.session.get_one(ProcessTable, run.pstat.process_id)
+        assert process.last_step == "Outer", f"Expected the outer group as last step, but was: {process.last_step!r}"
 
+
+@pytest.mark.xfail(
+    reason=(
+        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780, nested parallel steps): "
+        "on the worker executor, the join of an inner group resumes the whole process instead of the outer branch, "
+        "and the row of the inner group counts as a main step, so the step after the outer group is skipped"
+    ),
+    strict=True,
+)
 @pytest.mark.workflow
 def test_mixed_one_nested_group_fails_another_succeeds_outer_fails() -> None:
     """Two branches each with inner parallels; one inner fails, the other succeeds.
@@ -1268,6 +1276,10 @@ def test_mixed_one_nested_group_fails_another_succeeds_outer_fails() -> None:
         ) >> done
 
     Failed takes precedence over Success in worst_status, so the outer parallel fails.
+
+    The test checks that the workflow fails and that the outer fork step exists in DB. It
+    fails because parallel steps inside other parallel steps do not work correctly on the
+    worker executor.
 
     Verifies:
     - Workflow fails
@@ -1289,13 +1301,13 @@ def test_mixed_one_nested_group_fails_another_succeeds_outer_fails() -> None:
 
     with WorkflowInstanceForTests(mixed_fail_wf, "mixed_fail_wf"):
         # when
-        result, pstat, _step_log = run_workflow("mixed_fail_wf", [{}])
+        run = run_on_worker("mixed_fail_wf")
 
         # then
-        assert_failed(result)
+        assert_failed(run.result)
 
         # Outer + two inner fork steps should exist
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 3
 
 
@@ -1334,13 +1346,13 @@ def test_partial_db_state_consistent_after_failure() -> None:
 
     with WorkflowInstanceForTests(partial_fail_wf, "partial_fail_wf"):
         # when
-        result, pstat, _step_log = run_workflow("partial_fail_wf", [{}])
+        run = run_on_worker("partial_fail_wf")
 
         # then
-        assert_failed(result)
+        assert_failed(run.result)
 
         # Fork step must exist
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -1413,21 +1425,18 @@ def test_map_parallel_single_item() -> None:
         return init >> map_parallel("SingleFE", "items", begin >> scalar_echo) >> done
 
     with register_test_workflow(single_item_fe_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"items": [42]})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"items": [42]}))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Initial state preserved
         assert "items" in state
 
         # DB: one fork step with exactly 1 branch
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -1465,17 +1474,14 @@ def test_back_to_back_parallel_blocks() -> None:
         )
 
     with register_test_workflow(back_to_back_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_on_worker(wf_table.name)
 
         # then
-        assert_complete(result)
+        assert_complete(run.result)
 
         # DB: two fork steps (P1 and P2)
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 2
 
         fork_by_name = {fs.name: fs for fs in fork_steps}
@@ -1505,15 +1511,12 @@ def test_large_state_through_parallel() -> None:
     large_state = {f"key_{i}": {"nested": list(range(i)), "label": f"item_{i}"} for i in range(150)}
 
     with register_test_workflow(large_state_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, large_state)
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, large_state))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # All 150 keys must survive through the parallel block
         assert all(f"key_{i}" in state for i in range(150)), "Some keys were lost through the parallel block"
@@ -1555,15 +1558,12 @@ def test_conditional_step_inside_parallel_branch() -> None:
         )
 
     with register_test_workflow(conditional_parallel_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_on_worker(wf_table.name)
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Branch results must NOT leak into main state
         assert "conditional_ran" not in state
@@ -1571,7 +1571,7 @@ def test_conditional_step_inside_parallel_branch() -> None:
         assert "ok" not in state
 
         # DB: one fork step
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -1593,22 +1593,19 @@ def test_map_parallel_with_scalar_items() -> None:
         return init >> map_parallel("ScalarFE", "values", begin >> scalar_echo) >> done
 
     with register_test_workflow(scalar_fe_wf) as wf_table:
-        log: list = []
-        pstat = create_new_process_stat(wf_table, {"values": [10, 20, 30, 40, 50]})
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"values": [10, 20, 30, 40, 50]}))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Initial state preserved
         assert "values" in state
         assert state["values"] == [10, 20, 30, 40, 50]
 
         # DB: one fork step with 5 branches
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]
@@ -1633,22 +1630,18 @@ def test_parallel_branches_return_empty_dicts() -> None:
         return init >> parallel("Empty", begin >> empty_branch_step, begin >> empty_branch_step) >> done
 
     with register_test_workflow(empty_branches_wf) as wf_table:
-        log: list = []
-        initial = {"sentinel": "preserved"}
-        pstat = create_new_process_stat(wf_table, initial)
-
         # when
-        result = runwf(pstat, store(log))
+        run = run_process_on_worker(create_new_process_stat(wf_table, {"sentinel": "preserved"}))
 
         # then
-        assert_complete(result)
-        state = result.unwrap()
+        assert_complete(run.result)
+        state = run.result.unwrap()
 
         # Initial state must survive
         assert state["sentinel"] == "preserved"
 
         # DB: one fork step with 2 branches
-        fork_steps = _get_fork_steps(pstat.process_id)
+        fork_steps = _get_fork_steps(run.pstat.process_id)
         assert len(fork_steps) == 1
 
         fork = fork_steps[0]

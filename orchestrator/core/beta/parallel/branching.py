@@ -11,11 +11,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Branch execution support shared by every executor.
+"""Branch execution support for the worker executor.
 
 Handles the fork step a branching step creates, the per-branch step log, the relations between the fork and its branch
-steps, and the result of each branch. The executors in :mod:`orchestrator.core.beta.parallel.threadpool` and
-:mod:`orchestrator.core.beta.parallel.worker` build on this.
+steps, and the result of each branch. The executor in :mod:`orchestrator.core.beta.parallel.executor` builds on this.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ from uuid import UUID
 
 import structlog
 from more_itertools import unique_everseen
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import joinedload
 
 from orchestrator.core.db import ProcessStepTable, db
@@ -174,22 +173,18 @@ def collect_branch_results(fork_step_id: UUID) -> dict[int, Process]:
     return _latest_branch_results(_select_branch_relations(fork_step_id))
 
 
-def pending_branch_indices(fork_step_id: UUID | None, n_branches: int) -> list[int]:
+def pending_branch_indices(fork_step_id: UUID, n_branches: int) -> list[int]:
     """Return the indices of the branches of a fork that have not succeeded yet, in branch order.
 
     Used by retry logic to skip branches that already completed successfully on a previous attempt of the same
     parallel group: a branch is skipped when its most recent attempt, recorded under ``fork_step_id`` in
-    ``ProcessStepRelationTable``, succeeded. Without a fork step no attempt was recorded, so every branch is pending.
+    ``ProcessStepRelationTable``, succeeded.
 
     Args:
-        fork_step_id: Step ID of the fork the branches belong to, or None when the branches run without one.
+        fork_step_id: Step ID of the fork the branches belong to.
         n_branches: Number of branches of the fork.
     """
-    succeeded = (
-        {idx for idx, result in collect_branch_results(fork_step_id).items() if result.issuccess()}
-        if fork_step_id is not None
-        else set()
-    )
+    succeeded = {idx for idx, result in collect_branch_results(fork_step_id).items() if result.issuccess()}
     return [idx for idx in range(n_branches) if idx not in succeeded]
 
 
@@ -212,8 +207,7 @@ def create_fork_step(
 
     Uses a separate ``database_scope()`` session so the change is committed
     independently of the caller's transaction. This ensures the fork step is
-    visible to branch threads that run on their own connections from the
-    synchronous database connection pool of ``db.engine``.
+    visible to the branch tasks, which run in their own database sessions.
 
     Returns the fork step_id (not the ORM object) to avoid stale-object issues.
     """
@@ -271,23 +265,3 @@ def create_fork_step(
         )
         db.session.commit()
         return fork_step.step_id
-
-
-def update_fork_step(fork_step_id: UUID, status: str, state: State, n_branches: int) -> None:
-    """Update the fork step status via direct SQL UPDATE.
-
-    Uses a separate ``database_scope()`` session so the UPDATE is committed
-    independently, bypassing ``disable_commit`` on the caller's session.
-    """
-    with db.database_scope():
-        stmt = (
-            update(ProcessStepTable)
-            .where(ProcessStepTable.step_id == fork_step_id)
-            .values(
-                status=status,
-                state=state,
-                branches_completed=n_branches,
-            )
-        )
-        db.session.execute(stmt)
-        db.session.commit()

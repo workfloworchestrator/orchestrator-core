@@ -29,7 +29,7 @@ in ``services/processes.py`` and ``utils/enrich_process.py``.
 Wiring imports (the exceptions to "stable code doesn't import beta code"):
 
 - ``services/tasks.py`` registers the Celery tasks that call through to
-  :mod:`orchestrator.core.beta.parallel.worker`.
+  :mod:`orchestrator.core.beta.parallel.executor`.
 """
 
 from orchestrator.core.beta.parallel.dsl import map_parallel, parallel
