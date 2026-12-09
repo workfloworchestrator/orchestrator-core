@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import Generic, TypeVar
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import case, cast, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import Select
 
 from orchestrator.core.db import (
@@ -29,6 +30,7 @@ from orchestrator.core.db import (
 from orchestrator.core.db.database import BaseModel
 from orchestrator.core.db.models import WorkflowApschedulerJob
 from orchestrator.core.search.core.types import EntityType, ExtractedField
+from orchestrator.core.search.core.validators import is_uuid
 from orchestrator.core.search.indexing.traverse import (
     BaseTraverser,
     ProcessTraverser,
@@ -106,12 +108,19 @@ class WorkflowConfig(EntityConfig[WorkflowTable]):
         return query
 
 
+# The UUID spellings PostgreSQL's uuid input accepts: 32 hex digits with an optional hyphen after any group
+# of four, optionally wrapped in a matched pair of braces. Verified against PostgreSQL; a stored id outside
+# this set would make the cast raise, and a valid spelling missing from it would go unmatched.
+_UUID_BODY = r"[0-9A-Fa-f]{4}(?:-?[0-9A-Fa-f]{4}){7}"
+PG_UUID_PATTERN = r"^(?:" + _UUID_BODY + r"|\{" + _UUID_BODY + r"\})$"
+
+
 @dataclass(frozen=True)
 class ScheduleConfig(EntityConfig[WorkflowApschedulerJob]):
     """Schedules are the rows of the workflow/APScheduler linker table, eager loaded with their workflow.
 
     The table holds the schedules made through the API or `load_schedules`, whose ids are UUIDs. The id column
-    is a string, so it is compared as one.
+    is a string, so a single-entity query compares it as a UUID rather than as a string.
     """
 
     def get_all_query(self, entity_id: str | None = None) -> Select:
@@ -119,7 +128,19 @@ class ScheduleConfig(EntityConfig[WorkflowApschedulerJob]):
 
         query = select(self.table).options(selectinload(self.table.workflow))
         if entity_id:
-            query = query.where(self.table.schedule_id == entity_id)
+            # An exact string match misses a source row that stores the same UUID in another spelling (e.g.
+            # uppercase), and a targeted reindex would then delete the index rows of a live schedule. Comparing
+            # as UUIDs finds every spelling. Cast only the stored values PostgreSQL accepts as UUIDs: a linker
+            # row whose id is not a UUID, written outside the API, would otherwise raise and fail the query for
+            # every candidate, including valid schedules. Ids that are not UUIDs keep the exact match: they
+            # can't be in the index, and casting them would make the database raise instead of matching nothing.
+            if is_uuid(entity_id):
+                stored_uuid = case(
+                    (self.table.schedule_id.op("~")(PG_UUID_PATTERN), cast(self.table.schedule_id, postgresql.UUID))
+                )
+                query = query.where(stored_uuid == UUID(entity_id))
+            else:
+                query = query.where(self.table.schedule_id == entity_id)
         return query
 
 
