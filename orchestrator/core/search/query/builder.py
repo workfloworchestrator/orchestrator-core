@@ -12,7 +12,6 @@
 # limitations under the License.
 
 from collections import defaultdict
-from itertools import islice
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -64,8 +63,8 @@ class ComponentInfo(BaseModel):
     )
 
 
-# Callers limit the paths response by leaf, so the SQL query runs without a per-request LIMIT; this caps the
-# rows it can return when `q` is short or absent and matches most of ai_search_paths.
+# Caps the path rows read per request. A search matching more rows than this is silently truncated, so
+# leaves beyond the cap do not appear in the paths response.
 MAX_PATH_ROWS = 1000
 
 
@@ -143,17 +142,14 @@ def _clean_path_segments(path: str) -> list[str]:
     return [seg for seg in path.split(".") if not (seg.isdigit() or seg == LIST_INDEX_WILDCARD)]
 
 
-def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tuple[list[LeafInfo], list[ComponentInfo]]:
+def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[ComponentInfo]]:
     """Process query results to extract leaves and components information.
 
     Parameters
     ----------
     rows : Sequence[Row]
-        Database rows containing path and value_type information, in ranking order
-    leaf_limit : int | None
-        Keep only the first `leaf_limit` leaves, in the order they first appear in `rows`, each with all of its
-        paths. A leaf usually has several paths (one per product, block and list index), so limiting rows instead
-        would let a few leaves fill the result. Components are taken from the kept leaves only. None keeps all.
+        Database rows containing path and value_type information, in ranking order. Leaves are returned in the
+        order they first appear in `rows`, each with all of its paths.
 
     Paths that differ only in a list index are returned once, with the index replaced by the list-index wildcard
     (`subscription.port.*.node.name`); a filter on that path matches every list element.
@@ -182,7 +178,7 @@ def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tup
 
     leaves = [
         LeafInfo(name=leaf, ui_types=list(types), paths=sorted(leaves_paths_dict[leaf]))
-        for leaf, types in islice(leaves_dict.items(), leaf_limit)
+        for leaf, types in leaves_dict.items()
     ]
     # All segments except the first/last are components
     components_set = {

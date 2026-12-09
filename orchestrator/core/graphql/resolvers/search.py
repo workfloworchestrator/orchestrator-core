@@ -210,7 +210,6 @@ async def resolve_search_paths(
     prefix: str = "",
     q: str | None = None,
     entity_type: EntityType = EntityType.SUBSCRIPTION,
-    limit: int = 10,
 ) -> PathsResponseType:
     """Resolve path autocompletion suggestions.
 
@@ -221,7 +220,6 @@ async def resolve_search_paths(
         prefix: Ltree prefix to filter paths.
         q: Optional text query for path suggestions.
         entity_type: Entity type scope.
-        limit: Maximum number of leaves (fields), each with all of its paths (1-10).
 
     Returns:
         PathsResponseType with leaves and components.
@@ -242,7 +240,7 @@ async def resolve_search_paths(
         execute_result = await session.execute(stmt)
         rows = execute_result.all()
 
-        leaves, components = process_path_rows(rows, leaf_limit=max(1, min(limit, 10)))
+        leaves, components = process_path_rows(rows)
 
         return PathsResponseType(
             leaves=[LeafInfoType(name=leaf.name, ui_types=leaf.ui_types, paths=leaf.paths) for leaf in leaves],

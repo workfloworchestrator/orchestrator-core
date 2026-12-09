@@ -242,54 +242,18 @@ def test_process_path_rows_returns_component_info_instances():
 
 
 # Ranked rows: node_ipv4_ipam_id has three paths and ranks first; a row limit of 3 would return only that leaf.
-_RANKED_IPAM_ROWS = [
-    _row("subscription.node.node_ipv4_ipam_id"),
-    _row("subscription.port.node.node_ipv4_ipam_id"),
-    _row("subscription.port.port.0.node.node_ipv4_ipam_id"),
-    _row("subscription.vc.sap.ptp_ipv4_ipam_id"),
-    _row("subscription.corelink.corelink_ipv4_ipam_id"),
-]
-
-
-@pytest.mark.parametrize(
-    ("leaf_limit", "expected_leaves", "expected_components"),
-    [
-        pytest.param(
-            None,
-            ["node_ipv4_ipam_id", "ptp_ipv4_ipam_id", "corelink_ipv4_ipam_id"],
-            ["corelink", "node", "port", "sap", "vc"],
-            id="no-limit-keeps-all",
-        ),
-        pytest.param(
-            2,
-            ["node_ipv4_ipam_id", "ptp_ipv4_ipam_id"],
-            ["node", "port", "sap", "vc"],
-            id="keeps-first-leaves-in-rank-order",
-        ),
-        pytest.param(
-            10,
-            ["node_ipv4_ipam_id", "ptp_ipv4_ipam_id", "corelink_ipv4_ipam_id"],
-            ["corelink", "node", "port", "sap", "vc"],
-            id="limit-above-count",
-        ),
-    ],
-)
-def test_process_path_rows_leaf_limit(leaf_limit, expected_leaves, expected_components):
-    """leaf_limit counts leaves, not rows, keeping the first ones in rank order; components come from kept leaves."""
-    leaves, components = process_path_rows(_RANKED_IPAM_ROWS, leaf_limit=leaf_limit)
-
-    assert [leaf.name for leaf in leaves] == expected_leaves
-    assert [c.name for c in components] == expected_components
-
-
-def test_process_path_rows_leaf_limit_keeps_every_path_of_a_kept_leaf():
-    leaves, _ = process_path_rows(_RANKED_IPAM_ROWS, leaf_limit=1)
-
-    assert leaves[0].paths == [
-        "subscription.node.node_ipv4_ipam_id",
-        "subscription.port.node.node_ipv4_ipam_id",
-        "subscription.port.port.*.node.node_ipv4_ipam_id",
+def test_process_path_rows_returns_every_leaf_in_rank_order():
+    rows = [
+        _row("subscription.node.node_ipv4_ipam_id"),
+        _row("subscription.port.node.node_ipv4_ipam_id"),
+        _row("subscription.vc.sap.ptp_ipv4_ipam_id"),
+        _row("subscription.corelink.corelink_ipv4_ipam_id"),
     ]
+
+    leaves, components = process_path_rows(rows)
+
+    assert [leaf.name for leaf in leaves] == ["node_ipv4_ipam_id", "ptp_ipv4_ipam_id", "corelink_ipv4_ipam_id"]
+    assert [c.name for c in components] == ["corelink", "node", "port", "sap", "vc"]
 
 
 def test_process_path_rows_merges_list_elements_into_one_wildcard_path():
