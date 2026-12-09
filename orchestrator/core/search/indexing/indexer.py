@@ -82,6 +82,24 @@ class StoredHashes(NamedTuple):
     embedding_hash: str | None
 
 
+def _index_entity_id(entity_id: UUID) -> str:
+    """The lowercase canonical string of an entity id from the `ai_search_index` UUID column."""
+    return str(entity_id)
+
+
+def _source_entity_id(entity_id: str) -> str:
+    """The lowercase canonical string of a source primary key, via a `UUID()` round-trip.
+
+    A source table can spell the same UUID differently, e.g. in uppercase; the index column cannot. Ids that
+    are not UUIDs pass through unchanged: they can never match an index row, and a real query against the
+    UUID column rejects them before this point anyway.
+    """
+    try:
+        return str(UUID(entity_id))
+    except ValueError:
+        return entity_id
+
+
 @contextmanager
 def _maybe_begin(session: Session | None, *, allow_borrow: bool = True) -> Iterator[None]:
     if session is None:
@@ -965,7 +983,12 @@ class Indexer:
             self.logger.debug(f"Deleted batch of {len(batch)} records.")
 
     def _get_all_existing_hashes(self, entity_ids: list[str], session: Session) -> dict[str, dict[str, StoredHashes]]:
-        """Fetches all existing hashes for a list of entity IDs in a single query."""
+        """Fetches all existing hashes for a list of entity IDs in a single query.
+
+        The result is keyed by the entity ids exactly as they were passed in. `ai_search_index.entity_id` is a
+        UUID column, so rows come back in the canonical UUID spelling, while a string source primary key such as
+        `WorkflowApschedulerJob.schedule_id` can hold the same UUID in another spelling.
+        """
         if not entity_ids:
             return {}
 
@@ -980,10 +1003,17 @@ class Indexer:
             )
         ).all()
 
-        hashes_by_entity: dict[str, dict[str, StoredHashes]] = {eid: {} for eid in entity_ids}
+        # The UUID column returns canonical spellings, so group the rows by canonical id: every input spelling of
+        # the same UUID receives the same hashes, whatever order the chunk lists them in. Ids that are not valid
+        # UUIDs never reach this point: the query above compares them against the UUID column, which rejects them.
+        rows_by_canonical_id: dict[str, dict[str, StoredHashes]] = {}
         for entity_id, path, content_hash, embedding_hash in results:
-            hashes_by_entity[str(entity_id)][str(path)] = StoredHashes(content_hash, embedding_hash)
-        return hashes_by_entity
+            rows_by_canonical_id.setdefault(_index_entity_id(entity_id), {})[str(path)] = StoredHashes(
+                content_hash, embedding_hash
+            )
+
+        # A copy per spelling, so two spellings of one UUID never share a mutable inner dict.
+        return {eid: dict(rows_by_canonical_id.get(_source_entity_id(eid), {})) for eid in entity_ids}
 
     def _embedding_hash(self, field: ExtractedField) -> str:
         """The hash that identifies the vector of an embeddable field."""
