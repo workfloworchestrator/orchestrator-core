@@ -14,12 +14,13 @@
 """Unit tests for the beta parallel steps DSL, branching helpers and executor dispatch.
 
 Every test here covers ``orchestrator.core.beta.parallel``: the branch step naming, the branch reconstruction, the
-worst-branch status, the definition-time validation and the worker dispatch. The behaviour that stays in stable code (the
-step tree walk and the group-name check) are tested in ``test/unit_tests/test_workflow.py``.
+worst-branch status, the definition-time validation, the executor check and the worker dispatch. The behaviour that
+stays in stable code (the step tree walk and the group-name check) are tested in ``test/unit_tests/test_workflow.py``.
 """
 
 from __future__ import annotations
 
+import contextvars
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -28,8 +29,12 @@ import pytest
 from orchestrator.core.beta.parallel import map_parallel, parallel
 from orchestrator.core.beta.parallel.branching import branch_step_name, pending_branch_indices, reconstruct_branch
 from orchestrator.core.beta.parallel.branching import worst_status as worst_status
+from orchestrator.core.beta.parallel.engine import ParallelStepsUnsupportedError, exec_parallel_branches
+from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
     AwaitingCallback,
+    BranchKind,
+    BranchSpec,
     Failed,
     Success,
     Suspend,
@@ -58,18 +63,56 @@ def test_dict_form_of_a_parallel_step_is_rejected() -> None:
         begin >> {"Parallel": [begin >> _step_a, begin >> _step_b]}  # type: ignore[operator]
 
 
-@pytest.mark.parametrize(
-    "construct",
-    [
-        pytest.param(
-            lambda: parallel("Parallel", begin >> _step_a, begin >> _step_b, max_concurrency=0), id="parallel"
-        ),
-        pytest.param(lambda: map_parallel("Map", "items", begin >> _step_a, max_concurrency=-1), id="map-parallel"),
-    ],
-)
-def test_parallel_step_rejects_non_positive_concurrency_at_definition(construct):
-    with pytest.raises(ValueError, match="max_concurrency must be greater than 0"):
-        construct()
+# -- executor support --
+
+
+def test_parallel_step_raises_when_executor_is_not_worker() -> None:
+    """Only the worker executor runs parallel steps, and it is checked before anything else happens."""
+    branching = BranchSpec("Parallel", BranchKind.PARALLEL, (begin >> _step_a, begin >> _step_b))
+
+    with (
+        patch.object(app_settings, "EXECUTOR", ExecutorType.THREADPOOL),
+        patch("orchestrator.core.beta.parallel.engine.create_fork_step") as mock_create_fork_step,
+        pytest.raises(ParallelStepsUnsupportedError, match="threadpool"),
+    ):
+        exec_parallel_branches(branching, {})
+
+    mock_create_fork_step.assert_not_called()
+
+
+def test_parallel_step_raises_without_a_process() -> None:
+    """Even on the worker executor a parallel step needs a running process, and that is checked before the fork row."""
+    branching = BranchSpec("Parallel", BranchKind.PARALLEL, (begin >> _step_a, begin >> _step_b))
+
+    with (
+        patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
+        patch("orchestrator.core.beta.parallel.engine.create_fork_step") as mock_create_fork_step,
+        pytest.raises(RuntimeError, match="needs a process"),
+    ):
+        # A new context holds no process, whatever an earlier test left in the context of this thread.
+        contextvars.Context().run(exec_parallel_branches, branching, {})
+
+    mock_create_fork_step.assert_not_called()
+
+
+# -- max_concurrency is gone --
+
+
+def test_parallel_and_map_parallel_reject_max_concurrency() -> None:
+    """The option is gone: the type checker rejects it, and passing it is a TypeError at runtime."""
+    with pytest.raises(TypeError):
+        parallel("P", begin >> _step_a, begin >> _step_b, max_concurrency=2)  # type: ignore[call-arg]
+
+    with pytest.raises(TypeError):
+        map_parallel("M", "items", begin >> _step_a, max_concurrency=2)  # type: ignore[call-arg]
+
+
+def test_parallel_step_without_max_concurrency_is_built() -> None:
+    par_step = parallel("P", begin >> _step_a, begin >> _step_b)
+
+    assert par_step.name == "P"
+    assert par_step.branching is not None
+    assert len(par_step.branching.branches) == 2
 
 
 @pytest.mark.parametrize(
@@ -204,11 +247,3 @@ def test_pending_branch_indices_skips_the_branches_that_succeeded(branch_results
     fork_step_id = uuid4()
     with patch("orchestrator.core.beta.parallel.branching.collect_branch_results", return_value=branch_results):
         assert pending_branch_indices(fork_step_id, len(branch_results)) == expected
-
-
-def test_pending_branch_indices_runs_every_branch_without_a_fork_step() -> None:
-    """Without a fork step no attempt was logged, so there is nothing to skip and nothing to look up."""
-    with patch("orchestrator.core.beta.parallel.branching.collect_branch_results") as mock_collect:
-        assert pending_branch_indices(None, 3) == [0, 1, 2]
-
-    mock_collect.assert_not_called()

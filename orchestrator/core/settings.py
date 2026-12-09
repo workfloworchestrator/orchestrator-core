@@ -107,11 +107,7 @@ class AppSettings(BaseSettings):
     )
     MAX_WORKERS: PositiveInt = Field(
         5,
-        description=(
-            "Maximum concurrent outer workflows in the threadpool, and the default concurrency of each parallel "
-            "fork (default 5). Fork concurrency is capped by the synchronous database connection pool budget (see "
-            "the workflow docs). Nested forks and multiple processes are not globally bounded."
-        ),
+        description="Maximum number of workflows that the threadpool executor runs at the same time (default 5).",
     )
     WORKER_STATUS_INTERVAL: int = Field(
         5, description="Interval in seconds for updating worker status count in the background monitor"

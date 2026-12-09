@@ -14,7 +14,7 @@
 """Unit tests for the Celery worker executor of the beta parallel steps.
 
 The dispatch test lives here rather than with the branching helpers because it covers the parent side of the worker
-executor, mirroring how ``test_threadpool.py`` covers the parent side of the thread pool executor.
+executor.
 """
 
 from __future__ import annotations
@@ -24,14 +24,14 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.core.beta.parallel.worker import dispatch_branches
+from orchestrator.core.beta.parallel.executor import dispatch_branches
 from orchestrator.core.workflow import Waiting
 
 # -- executor dispatch --
 
 
 @pytest.mark.parametrize("is_task", [pytest.param(True, id="task"), pytest.param(False, id="workflow")])
-@patch("orchestrator.core.beta.parallel.worker.pending_branch_indices", return_value=[0, 1])
+@patch("orchestrator.core.beta.parallel.executor.pending_branch_indices", return_value=[0, 1])
 @patch("orchestrator.core.services.tasks.get_celery_task")
 def test_worker_branches_submits_tasks_and_returns_waiting(
     mock_get_task: MagicMock, _mock_pending: MagicMock, is_task: bool
@@ -69,7 +69,7 @@ def test_worker_branches_submits_tasks_and_returns_waiting(
     mock_get_task.assert_called_once_with(expected_task)
 
 
-@patch("orchestrator.core.beta.parallel.worker.pending_branch_indices", return_value=[1])
+@patch("orchestrator.core.beta.parallel.executor.pending_branch_indices", return_value=[1])
 @patch("orchestrator.core.services.tasks.get_celery_task")
 def test_worker_branches_only_submits_the_pending_branches(mock_get_task: MagicMock, _mock_pending: MagicMock) -> None:
     """On a retry only the branches that did not succeed yet are submitted, each with its index and seed."""

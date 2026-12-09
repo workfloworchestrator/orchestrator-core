@@ -908,8 +908,8 @@ class BranchKind(strEnum):
 class BranchSpec:
     """The structure of a step that fans out into child steps, exposed as :attr:`Step.branching`.
 
-    It holds only the structure, not how the branches run: execution options such as the concurrency limit and the
-    ``map_parallel`` items key live in the step function that the DSL builds.
+    It holds only the structure, not how the branches run: execution options such as the ``map_parallel`` items key
+    live in the step function that the DSL builds.
 
     Args:
         name: Group name of the branching step, used to look the step up when a branch is retried or resumed.

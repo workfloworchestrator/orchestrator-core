@@ -138,7 +138,7 @@ def run_branch(
 
     # process_stat_var is how the engine knows this process when a branch runs a nested parallel step:
     # exec_parallel_branches reads process_id, current_user and workflow.name from it to create a fork row and
-    # dispatch its branches (to Celery workers when EXECUTOR=WORKER). state and log are placeholders, because the
+    # dispatch its branches to Celery workers. state and log are placeholders, because the
     # branch runs its own step list (and its own step log) rather than the workflow's.
     pstat = ProcessStat(
         process_id=process_id,
@@ -251,8 +251,10 @@ def dispatch_branches(
     """Submit the branches of a fork that have not succeeded yet as worker tasks and return Waiting.
 
     The parent workflow suspends (Waiting). Each branch executes in its own worker
-    task. The last finisher detects completion via atomic counter and resumes
-    the parent workflow. Picks the task or workflow queue based on ``is_task``.
+    task. The last finisher detects completion via an atomic counter. It resumes
+    the parent workflow when every branch succeeded; otherwise it records the
+    outcome of the group on the process, see :func:`run_branch`. Picks the task or
+    workflow queue based on ``is_task``.
     """
     from orchestrator.core.services.tasks import (
         EXECUTE_PARALLEL_BRANCH_TASK,

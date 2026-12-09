@@ -13,8 +13,8 @@
 
 """The public DSL for parallel steps: :func:`parallel` and :func:`map_parallel`.
 
-The step function that each one builds keeps its execution options (``max_concurrency`` and the ``map_parallel`` items
-key) and delegates the fan-out itself to :mod:`orchestrator.core.beta.parallel.engine`.
+The step function that each one builds keeps its execution options (the ``map_parallel`` items key) and delegates the
+fan-out itself to :mod:`orchestrator.core.beta.parallel.engine`.
 """
 
 from __future__ import annotations
@@ -44,10 +44,8 @@ def make_parallel_step(
     name: str,
     branches: list[StepList],
     retry_auth_callback: Authorizer | None = None,
-    max_concurrency: int | None = None,
 ) -> Step:
     """Create a parallel step from a list of branches (internal implementation)."""
-    _check_max_concurrency(max_concurrency)
     if len(branches) < 2:
         raise ValueError("parallel() requires at least 2 branches")
 
@@ -70,21 +68,15 @@ def make_parallel_step(
 
     def func(initial_state: State) -> Process:
         with transactional(db, logger):
-            return exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency)
+            return exec_parallel_branches(branching, initial_state)
 
     return make_step_function(func, name, retry_auth_callback=retry_auth_callback, branching=branching)
-
-
-def _check_max_concurrency(value: int | None) -> None:
-    if value is not None and value <= 0:
-        raise ValueError("max_concurrency must be greater than 0")
 
 
 def parallel(
     name: str,
     *branches: StepList | Step,
     retry_auth_callback: Authorizer | None = None,
-    max_concurrency: int | None = None,
 ) -> Step:
     """Execute multiple step sequences in parallel.
 
@@ -102,9 +94,6 @@ def parallel(
             raises ``ValueError`` on a duplicate name.
         *branches: multiple Step or StepList to execute concurrently
         retry_auth_callback: Authorization callback for retrying on failure
-        max_concurrency: Maximum concurrent branch threads. Defaults to ``MAX_WORKERS`` and, together with
-            explicit values, is capped by the synchronous database connection pool budget. Ignored with
-            ``EXECUTOR=worker``; worker concurrency controls execution there.
 
     Returns:
         A Step that can be composed with >> operator
@@ -112,19 +101,15 @@ def parallel(
     Raises:
         ValueError: If fewer than 2 branches provided
         ValueError: If any branch contains an inputstep
-        ValueError: If ``max_concurrency`` is not positive
     """
     branch_steplists = [begin >> branch for branch in branches]
-    return make_parallel_step(
-        name, list(branch_steplists), retry_auth_callback=retry_auth_callback, max_concurrency=max_concurrency
-    )
+    return make_parallel_step(name, list(branch_steplists), retry_auth_callback=retry_auth_callback)
 
 
 def map_parallel(
     name: str,
     items_key: str,
     branch: StepList | Step,
-    max_concurrency: int | None = None,
 ) -> Step:
     """Map the Step or StepList to all items in ``state[items_key]``.
 
@@ -182,18 +167,13 @@ def map_parallel(
             raises ``ValueError`` on a duplicate.
         items_key: Key in the workflow state whose value is the list to iterate over.
         branch: Step or StepList executed once per item, with the item merged into state.
-        max_concurrency: Maximum concurrent item branches. Defaults to ``MAX_WORKERS`` and, together with
-            explicit values, is capped by the synchronous database connection pool budget. Ignored with
-            ``EXECUTOR=worker``; worker concurrency controls execution there.
 
     Returns:
         A Step that can be composed with the ``>>`` operator.
 
     Raises:
         ValueError: If ``state[items_key]`` is not iterable at runtime.
-        ValueError: If ``max_concurrency`` is not positive.
     """
-    _check_max_concurrency(max_concurrency)
     branch_steplist = begin >> branch
     branching = BranchSpec(name, BranchKind.MAP_PARALLEL, (branch_steplist,))
 
@@ -212,6 +192,6 @@ def map_parallel(
                 item if isinstance(item, dict) else {"item": item, "item_index": idx} for idx, item in enumerate(items)
             ]
 
-            return exec_parallel_branches(branching, initial_state, max_concurrency=max_concurrency, seeds=seeds)
+            return exec_parallel_branches(branching, initial_state, seeds=seeds)
 
     return make_step_function(func, name, branching=branching)

@@ -32,21 +32,18 @@ from orchestrator.core.beta.parallel import (
 from orchestrator.core.beta.parallel.branching import (
     branch_step_name,
 )
-from orchestrator.core.beta.parallel.engine import exec_parallel_branches
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
-from orchestrator.core.testing import WorkflowInstanceForTests, assert_complete, run_workflow
+from orchestrator.core.testing import WorkflowInstanceForTests, assert_complete
 from orchestrator.core.workflow import (
     BranchKind,
-    BranchSpec,
-    StepList,
     begin,
     done,
     init,
-    process_stat_var,
     step,
     workflow,
 )
+from test.integration_tests.beta.parallel._worker_helpers import run_on_worker
 
 
 @step("Int Branch A")
@@ -109,21 +106,21 @@ def _get_relations(parent_step_id: object) -> list[ProcessStepRelationTable]:
 
 @pytest.fixture()
 def parallel_workflow_run():
-    """Run a canonical two-branch parallel workflow and yield (pstat, process_id)."""
+    """Run a canonical two-branch parallel workflow on the worker executor and yield the run."""
 
     @workflow()
     def parallel_db_wf():
         return init >> parallel("DB test group", begin >> int_branch_a, begin >> int_branch_b) >> done
 
     with WorkflowInstanceForTests(parallel_db_wf, "parallel_db_wf"):
-        result, pstat, _step_log = run_workflow("parallel_db_wf", [{}])
-        assert_complete(result)
-        yield pstat
+        run = run_on_worker("parallel_db_wf")
+        assert_complete(run.result)
+        yield run
 
 
 @pytest.mark.workflow
 def test_fork_step_created_with_branch_count(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_steps = (
         db.session.query(ProcessStepTable)
         .filter(
@@ -140,7 +137,7 @@ def test_fork_step_created_with_branch_count(parallel_workflow_run) -> None:
 
 @pytest.mark.workflow
 def test_ordinary_steps_have_no_branch_kind(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
     child_ids = {rel.child_step_id for rel in _get_relations(fork_step.step_id)}
     others = (
@@ -155,7 +152,7 @@ def test_ordinary_steps_have_no_branch_kind(parallel_workflow_run) -> None:
 
 @pytest.mark.workflow
 def test_branch_steps_linked_via_relation_table(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
 
     relations = _get_relations(fork_step.step_id)
@@ -166,7 +163,7 @@ def test_branch_steps_linked_via_relation_table(parallel_workflow_run) -> None:
 
 @pytest.mark.workflow
 def test_branch_step_names_include_branch_index(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     branch_steps = (
         db.session.query(ProcessStepTable)
         .filter(
@@ -188,7 +185,7 @@ def test_branch_step_names_include_branch_index(parallel_workflow_run) -> None:
 @pytest.mark.workflow
 def test_fork_step_status_is_success_after_completion(parallel_workflow_run) -> None:
     """Verify fork step status is 'success' and state is the initial (pre-parallel) state."""
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
 
     assert fork_step.status == "success"
@@ -201,7 +198,7 @@ def test_fork_step_status_is_success_after_completion(parallel_workflow_run) -> 
 @pytest.mark.workflow
 def test_fork_step_child_steps_via_association_proxy(parallel_workflow_run) -> None:
     """Verify fork_step.child_steps returns branch step objects with correct states."""
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
 
     child_steps = list(fork_step.child_steps)
@@ -231,12 +228,12 @@ def test_multi_step_branches_create_ordered_relations() -> None:
 
     with WorkflowInstanceForTests(multi_step_branch_wf, "multi_step_branch_wf"):
         # when
-        result, pstat, _step_log = run_workflow("multi_step_branch_wf", [{}])
+        run = run_on_worker("multi_step_branch_wf")
 
         # then
-        assert_complete(result)
+        assert_complete(run.result)
 
-        fork_step = _get_fork_step(pstat.process_id)
+        fork_step = _get_fork_step(run.pstat.process_id)
         relations = _get_relations(fork_step.step_id)
 
         assert len(relations) == 4
@@ -258,7 +255,7 @@ def test_multi_step_branches_create_ordered_relations() -> None:
 @pytest.mark.workflow
 def test_branch_step_states_contain_branch_results(parallel_workflow_run) -> None:
     """Branch step rows contain the state produced by each branch."""
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
 
     relations = _get_relations(fork_step.step_id)
@@ -288,12 +285,12 @@ def test_map_parallel_creates_per_item_branch_relations() -> None:
 
     with WorkflowInstanceForTests(foreach_wf, "foreach_wf"):
         # when
-        result, pstat, _step_log = run_workflow("foreach_wf", [{}])
+        run = run_on_worker("foreach_wf")
 
         # then
-        assert_complete(result)
+        assert_complete(run.result)
 
-        fork_step = _get_fork_step(pstat.process_id)
+        fork_step = _get_fork_step(run.pstat.process_id)
         assert fork_step.branch_count == 3
         assert fork_step.branches_completed == 3
         assert fork_step.branch_kind == BranchKind.MAP_PARALLEL
@@ -306,7 +303,7 @@ def test_map_parallel_creates_per_item_branch_relations() -> None:
 @pytest.mark.workflow
 def test_cascade_delete_removes_branch_relations(parallel_workflow_run) -> None:
     """Deleting the fork step cascade-deletes all relation rows."""
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
     fork_step = _get_fork_step(pstat.process_id)
     fork_step_id = fork_step.step_id
 
@@ -388,7 +385,7 @@ def test_step_rejects_half_set_fork_columns(empty_process, branch_kind, branch_c
 
 def test_parallel_run_writes_no_half_set_fork_rows(parallel_workflow_run) -> None:
     """Every step of a parallel run satisfies the fork-column check constraint."""
-    pstat = parallel_workflow_run
+    pstat = parallel_workflow_run.pstat
 
     half_set = db.session.execute(
         text(
@@ -399,36 +396,3 @@ def test_parallel_run_writes_no_half_set_fork_rows(parallel_workflow_run) -> Non
     ).all()
 
     assert half_set == []
-
-
-@step("Executor Default A")
-def _step_a() -> dict:
-    return {"a": 1}
-
-
-@step("Executor Default B")
-def _step_b() -> dict:
-    return {"b": 2}
-
-
-def test_threadpool_executor_is_default(db_session) -> None:  # noqa: ARG001 — fixture needed for db.database_scope
-    """The default executor runs a fork's branches in-process and returns their joined status.
-
-    Merged from the former ``test_parallel_executor.py``: it lives here because ``exec_parallel_branches`` opens a
-    ``db.database_scope()`` per branch, which needs a real database connection.
-    """
-    # Clear any stale process context from previous tests so exec_parallel_branches
-    # runs without fork-step creation (process_stat_var=None skips the DB write).
-    token = process_stat_var.set(None)  # type: ignore[arg-type]
-    try:
-        result = exec_parallel_branches(
-            branching=BranchSpec(
-                "test",
-                BranchKind.PARALLEL,
-                (StepList([_step_a]), StepList([_step_b])),
-            ),
-            initial_state={},
-        )
-    finally:
-        process_stat_var.reset(token)
-    assert result.issuccess()
