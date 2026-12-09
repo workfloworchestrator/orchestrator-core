@@ -684,10 +684,13 @@ path, typically a few thousand against millions of index rows. The endpoint filt
 by `entity_type`, matches an optional `ltree` prefix, and can rank the result by trigram
 similarity to a search term, so it stays fast no matter how many subscriptions exist.
 
-The response groups the paths by leaf (the field name). `limit` counts leaves, each returned with
-all of its paths, so a field that occurs in many blocks cannot crowd out the other matching fields.
-Paths that differ only in a list index are returned once, with `*` in place of the index
+The response groups the paths by leaf (the field name). Each leaf is returned with all of its paths,
+so a field that occurs in many blocks cannot crowd out the other matching fields. Paths that differ
+only in a list index are returned once, with `*` in place of the index
 (`subscription.port.*.node.name`); a filter on that path matches every list element.
+
+The query reads at most 1000 path rows (`MAX_PATH_ROWS`). A search that matches more is cut, and the
+response does not say so.
 
 Unlike `subscriptions_search`, this table is never bulk-refreshed. A row trigger on
 `ai_search_index`, `ai_search_paths_maintain_trg`, keeps it exact: inserts increment a tuple's

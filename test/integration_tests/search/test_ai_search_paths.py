@@ -615,37 +615,30 @@ _IPAM_ID_LEAVES = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("query_params", "expected_leaf_count"),
-    [
-        pytest.param({"q": "ipam_id"}, 8, id="default-limit-returns-every-matching-leaf"),
-        pytest.param({"q": "ipam_id", "limit": 3}, 3, id="limit-counts-leaves"),
-    ],
-)
-def test_paths_endpoint_limits_leaves_not_paths(test_client, query_params, expected_leaf_count):
+def test_paths_endpoint_returns_every_matching_leaf(test_client):
     """Regression: leaves with many paths (one per block and list index) must not crowd out the other leaves."""
     _add_index_rows([f"subscription.port.{i}.node.node_ipv4_ipam_id" for i in range(12)], FieldType.STRING)
     _add_index_rows([f"subscription.port.{i}.node.node_ipv6_ipam_id" for i in range(12)], FieldType.STRING)
     _add_index_rows([f"subscription.block.{leaf}" for leaf in _IPAM_ID_LEAVES[2:]], FieldType.STRING)
 
-    response = test_client.get("/api/search/paths", params={"entity_type": "SUBSCRIPTION", **query_params})
+    response = test_client.get("/api/search/paths", params={"entity_type": "SUBSCRIPTION", "q": "ipam_id"})
 
     assert response.status_code == 200
-    assert len(response.json()["leaves"]) == expected_leaf_count
+    assert len(response.json()["leaves"]) == 8
 
 
-def test_graphql_search_paths_limits_leaves_not_paths(test_client_graphql):
+def test_graphql_search_paths_returns_every_matching_leaf(test_client_graphql):
     _add_index_rows([f"subscription.port.{i}.node.node_ipv4_ipam_id" for i in range(12)], FieldType.STRING)
     _add_index_rows([f"subscription.block.{leaf}" for leaf in _IPAM_ID_LEAVES[1:]], FieldType.STRING)
     query = """
-    query ($q: String, $limit: Int) {
-        searchPaths(q: $q, entityType: SUBSCRIPTION, limit: $limit) { leaves { name } }
+    query ($q: String) {
+        searchPaths(q: $q, entityType: SUBSCRIPTION) { leaves { name } }
     }
     """
 
     response = test_client_graphql.post(
         GRAPHQL_ENDPOINT,
-        content=json.dumps({"query": query, "variables": {"q": "ipam_id", "limit": 10}}),
+        content=json.dumps({"query": query, "variables": {"q": "ipam_id"}}),
         headers=GRAPHQL_HEADERS,
     )
 
