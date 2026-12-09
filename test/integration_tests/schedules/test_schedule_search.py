@@ -22,7 +22,7 @@ import pytest
 from sqlalchemy import select
 
 from orchestrator.core.db import db
-from orchestrator.core.db.models import AiSearchIndex
+from orchestrator.core.db.models import AiSearchIndex, WorkflowApschedulerJob
 from orchestrator.core.schedules.scheduler import get_scheduler
 from orchestrator.core.schedules.service import _delete_linker_entry, index_schedule
 from orchestrator.core.search.core.types import EntityType
@@ -94,6 +94,74 @@ def test_index_schedule_removes_a_schedule_that_no_longer_exists(schedule_id):
     index_schedule(schedule_id)
 
     assert _indexed_fields(schedule_id) == {}
+
+
+@pytest.mark.parametrize(
+    "stored_id",
+    [
+        pytest.param("ABCDEF01-2345-5678-9ABC-DEF012345678", id="uppercase"),
+        pytest.param("abcdef01234556789abcdef012345678", id="no_hyphens"),
+        pytest.param("abcd-ef01-2345-5678-9abc-def0-1234-5678", id="hyphens_after_every_group"),
+    ],
+)
+def test_targeted_reindex_finds_a_schedule_stored_under_another_spelling(
+    stored_id, clear_all_scheduler_jobs, create_schedules_via_api
+):
+    """A caller that supplies the canonical UUID must find a schedule stored in another spelling (#2212).
+
+    The linker table's schedule_id is a string column and can hold the same UUID in another spelling. An exact
+    string match would report the schedule as gone and delete its index rows, removing a live schedule from
+    search until it is indexed again.
+    """
+    clear_all_scheduler_jobs()
+    create_schedules_via_api(job_name="Resume nightly", workflow_name=WORKFLOW_NAME, schedule_id=stored_id)
+
+    # Seed the index through the stored spelling, the way the scheduler itself would.
+    index_schedule(stored_id)
+    assert _indexed_fields(stored_id)
+
+    # A targeted reindex with the canonical spelling must keep the schedule, not delete it.
+    run_indexing_for_entity(EntityType.SCHEDULE, str(UUID(stored_id)))
+
+    assert _indexed_fields(stored_id)["schedule.name"] == "Resume nightly"
+
+
+@pytest.mark.parametrize(
+    "non_uuid_schedule_id",
+    [
+        pytest.param("function_name", id="function_name"),
+        pytest.param("not a uuid", id="words"),
+        pytest.param("{11111111-2222-3333-4444-555555555555", id="unmatched_brace"),
+    ],
+)
+def test_targeted_reindex_survives_a_non_uuid_linker_row(
+    non_uuid_schedule_id, clear_all_scheduler_jobs, create_schedules_via_api, scheduler_with_jobs
+):
+    """A linker row whose id is not a UUID must not break the reindex of a valid schedule.
+
+    Comparing schedule ids as UUIDs casts the stored values; an unrelated row whose id is not a UUID — data
+    written outside the API — would make that cast raise and fail the query for every candidate, including the
+    valid schedule, which used to be reindexable before the comparison changed. An unmatched brace is not a
+    UUID for PostgreSQL even though it spells one.
+    """
+    stored_id = "ABCDEF01-2345-5678-9ABC-DEF012345678"
+    clear_all_scheduler_jobs()
+    workflow = get_workflow_by_name(WORKFLOW_NAME)
+
+    # A job without a UUID id, as the deprecated scheduler decorator makes them, plus a linker row for it:
+    # the foreign key only requires the job to exist.
+    scheduler_with_jobs(job_name="Decorator job", workflow_name=WORKFLOW_NAME, schedule_id=non_uuid_schedule_id)
+    db.session.add(WorkflowApschedulerJob(workflow_id=workflow.workflow_id, schedule_id=non_uuid_schedule_id))
+    db.session.commit()
+
+    create_schedules_via_api(job_name="Resume nightly", workflow_name=WORKFLOW_NAME, schedule_id=stored_id)
+
+    index_schedule(stored_id)
+    assert _indexed_fields(stored_id)["schedule.name"] == "Resume nightly"
+
+    run_indexing_for_entity(EntityType.SCHEDULE, str(UUID(stored_id)))
+
+    assert _indexed_fields(stored_id)["schedule.name"] == "Resume nightly"
 
 
 def test_indexing_the_entity_type_indexes_every_linked_schedule(schedule_id, scheduler_with_jobs):
