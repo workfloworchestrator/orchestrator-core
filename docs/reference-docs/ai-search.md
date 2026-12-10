@@ -660,7 +660,7 @@ referenced paths exist, whether the filter matches the field's type, and groupin
 constraints.
 
 ### The distinct-paths table
-<!-- diataxis: -->
+<!-- diataxis: mixed -->
 
 A filter UI needs to know which fields are queryable for an entity type, so it can offer
 autocomplete and render the right control per field. That is what `GET /api/search/paths`
@@ -679,8 +679,9 @@ materialized in a small companion table, `ai_search_paths`:
 
 The primary key is `(entity_type, path, value_type)`, so there is exactly one row per distinct
 path, typically a few thousand against millions of index rows. The endpoint filters this table
-by `entity_type`, matches an optional `ltree` prefix, and can rank the result by trigram
-similarity to a search term, so it stays fast no matter how many subscriptions exist.
+by `entity_type`, matches an optional `ltree` prefix and, given a search term `q`, keeps the paths
+that contain it (case-insensitive) and ranks them by `word_similarity`, so it stays fast no matter
+how many subscriptions exist.
 
 Unlike `subscriptions_search`, this table is never bulk-refreshed. A row trigger on
 `ai_search_index`, `ai_search_paths_maintain_trg`, keeps it exact: inserts increment a tuple's
