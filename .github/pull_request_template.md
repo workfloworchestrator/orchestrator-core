@@ -16,6 +16,8 @@ required — the "Require a release-notes label" check fails without one.
 kind/documentation, kind/test, kind/ci and kind/build are applied automatically,
 but only when EVERY file you changed is of that kind (e.g. a tests-only PR gets
 kind/test). area/search is applied when you touch orchestrator/core/search/.
+Labels cannot be applied automatically on a PR from a fork; a maintainer sets
+the label there.
 A PR that changes other library code needs a type label set by hand, such as
 kind/feature, kind/bug, kind/deprecation or kind/refactor.
 

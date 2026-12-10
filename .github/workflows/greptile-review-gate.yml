@@ -12,7 +12,8 @@ name: Greptile review gate
 #   MAX_REVIEWS. Repo admins (core-maintainers) are not capped, so they can force
 #   another review when it is really needed.
 # - PRs from authors without write access are not reviewed automatically; a
-#   maintainer adds `greptile-review` to request a review.
+#   maintainer adds `greptile-review` to request a review (`greptile/run` on a
+#   PR from a fork, see below).
 # - TREX (in-depth reviews that cost extra credits) runs only while the PR has
 #   the `greptile-review-trex` label; the TREX rule in the Greptile dashboard
 #   matches on it. Only repo admins may set it: the workflow removes it when
@@ -21,10 +22,15 @@ name: Greptile review gate
 # Reviews are counted from the PR's history of `greptile/run` labeled events, so
 # reviews requested by commenting `@greptileai` are not included.
 #
-# Uses pull_request_target so PRs from forks get a token that can edit labels.
 # It never checks out or runs code from the PR.
+#
+# Uses `pull_request`, not `pull_request_target`: GitHub blocks
+# `pull_request_target` on public repositories unless an Actions policy allows
+# it. GITHUB_TOKEN is read-only on PRs from forks, so it could not edit labels
+# there and the job is skipped for those PRs. To have Greptile review a PR from
+# a fork, add `greptile/run` to it by hand; MAX_REVIEWS is not enforced there.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -43,11 +49,12 @@ jobs:
     # Labels added by this workflow's GITHUB_TOKEN do not trigger workflows, so a
     # `labeled` event always comes from a person.
     if: >-
-      (github.event.action == 'labeled'
+      github.event.pull_request.head.repo.full_name == github.repository
+      && ((github.event.action == 'labeled'
         && contains(fromJSON('["greptile-review", "greptile-review-trex", "greptile/run"]'), github.event.label.name))
       || (github.event.action != 'labeled'
         && !github.event.pull_request.draft
-        && github.event.pull_request.user.type != 'Bot')
+        && github.event.pull_request.user.type != 'Bot'))
     runs-on: ubuntu-slim
     steps:
       - name: "🦖 Request a Greptile review within the per-PR budget"
