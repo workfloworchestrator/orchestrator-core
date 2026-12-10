@@ -28,12 +28,18 @@ name: Greptile review gate
 # `pull_request_target` on public repositories unless an Actions policy allows
 # it. GITHUB_TOKEN is read-only on PRs from forks, so it could not edit labels
 # there and the job is skipped for those PRs. To have Greptile review a PR from
-# a fork, add `greptile/run` to it by hand; MAX_REVIEWS is not enforced there.
+# a fork, add `greptile/run` to it by hand. Accepted for collaborators: neither
+# MAX_REVIEWS nor the admin-only rule for `greptile-review-trex` is enforced on
+# PRs from forks.
 on:
   pull_request:
     types:
       - opened
       - reopened
+      - synchronize
+      # `synchronize` retries the first review: a `pull_request` workflow does
+      # not run while the PR has merge conflicts, so a `ready_for_review` event
+      # can be lost. The review count below keeps it to one review per PR.
       - ready_for_review
       - labeled
 
