@@ -22,7 +22,13 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy_utils.types.ltree import Ltree, LtreeType
 
 from orchestrator.core.search.core.types import LTREE_SEPARATOR, FilterOp
-from orchestrator.core.search.filters.ltree_filters import LtreeFilter, _LQuery
+from orchestrator.core.search.filters.ltree_filters import (
+    LtreeFilter,
+    _LQuery,
+    has_list_index_wildcard,
+    path_expression,
+    wildcard_list_indexes,
+)
 
 pytestmark = pytest.mark.search
 
@@ -199,3 +205,42 @@ def test_tilde_ops_compile_with_lquery_cast(op: FilterOp, value: str, expected_f
     sql = str(expr.compile(dialect=postgresql.dialect()))
     assert expected_fragment in sql
     assert "lquery" in sql
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        pytest.param("subscription.port.0.node.name", "subscription.port.*.node.name", id="one-index"),
+        pytest.param("subscription.port.12.sap.3.name", "subscription.port.*.sap.*.name", id="two-indexes"),
+        pytest.param("subscription.port.node.name", "subscription.port.node.name", id="no-index"),
+        pytest.param("subscription.ipv4.name", "subscription.ipv4.name", id="digits-inside-a-label-kept"),
+    ],
+)
+def test_wildcard_list_indexes(path: str, expected: str) -> None:
+    assert wildcard_list_indexes(path) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        pytest.param("subscription.port.*.node.name", True, id="wildcard-segment"),
+        pytest.param("subscription.port.0.node.name", False, id="index-not-wildcard"),
+        pytest.param("subscription.port*.name", False, id="star-inside-a-label"),
+    ],
+)
+def test_has_list_index_wildcard(path: str, expected: bool) -> None:
+    assert has_list_index_wildcard(path) is expected
+
+
+def test_path_expression_without_wildcard_is_an_exact_match() -> None:
+    compiled = path_expression(_test_table.c.path, "subscription.port.0.name").compile(dialect=postgresql.dialect())
+
+    assert "~" not in str(compiled)
+    assert list(compiled.params.values()) == [Ltree("subscription.port.0.name")]
+
+
+def test_path_expression_with_wildcard_combines_lquery_and_digit_regex() -> None:
+    compiled = path_expression(_test_table.c.path, "subscription.port.*.name").compile(dialect=postgresql.dialect())
+
+    assert "lquery" in str(compiled)
+    assert sorted(compiled.params.values()) == [r"^subscription\.port\.[0-9]+\.name$", "subscription.port.*{1}.name"]

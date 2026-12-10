@@ -53,7 +53,12 @@ from orchestrator.core.graphql.types import OrchestratorInfo
 from orchestrator.core.search.core.types import EntityType, FilterOp, SearchMetadata, UIType
 from orchestrator.core.search.filters.definitions import ValueSchema, generate_definitions
 from orchestrator.core.search.query import QueryState, engine
-from orchestrator.core.search.query.builder import build_paths_query, create_path_autocomplete_lquery, process_path_rows
+from orchestrator.core.search.query.builder import (
+    MAX_PATH_ROWS,
+    build_paths_query,
+    create_path_autocomplete_lquery,
+    process_path_rows,
+)
 from orchestrator.core.search.query.page import SearchPage, execute_search_page
 from orchestrator.core.search.query.queries import AggregateQuery, CountQuery, ExportQuery, QueryAdapter, SelectQuery
 from orchestrator.core.search.query.results import (
@@ -205,7 +210,7 @@ async def resolve_search_paths(
     prefix: str = "",
     q: str | None = None,
     entity_type: EntityType = EntityType.SUBSCRIPTION,
-    limit: int = 10,
+    limit: int | None = None,
 ) -> PathsResponseType:
     """Resolve path autocompletion suggestions.
 
@@ -216,7 +221,7 @@ async def resolve_search_paths(
         prefix: Ltree prefix to filter paths.
         q: Optional text query for path suggestions.
         entity_type: Entity type scope.
-        limit: Maximum number of results (1-10).
+        limit: Maximum number of fields (leaves), each with all of its paths (1-10). None returns all fields.
 
     Returns:
         PathsResponseType with leaves and components.
@@ -233,11 +238,12 @@ async def resolve_search_paths(
                 )
 
         stmt = build_paths_query(entity_type=entity_type, prefix=prefix, q=q)
-        stmt = stmt.limit(max(1, min(limit, 10)))
+        stmt = stmt.limit(MAX_PATH_ROWS)
         execute_result = await session.execute(stmt)
         rows = execute_result.all()
 
-        leaves, components = process_path_rows(rows)
+        leaf_limit = None if limit is None else max(1, min(limit, 10))
+        leaves, components = process_path_rows(rows, leaf_limit=leaf_limit)
 
         return PathsResponseType(
             leaves=[LeafInfoType(name=leaf.name, ui_types=leaf.ui_types, paths=leaf.paths) for leaf in leaves],
