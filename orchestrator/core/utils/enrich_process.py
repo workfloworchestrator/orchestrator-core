@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
+from functools import partial
 
 from more_itertools import first
 
@@ -54,7 +54,10 @@ def find_previous_step(steps: list[ProcessStepTable], index: int) -> ProcessStep
 
 
 def enrich_step_details(
-    step: ProcessStepTable, previous_step: ProcessStepTable | None, callback_tokens: frozenset[str] = frozenset()
+    step: ProcessStepTable,
+    previous_step: ProcessStepTable | None,
+    callback_tokens: frozenset[str] = frozenset(),
+    include_child_steps: bool = True,
 ) -> dict:
     """Serialize a process step, with callback secrets redacted from its state and state delta.
 
@@ -67,7 +70,7 @@ def enrich_step_details(
         else state
     )
 
-    return {
+    result = {
         "name": step.name,
         "executed": step.completed_at.timestamp(),
         "started": step.started_at.timestamp(),
@@ -79,10 +82,16 @@ def enrich_step_details(
         "step_id": step.step_id,
         "stepid": step.step_id,
         "state_delta": state_delta,
+        "branch_count": step.branch_count,
+        "branch_kind": step.branch_kind,
+        "branches_completed": step.branches_completed,
     }
+    if include_child_steps and step.branch_kind is not None:
+        result["child_steps"] = [enrich_step_details(child, None) for child in step.child_steps]
+    return result
 
 
-def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
+def enrich_process_details(process: ProcessTable, p_stat: ProcessStat, include_child_steps: bool = True) -> dict:
     raw_current_state = p_stat.state.unwrap() if p_stat.state else None
     steps: list[ProcessStepTable] = process.steps
     # The persisted state keeps the callback token (the callback endpoints check it); only the returned copy is redacted.
@@ -90,9 +99,8 @@ def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
     current_state = (
         redact_callback_secrets(raw_current_state, callback_tokens) if raw_current_state is not None else None
     )
-    dict_steps = [
-        enrich_step_details(step, find_previous_step(steps, index), callback_tokens) for index, step in enumerate(steps)
-    ]
+    enrich = partial(enrich_step_details, callback_tokens=callback_tokens, include_child_steps=include_child_steps)
+    dict_steps = [enrich(step, find_previous_step(steps, index)) for index, step in enumerate(steps)]
 
     def step_fn(step: Step) -> dict:
         return {"name": step.name, "status": "pending", "importance": step.importance}
@@ -108,12 +116,19 @@ def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
     }
 
 
-def enrich_process(process: ProcessTable, p_stat: ProcessStat | None = None) -> dict:
+def enrich_process(process: ProcessTable, p_stat: ProcessStat | None = None, include_child_steps: bool = True) -> dict:
+    """Enrich a process with its subscriptions and, when `p_stat` is given, its steps, form and state.
+
+    Args:
+        process: The process to enrich.
+        p_stat: The process state; steps, form and current state are only included when given.
+        include_child_steps: Whether to include the branch steps of parallel fork steps, which require explicit loading.
+    """
     # process.subscriptions is a non JSON serializable AssociationProxy
     # So we need to build a list of Subscriptions here.
     subscriptions = [format_subscription(sub) for sub in process.subscriptions]
 
-    details = enrich_process_details(process, p_stat) if p_stat else {}
+    details = enrich_process_details(process, p_stat, include_child_steps=include_child_steps) if p_stat else {}
 
     return {
         "process_id": process.process_id,
