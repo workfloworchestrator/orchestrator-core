@@ -70,7 +70,7 @@ dependencies = [
     "structlog>=25.4.0",
     "tabulate==0.10.0",
     "typer==0.29.3",
-    "uvicorn[standard]~=0.55.0",
+    "uvicorn[standard]~=0.56.0",
     "litellm>=1.100.4; python_version < '3.15'",  # GHSA-7hp6-4w63-5g45 is fixed in 1.100.4
     "litellm>=1.109.0; python_version >= '3.15'",  # first litellm release supporting Python 3.15
     "celery-types>=0.26.0",
