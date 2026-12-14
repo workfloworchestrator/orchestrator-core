@@ -15,7 +15,7 @@
 
 from http import HTTPStatus
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from inline_snapshot import snapshot
 
@@ -40,15 +40,14 @@ def test_create_scheduled_task(mock_add, test_client):
     def create_task_wf():
         return init >> done
 
-    body = {
-        "name": "Test Job",
-        "workflow_name": "create_task_wf",
-        "workflow_id": str(uuid4()),
-        "trigger": "interval",
-        "trigger_kwargs": {"seconds": 30},
-    }
-
-    with WorkflowInstanceForTests(create_task_wf, "create_task_wf"):
+    with WorkflowInstanceForTests(create_task_wf, "create_task_wf") as workflow_table:
+        body = {
+            "name": "Test Job",
+            "workflow_name": "create_task_wf",
+            "workflow_id": str(workflow_table.workflow_id),
+            "trigger": "interval",
+            "trigger_kwargs": {"seconds": 30},
+        }
         response = test_client.post("/api/schedules/", json=body)
 
     assert response.status_code == HTTPStatus.CREATED
@@ -205,7 +204,10 @@ def test_update_scheduled_task_unauthorized(
 
 @patch("orchestrator.core.api.api_v1.endpoints.schedules.add_scheduled_task_to_queue")
 @patch("orchestrator.core.api.api_v1.endpoints.schedules.get_workflow_by_workflow_id")
-def test_delete_scheduled_task(mock_get_workflow_by_workflow_id, mock_add, test_client):
+@patch("orchestrator.core.api.api_v1.endpoints.schedules.get_linker_entries_by_schedule_ids")
+def test_delete_scheduled_task(
+    mock_get_linker_entries_by_schedule_ids, mock_get_workflow_by_workflow_id, mock_add, test_client
+):
     @workflow(target=Target.SYSTEM, authorize_callback=_allow)
     def delete_task_wf():
         return init >> done
@@ -215,6 +217,9 @@ def test_delete_scheduled_task(mock_get_workflow_by_workflow_id, mock_add, test_
         "workflow_id": str(uuid4()),
     }
 
+    mock_get_linker_entries_by_schedule_ids.return_value = [
+        WorkflowApschedulerJob(schedule_id=body["schedule_id"], workflow_id=UUID(body["workflow_id"]))
+    ]
     mock_get_workflow_by_workflow_id.return_value = WorkflowTable(name="delete_task_wf")
 
     with WorkflowInstanceForTests(delete_task_wf, "delete_task_wf"):
@@ -230,7 +235,7 @@ def test_delete_scheduled_task(mock_get_workflow_by_workflow_id, mock_add, test_
     mock_add.assert_called_once()
 
 
-def test_delete_scheduled_task_task_not_found(test_client):
+def test_delete_scheduled_task_schedule_not_found(test_client):
     body = {
         "schedule_id": str(uuid4()),
         "workflow_id": str(uuid4()),
@@ -239,11 +244,30 @@ def test_delete_scheduled_task_task_not_found(test_client):
     response = test_client.request("DELETE", "/api/schedules/", json=body)
 
     assert response.status_code == HTTPStatus.NOT_FOUND
+    assert response.json() == snapshot({"detail": "Schedule does not exist", "status": 404, "title": "Not Found"})
+
+
+@patch("orchestrator.core.api.api_v1.endpoints.schedules.get_linker_entries_by_schedule_ids")
+def test_delete_scheduled_task_task_not_found(mock_get_linker_entries_by_schedule_ids, test_client):
+    body = {
+        "schedule_id": str(uuid4()),
+        "workflow_id": str(uuid4()),
+    }
+
+    mock_get_linker_entries_by_schedule_ids.return_value = [
+        WorkflowApschedulerJob(schedule_id=body["schedule_id"], workflow_id=UUID(body["workflow_id"]))
+    ]
+    response = test_client.request("DELETE", "/api/schedules/", json=body)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND
     assert response.json() == snapshot({"detail": "Task does not exist", "status": 404, "title": "Not Found"})
 
 
 @patch("orchestrator.core.api.api_v1.endpoints.schedules.get_workflow_by_workflow_id")
-def test_delete_scheduled_task_unauthorized(mock_get_workflow_by_workflow_id, test_client):
+@patch("orchestrator.core.api.api_v1.endpoints.schedules.get_linker_entries_by_schedule_ids")
+def test_delete_scheduled_task_unauthorized(
+    mock_get_linker_entries_by_schedule_ids, mock_get_workflow_by_workflow_id, test_client
+):
     @workflow(target=Target.SYSTEM, authorize_callback=_disallow)
     def unauthorized_delete_wf():
         return init >> done
@@ -253,6 +277,9 @@ def test_delete_scheduled_task_unauthorized(mock_get_workflow_by_workflow_id, te
         "workflow_id": str(uuid4()),
     }
 
+    mock_get_linker_entries_by_schedule_ids.return_value = [
+        WorkflowApschedulerJob(schedule_id=body["schedule_id"], workflow_id=UUID(body["workflow_id"]))
+    ]
     mock_get_workflow_by_workflow_id.return_value = WorkflowTable(name="unauthorized_delete_wf")
 
     with WorkflowInstanceForTests(unauthorized_delete_wf, "unauthorized_delete_wf"):
