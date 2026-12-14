@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import strawberry
+from graphql import parse
+from graphql.pyutils import Path
 
 from oauth2_lib.fastapi import OIDCUserModel
 from oauth2_lib.settings import oauth2lib_settings
@@ -160,6 +162,19 @@ async def test_regular_query_fields_are_not_affected(schema):
     assert result.data == {"things": []}
 
 
+def raw_info(context: FakeContext, field_name: str = "_entities") -> SimpleNamespace:
+    """The parts of a graphql-core `GraphQLResolveInfo` that oauth2-lib reads to resolve the path of a root field."""
+    operation = parse(f"{{ {field_name} }}").definitions[0]
+    return SimpleNamespace(
+        context=context,
+        field_name=field_name,
+        operation=operation,
+        path=Path(None, field_name, "Query"),
+        fragments={},
+        schema=None,
+    )
+
+
 async def _as_awaitable(value):
     return value
 
@@ -173,7 +188,7 @@ async def test_require_permissions_passes_arguments_and_result_of_permitted_call
         calls.append((root, info, arguments))
         return make_result("result")
 
-    info = SimpleNamespace(context=FakeContext(USER), path=SimpleNamespace(prev=None, key="_entities"))
+    info = raw_info(FakeContext(USER))
     with patch.object(oauth2lib_settings, "OAUTH2_ACTIVE", oauth_active):
         result = await _require_permissions(resolve)("root", info, representations=[1])
 
@@ -190,7 +205,7 @@ async def test_require_permissions_passes_arguments_and_result_of_permitted_call
 )
 async def test_require_permissions_does_not_call_resolver_when_denied(user, allowed, message):
     calls = []
-    info = SimpleNamespace(context=FakeContext(user, allowed), path=SimpleNamespace(prev=None, key="_entities"))
+    info = raw_info(FakeContext(user, allowed))
 
     with (
         patch.multiple(oauth2lib_settings, OAUTH2_ACTIVE=True, OAUTH2_AUTHORIZATION_ACTIVE=True),

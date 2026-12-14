@@ -19,12 +19,13 @@ from typing import Any, Coroutine, Protocol
 import strawberry
 import structlog
 from fastapi.routing import APIRouter
-from graphql import GraphQLError, default_field_resolver
+from graphql import GraphQLError, GraphQLResolveInfo, default_field_resolver
 from strawberry.extensions import SchemaExtension
 from strawberry.fastapi import GraphQLRouter
 from strawberry.schema.config import StrawberryConfig
 from strawberry.tools import merge_types
-from strawberry.types import ExecutionContext
+from strawberry.types import ExecutionContext, Info
+from strawberry.types.field import StrawberryField
 from strawberry.utils.logging import StrawberryLogger
 
 from nwastdlib.graphql.extensions.deprecation_checker_extension import make_deprecation_checker_extension
@@ -200,9 +201,11 @@ def _require_permissions(resolve: Callable[..., Any]) -> Callable[..., Awaitable
         An async resolver that raises the oauth2-lib permission error before `resolve` is called.
     """
 
-    async def resolver(root: Any, info: Any, **arguments: Any) -> Any:
+    async def resolver(root: Any, info: GraphQLResolveInfo, **arguments: Any) -> Any:
+        # oauth2-lib >= 3.2.1 resolves the authorized path from `info._raw_info`, which only strawberry's `Info` has.
+        oauth_info = Info(_raw_info=info, _field=StrawberryField(python_name=info.field_name))
         for permission in (IsAuthenticatedForQuery(), IsAuthorizedForQuery()):
-            if not await permission.has_permission(root, info):
+            if not await permission.has_permission(root, oauth_info):
                 permission.on_unauthorized()
         result = resolve(root, info, **arguments)
         return await result if inspect.isawaitable(result) else result
