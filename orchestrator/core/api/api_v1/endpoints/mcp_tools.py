@@ -59,7 +59,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, raiseload
 from starlette.concurrency import run_in_threadpool
 
+from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
+from orchestrator.core.api.start_checks import authorize_start_or_raise, check_run_predicate_or_raise
 from orchestrator.core.db import (
     ProcessSubscriptionTable,
     ProcessTable,
@@ -114,12 +116,12 @@ from orchestrator.core.search.query.validation import (
     validate_order_by_fields,
     validate_temporal_grouping_field,
 )
+from orchestrator.core.security import authenticate
 from orchestrator.core.services.processes import get_process_async, load_process
 from orchestrator.core.services.subscriptions import get_subscription_async, subscription_workflows
 from orchestrator.core.services.workflows import get_workflows_async
 from orchestrator.core.utils.enrich_process import enrich_process
 from orchestrator.core.utils.errors import DBInternalError
-from orchestrator.core.workflows import get_workflow
 
 logger = structlog.get_logger(__name__)
 
@@ -158,7 +160,10 @@ async def list_workflows_endpoint(
     operation_id="get_workflow_form",
     openapi_extra=READONLY_TOOL,
 )
-async def get_workflow_form_endpoint(params: GetWorkflowFormRequest) -> WorkflowFormPage:
+async def get_workflow_form_endpoint(
+    params: GetWorkflowFormRequest,
+    user_model: OIDCUserModel | None = Depends(authenticate),
+) -> WorkflowFormPage:
     """Get the JSON Schema of a workflow's form page by page.
 
     IMPORTANT: Workflow forms are multi-page. You MUST call this tool repeatedly,
@@ -175,9 +180,8 @@ async def get_workflow_form_endpoint(params: GetWorkflowFormRequest) -> Workflow
     # Lazy-import to avoid a circular import
     from orchestrator.core.forms import generate_form
 
-    wf = get_workflow(params.workflow_key)
-    if not wf:
-        raise_status(HTTPStatus.NOT_FOUND, f"Workflow '{params.workflow_key}' does not exist")
+    wf = await authorize_start_or_raise(params.workflow_key, user_model)
+    check_run_predicate_or_raise(wf, params.workflow_key)
     initial_state: dict[str, Any] = {"workflow_name": params.workflow_key, "workflow_target": wf.target}
     user_inputs = params.page_inputs or []
     page_index = len(user_inputs)
