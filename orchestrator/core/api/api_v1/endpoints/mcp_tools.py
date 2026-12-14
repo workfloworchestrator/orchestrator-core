@@ -59,7 +59,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, raiseload
 from starlette.concurrency import run_in_threadpool
 
+from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
+from orchestrator.core.api.start_checks import authorize_start_or_raise, check_run_predicate_or_raise
 from orchestrator.core.db import (
     ProcessSubscriptionTable,
     ProcessTable,
@@ -117,6 +119,7 @@ from orchestrator.core.search.query.validation import (
     validate_order_by_fields,
     validate_temporal_grouping_field,
 )
+from orchestrator.core.security import authenticate
 from orchestrator.core.services.forms import (
     Fetch,
     judge_submitted,
@@ -132,7 +135,6 @@ from orchestrator.core.services.translations import form_field_labels, label_sch
 from orchestrator.core.services.workflows import get_workflows_async
 from orchestrator.core.utils.enrich_process import enrich_process
 from orchestrator.core.utils.errors import DBInternalError
-from orchestrator.core.workflows import get_workflow
 from pydantic_forms.core import Complete, FormFieldError, NextPage, Rejected, form_errors, page_schema
 from pydantic_forms.types import InputForm
 from pydantic_forms.utils.schema import DEPENDS_ON, OPTIONS_SOURCE
@@ -175,7 +177,11 @@ async def list_workflows_endpoint(
     operation_id="get_workflow_form",
     openapi_extra=READONLY_TOOL,
 )
-async def get_workflow_form_endpoint(params: GetWorkflowFormRequest, request: Request) -> WorkflowFormPage:
+async def get_workflow_form_endpoint(
+    params: GetWorkflowFormRequest,
+    request: Request,
+    user_model: OIDCUserModel | None = Depends(authenticate),
+) -> WorkflowFormPage:
     """Get a workflow's input form page by page, each page as a JSON Schema to fill.
 
     Forms are multi-page and a later page depends on the answers before it, so walk them: call with the
@@ -198,9 +204,8 @@ async def get_workflow_form_endpoint(params: GetWorkflowFormRequest, request: Re
     from core's form translations in ``language`` (default ``en-GB``); a field without one keeps the schema's
     own title.
     """
-    wf = get_workflow(params.workflow_key)
-    if not wf:
-        raise_status(HTTPStatus.NOT_FOUND, f"Workflow '{params.workflow_key}' does not exist")
+    wf = await authorize_start_or_raise(params.workflow_key, user_model)
+    check_run_predicate_or_raise(wf, params.workflow_key)
     user_inputs = params.page_inputs or []
     fetch = own_api(request)
 
@@ -261,7 +266,9 @@ async def _form_page(
     openapi_extra=READONLY_TOOL,
 )
 async def get_workflow_form_options_endpoint(
-    params: GetWorkflowFormOptionsRequest, request: Request
+    params: GetWorkflowFormOptionsRequest,
+    request: Request,
+    user_model: OIDCUserModel | None = Depends(authenticate),
 ) -> WorkflowFormOptions:
     """Find the options of a form field whose page schema carries ``optionsSource`` instead of a list.
 
@@ -272,9 +279,8 @@ async def get_workflow_form_options_endpoint(
     that fit the words in ``search``. Submit the ``value`` of an option; its ``label`` is what a person
     reads. Only a value among the field's options is accepted for it.
     """
-    wf = get_workflow(params.workflow_key)
-    if not wf:
-        raise_status(HTTPStatus.NOT_FOUND, f"Workflow '{params.workflow_key}' does not exist")
+    wf = await authorize_start_or_raise(params.workflow_key, user_model)
+    check_run_predicate_or_raise(wf, params.workflow_key)
     outcome = await walk(wf, params.workflow_key, params.page_inputs or [])
     if not isinstance(outcome, NextPage):
         raise_status(HTTPStatus.BAD_REQUEST, "page_inputs must be the accepted pages before the field's page")
