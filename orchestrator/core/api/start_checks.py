@@ -11,22 +11,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The checks that come before starting a workflow, as HTTP errors.
+"""The authorization that comes before starting a workflow, as HTTP errors.
 
-Every route that starts a workflow, or hands out its input form, applies them so that all of them answer the same way.
+Every route that starts a workflow, or hands out its input form, applies it so that all of them answer the same way.
+The workflow's ``run_predicate`` is not part of it: that guards process creation, not who may see the form.
 """
 
 from http import HTTPStatus
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
-from orchestrator.core.services.processes import authorize_start_workflow, check_run_predicate
-from orchestrator.core.utils.errors import StartPredicateError, WorkflowNotAuthorizedError, WorkflowNotFoundError
+from orchestrator.core.services.processes import authorize_start_workflow
+from orchestrator.core.utils.errors import WorkflowNotAuthorizedError, WorkflowNotFoundError
 from orchestrator.core.workflow import Workflow
 
 
-async def authorize_start_or_raise(workflow_key: str, user_model: OIDCUserModel | None) -> Workflow:
-    """Check that the user may start the workflow, answering the request with an HTTP error if not.
+async def get_workflow_authorized(workflow_key: str, user_model: OIDCUserModel | None) -> Workflow:
+    """Get the workflow, if the user may start it, answering the request with an HTTP error if not.
 
     Args:
         workflow_key: name of the workflow to start
@@ -44,19 +45,3 @@ async def authorize_start_or_raise(workflow_key: str, user_model: OIDCUserModel 
         raise_status(HTTPStatus.NOT_FOUND, str(e))
     except WorkflowNotAuthorizedError as e:
         raise_status(HTTPStatus.FORBIDDEN, str(e))
-
-
-def check_run_predicate_or_raise(workflow: Workflow, workflow_key: str) -> None:
-    """Check the workflow's ``run_predicate``, answering the request with an HTTP 412 if it fails.
-
-    Args:
-        workflow: the workflow that is about to be started
-        workflow_key: name of the workflow
-
-    Raises:
-        HTTPException: 412 if the workflow's ``run_predicate`` fails.
-    """
-    try:
-        check_run_predicate(workflow, workflow_key)
-    except StartPredicateError as e:
-        raise_status(HTTPStatus.PRECONDITION_FAILED, str(e))
