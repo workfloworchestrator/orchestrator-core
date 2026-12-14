@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import strawberry
+from graphql import parse
+from graphql.pyutils import Path
 
 from oauth2_lib.fastapi import OIDCUserModel
 from oauth2_lib.settings import oauth2lib_settings
@@ -44,6 +46,17 @@ class FakeContext:
             return self.user
 
         return current_user()
+
+
+def bare_info(context: FakeContext) -> SimpleNamespace:
+    """Build the bare graphql-core info that a federation root field resolver receives (no strawberry `_raw_info`)."""
+    return SimpleNamespace(
+        context=context,
+        field_name="_entities",
+        path=Path(None, "_entities", "Query"),
+        operation=parse("{ _entities }").definitions[0],
+        fragments={},
+    )
 
 
 @strawberry.federation.type(keys=["id"])
@@ -173,7 +186,7 @@ async def test_require_permissions_passes_arguments_and_result_of_permitted_call
         calls.append((root, info, arguments))
         return make_result("result")
 
-    info = SimpleNamespace(context=FakeContext(USER), path=SimpleNamespace(prev=None, key="_entities"))
+    info = bare_info(FakeContext(USER))
     with patch.object(oauth2lib_settings, "OAUTH2_ACTIVE", oauth_active):
         result = await _require_permissions(resolve)("root", info, representations=[1])
 
@@ -190,7 +203,7 @@ async def test_require_permissions_passes_arguments_and_result_of_permitted_call
 )
 async def test_require_permissions_does_not_call_resolver_when_denied(user, allowed, message):
     calls = []
-    info = SimpleNamespace(context=FakeContext(user, allowed), path=SimpleNamespace(prev=None, key="_entities"))
+    info = bare_info(FakeContext(user, allowed))
 
     with (
         patch.multiple(oauth2lib_settings, OAUTH2_ACTIVE=True, OAUTH2_AUTHORIZATION_ACTIVE=True),
