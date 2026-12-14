@@ -207,6 +207,7 @@ def test_add_scheduled_task_creates_scheduler_job_and_linker_entry(
 
     # Fake workflow object returned by get_workflow_by_workflow_id
     fake_workflow = Mock()
+    fake_workflow.name = workflow_name
     fake_workflow.description = "Fake workflow description"
     mock_get_workflow.return_value = fake_workflow
 
@@ -256,8 +257,9 @@ def test_update_scheduled_task_updates_trigger_and_name(mock_build_trigger):
     mock_job.modify.assert_called_once_with(name="Updated Name")
 
 
+@patch("orchestrator.core.schedules.service._linker_entry_exists", return_value=True)
 @patch("orchestrator.core.schedules.service._delete_linker_entry")
-def test_delete_scheduled_task_calls_remove_and_linker_delete(mock_delete_linker_entry):
+def test_delete_scheduled_task_calls_remove_and_linker_delete(mock_delete_linker_entry, mock_linker_entry_exists):
     # --- Arrange ---
     schedule_id = uuid4()
     workflow_id = uuid4()
@@ -269,6 +271,9 @@ def test_delete_scheduled_task_calls_remove_and_linker_delete(mock_delete_linker
 
     # --- Act ---
     _delete_scheduled_task(payload, mock_scheduler)
+
+    # --- Assert the delete was conditional on the linker entry ---
+    mock_linker_entry_exists.assert_called_once_with(workflow_id=workflow_id, schedule_id=str(schedule_id))
 
     # --- Assert scheduler job removal ---
     mock_scheduler.remove_job.assert_called_once_with(job_id=str(schedule_id))
@@ -499,16 +504,19 @@ def test_update_scheduled_task_no_trigger_does_not_reschedule():
     mock_job.modify.assert_called_once_with(name="NewName")
 
 
+@pytest.mark.parametrize(
+    "schedule_id", [pytest.param(None, id="no-schedule-id"), pytest.param(uuid4(), id="not-linked")]
+)
 @patch("orchestrator.core.schedules.service._delete_linker_entry")
-def test_delete_scheduled_task_schedule_id_none(mock_delete_linker):
-    payload = APSchedulerJobDelete(workflow_id=uuid4(), schedule_id=None)
+def test_delete_scheduled_task_without_linker_entry_removes_nothing(mock_delete_linker, schedule_id):
+    payload = APSchedulerJobDelete(workflow_id=uuid4(), schedule_id=schedule_id)
 
     scheduler = Mock()
 
     _delete_scheduled_task(payload, scheduler)
 
-    scheduler.remove_job.assert_called_once_with(job_id="None")
-    mock_delete_linker.assert_called_once()
+    scheduler.remove_job.assert_not_called()
+    mock_delete_linker.assert_not_called()
 
 
 @patch("orchestrator.core.schedules.service.redis_connection")
