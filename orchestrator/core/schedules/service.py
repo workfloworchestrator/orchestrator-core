@@ -190,6 +190,19 @@ def _delete_linker_entry(workflow_id: UUID, schedule_id: str) -> None:
     db.session.commit()
 
 
+def _linker_entry_exists(workflow_id: UUID, schedule_id: str) -> bool:
+    """Check whether the linker table workflows_apscheduler_jobs links the schedule to the workflow.
+
+    Args:
+        workflow_id: UUID The workflow ID.
+        schedule_id: str The schedule ID.
+    """
+    stmt = select(WorkflowApschedulerJob.schedule_id).where(
+        WorkflowApschedulerJob.workflow_id == workflow_id, WorkflowApschedulerJob.schedule_id == schedule_id
+    )
+    return db.session.scalar(stmt) is not None
+
+
 def run_start_workflow_scheduler_task(workflow_name: str, user_inputs: list[State] | None = None) -> None:
     """Function to start a workflow from the scheduler.
 
@@ -231,6 +244,8 @@ def _add_scheduled_task(payload: APSchedulerJobCreate, scheduler_connection: Bas
     workflow = get_workflow_by_workflow_id(str(payload.workflow_id))
     if not workflow:
         raise ValueError(f"Workflow with id {payload.workflow_id} does not exist.")
+    if workflow.name != payload.workflow_name:
+        raise ValueError(f"Workflow with id {payload.workflow_id} is not the workflow '{payload.workflow_name}'.")
     workflow_description = workflow.description
 
     # This function is always the same for scheduled tasks, it will run the workflow
@@ -294,13 +309,24 @@ def _update_scheduled_task(payload: APSchedulerJobUpdate, scheduler_connection: 
 def _delete_scheduled_task(payload: APSchedulerJobDelete, scheduler_connection: BaseScheduler) -> None:
     """Delete an existing scheduled task in the scheduler and also in the linker table.
 
+    The task is only deleted when the linker table links the schedule to the workflow of the payload, so a
+    payload can never remove a schedule that belongs to another workflow.
+
     Args:
         payload: APSchedulerJobDelete The scheduled task to delete.
         scheduler_connection: BaseScheduler The scheduler connection.
     """
     logger.info("Deleting scheduled task", payload=payload)
 
+    if payload.schedule_id is None:
+        logger.warning("Not deleting scheduled task: no schedule_id given", payload=payload)
+        return
+
     schedule_id = str(payload.schedule_id)
+    if not _linker_entry_exists(workflow_id=payload.workflow_id, schedule_id=schedule_id):
+        logger.warning("Not deleting scheduled task: the schedule is not linked to the workflow", payload=payload)
+        return
+
     scheduler_connection.remove_job(job_id=schedule_id)
     _delete_linker_entry(workflow_id=payload.workflow_id, schedule_id=schedule_id)
 
