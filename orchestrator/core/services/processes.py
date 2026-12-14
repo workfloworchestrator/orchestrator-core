@@ -616,7 +616,9 @@ def create_process(
     )
 
     def _sid_in_initial_user_input(user_inputs: list[State] | None) -> UUIDstr | None:
-        return user_inputs[0].get("subscription_id") if user_inputs else None
+        # Prefer the validated state over the raw input: a later form page cannot have changed the former.
+        raw_sid = user_inputs[0].get("subscription_id") if user_inputs else None
+        return state.get("subscription_id", raw_sid) if raw_sid else None
 
     def _is_proper_workflow(workflow_name: str) -> bool:
         """Returns true if the workflow exists in the database and is NOT a task."""
