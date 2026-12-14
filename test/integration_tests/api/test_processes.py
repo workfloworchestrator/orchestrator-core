@@ -1585,7 +1585,10 @@ def test_bulk_action_does_not_read_step_history(test_client, mocked_processes_re
 
     def record_step_selects(conn, cursor, statement, parameters, context, executemany):
         if statement.lstrip().upper().startswith("SELECT") and re.search(
-            r"\b(?:FROM|JOIN)\s+process_steps\b", statement, re.IGNORECASE
+            r'\b(?:FROM|JOIN)\s+(?:(?:[\w$]+|"(?:[^"]|"")+")\s*\.\s*)?'
+            r'(?:"process_steps"|process_steps(?![\w$]))',
+            statement,
+            re.IGNORECASE,
         ):
             step_selects.append(statement)
 
