@@ -74,6 +74,7 @@ class ProcessSchema(ProcessBaseSchema):
 
 class ProcessResumeAllSchema(OrchestratorBaseModel):
     count: int
+    skipped: int = 0  # processes left out because the user may not retry them
 
 
 class ProcessStatusCounts(OrchestratorBaseModel):
