@@ -16,6 +16,7 @@ from orchestrator.core.graphql.autoregistration import (
     graphql_subscription_name,
     register_domain_models,
 )
+from orchestrator.core.graphql.field_path_authorization import patch_oauth2_lib_field_paths
 from orchestrator.core.graphql.schema import (
     CustomerQuery,
     Mutation,
@@ -29,6 +30,9 @@ from orchestrator.core.graphql.schema import (
 )
 from orchestrator.core.graphql.schemas import DEFAULT_GRAPHQL_MODELS
 from orchestrator.core.graphql.types import SCALAR_OVERRIDES
+
+# oauth2-lib < 3.2.1 authorizes GraphQL fields on client aliases instead of schema field names (GHSA-hcm8-vr94-fx3q)
+patch_oauth2_lib_field_paths()
 
 __all__ = [
     "DEFAULT_GRAPHQL_MODELS",
