@@ -514,25 +514,6 @@ async def authorize_start_workflow(workflow_key: str, user_model: OIDCUserModel 
     return workflow
 
 
-def check_run_predicate(workflow: Workflow, workflow_key: str) -> None:
-    """Evaluate the workflow's ``run_predicate``, if it has one.
-
-    Args:
-        workflow: the workflow that is about to be started
-        workflow_key: name of the workflow
-
-    Raises:
-        StartPredicateError: if the predicate returns ``RunPredicateFail``.
-    """
-    if workflow.run_predicate is None:
-        return
-    match workflow.run_predicate(PredicateContext(workflow=workflow, workflow_key=workflow_key)):
-        case RunPredicateFail(message=message):
-            raise StartPredicateError(workflow_key, message)
-        case RunPredicatePass():
-            pass
-
-
 def create_process(
     workflow_key: str,
     user_inputs: list[State] | None = None,
@@ -550,7 +531,13 @@ def create_process(
     if not workflow:
         raise_status(HTTPStatus.NOT_FOUND, "Workflow does not exist")
 
-    check_run_predicate(workflow, workflow_key)
+    if workflow.run_predicate is not None:
+        context = PredicateContext(workflow=workflow, workflow_key=workflow_key)
+        match workflow.run_predicate(context):
+            case RunPredicateFail(message=message):
+                raise StartPredicateError(workflow_key, message)
+            case RunPredicatePass():
+                pass
 
     initial_state = {
         "process_id": process_id,
