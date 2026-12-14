@@ -13,7 +13,8 @@
 
 """Tests that schedules are created, updated and deleted against the task they belong to.
 
-The API puts changes on a Redis queue that the scheduler process drains; the tests drain it themselves.
+The API puts changes on a Redis queue that the scheduler process drains; the tests drain it themselves, on a queue
+key of their own so that parallel workers (each with a database of its own) never see each other's items.
 """
 
 from collections.abc import Iterator
@@ -29,15 +30,14 @@ from orchestrator.core.db.models import WorkflowApschedulerJob
 from orchestrator.core.schedules import service as schedules_service
 from orchestrator.core.schedules.scheduler import get_scheduler
 from orchestrator.core.schedules.service import (
-    SCHEDULER_QUEUE,
     add_scheduled_task_to_queue,
-    redis_connection,
     workflow_scheduler_queue,
 )
 from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobDelete
 from orchestrator.core.targets import Target
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.workflow import done, init, workflow
+from orchestrator.core.workflows import ALL_WORKFLOWS
 from test.integration_tests.workflows import WorkflowInstanceForTests
 
 pytestmark = pytest.mark.usefixtures("committing_db_session")
@@ -46,6 +46,7 @@ pytestmark = pytest.mark.usefixtures("committing_db_session")
 ALLOWED: set[str] = set()
 
 OWN, OTHER = "schedule_auth_own_wf", "schedule_auth_other_wf"
+UNLISTED = "schedule_auth_unlisted_wf"  # registered in code, but with no row in the workflows table
 
 
 async def only_allowed(context: AuthContext) -> bool:
@@ -62,11 +63,26 @@ def schedule_auth_other_wf():
     return init >> done
 
 
+@workflow(target=Target.SYSTEM, authorize_callback=only_allowed)
+def schedule_auth_unlisted_wf():
+    return init >> done
+
+
+def queue_items() -> list[bytes]:
+    """The items on the test's scheduler queue.
+
+    The client is read from the service module on every call, as the integration services rebind it after this module
+    is imported.
+    """
+    return schedules_service.redis_connection.lrange(schedules_service.SCHEDULER_QUEUE, 0, -1)
+
+
 def drain_queue() -> None:
     """Process everything the API pushed to the scheduler queue, like the scheduler process would."""
+    queue = schedules_service.SCHEDULER_QUEUE
     with get_scheduler(paused=True) as scheduler:
-        while item := redis_connection.rpop(SCHEDULER_QUEUE):
-            workflow_scheduler_queue((SCHEDULER_QUEUE, item), scheduler)
+        while item := schedules_service.redis_connection.rpop(queue):
+            workflow_scheduler_queue((queue, item), scheduler)
 
 
 def job_ids() -> set[str]:
@@ -80,8 +96,16 @@ def linker_rows() -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
-def isolate(clear_all_scheduler_jobs) -> Iterator[None]:
-    redis_connection.delete(SCHEDULER_QUEUE)
+def scheduler_queue(monkeypatch) -> Iterator[str]:
+    """Point the scheduler queue at a key that is unique to the test, for both the writes and the reads."""
+    queue = f"{schedules_service.SCHEDULER_QUEUE}test:{uuid4()}"
+    monkeypatch.setattr(schedules_service, "SCHEDULER_QUEUE", queue)
+    yield queue
+    schedules_service.redis_connection.delete(queue)
+
+
+@pytest.fixture(autouse=True)
+def isolate(clear_all_scheduler_jobs, scheduler_queue) -> Iterator[None]:
     clear_all_scheduler_jobs()
 
     # The module-level async redis client is bound to the first TestClient event loop; push through the
@@ -102,6 +126,16 @@ def workflow_ids() -> Iterator[dict[str, str]]:
         WorkflowInstanceForTests(schedule_auth_other_wf, OTHER) as other_wf,
     ):
         yield {OWN: str(own_wf.workflow_id), OTHER: str(other_wf.workflow_id)}
+
+
+@pytest.fixture
+def unlisted_workflow() -> Iterator[str]:
+    """A workflow that is registered in code but has no row in the workflows table."""
+    WorkflowInstanceForTests(schedule_auth_unlisted_wf, UNLISTED)  # registers itself in ALL_WORKFLOWS
+    try:
+        yield UNLISTED
+    finally:
+        ALL_WORKFLOWS.pop(UNLISTED, None)
 
 
 def create_body(workflow_name: str, workflow_id: str) -> dict:
@@ -269,6 +303,30 @@ def test_queued_create_for_another_workflows_id_adds_nothing(workflow_ids):
 
     assert job_ids() == set()
     assert linker_rows() == {}
+
+
+def test_create_schedule_for_a_workflow_without_a_workflows_table_row(test_client, unlisted_workflow):
+    """A workflow that is registered in code, but not in the database, can't be scheduled: 404 and nothing queued."""
+    ALLOWED.add(unlisted_workflow)
+
+    response = test_client.post("/api/schedules/", json=create_body(unlisted_workflow, str(uuid4())))
+
+    assert response.status_code == HTTPStatus.NOT_FOUND, response.text
+    assert response.json()["detail"] == "Task does not exist"
+    assert queue_items() == []
+    assert job_ids() == set()
+
+
+def test_scheduler_queue_is_private_to_the_test(test_client, workflow_ids, scheduler_queue):
+    """The API writes to the test's own queue key, not to the shared one."""
+    ALLOWED.add(OWN)
+
+    response = test_client.post("/api/schedules/", json=create_body(OWN, workflow_ids[OWN]))
+
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    assert len(queue_items()) == 1
+    assert schedules_service.redis_connection.llen(scheduler_queue) == 1
+    assert scheduler_queue != "scheduler:queue:"
 
 
 def relink_to(schedule_id: str, workflow_id: str) -> None:
