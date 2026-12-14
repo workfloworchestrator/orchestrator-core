@@ -87,6 +87,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
 from orchestrator.core.workflows.removed_workflow import removed_workflow
+from orchestrator.core.workflows.utils import MODIFY_VALIDATED_KEYS, ensure_validated_keys_unchanged
 from pydantic_forms.core import post_form
 from pydantic_forms.exceptions import FormValidationError
 from pydantic_forms.types import State, UUIDstr
@@ -648,7 +649,9 @@ def create_process(
     )
 
     def _sid_in_initial_user_input(user_inputs: list[State] | None) -> UUIDstr | None:
-        return user_inputs[0].get("subscription_id") if user_inputs else None
+        # Prefer the validated state over the raw input: a later form page cannot have changed the former.
+        raw_sid = user_inputs[0].get("subscription_id") if user_inputs else None
+        return state.get("subscription_id", raw_sid) if raw_sid else None
 
     def _is_proper_workflow(workflow_name: str) -> bool:
         """Returns true if the workflow exists in the database and is NOT a task."""
@@ -759,8 +762,11 @@ def resume_process(
     if pstat.workflow == removed_workflow:
         raise ValueError(RESUME_WORKFLOW_REMOVED_ERROR_MSG)
 
+    state = pstat.state.unwrap()
     try:
-        user_input = post_form(pstat.log[0].form, pstat.state.unwrap(), user_inputs=user_inputs or [{}])
+        user_input = post_form(pstat.log[0].form, state, user_inputs=user_inputs or [{}])
+        # The state holds what the first form page validated: the suspended step form can repeat it, not change it.
+        ensure_validated_keys_unchanged(state, user_input, MODIFY_VALIDATED_KEYS)
     except FormValidationError:
         logger.exception("Validation errors", user_inputs=user_inputs)
         raise
