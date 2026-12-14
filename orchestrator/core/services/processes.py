@@ -12,17 +12,18 @@
 # limitations under the License.
 import secrets
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import structlog
 from deepmerge.merger import Merger
 from deprecated import deprecated
+from more_itertools import last
 from pytz import utc
 from requests.adapters import MaxRetryError
 from sqlalchemy import delete, select
@@ -942,16 +943,39 @@ async def update_awaiting_process_progress_async(
     return process.process_id
 
 
+class ProcessResumeSnapshot(NamedTuple):
+    """The part of a process' state that a resume authorization is valid for."""
+
+    status: ProcessStatus
+    last_step_id: UUID | None
+
+
+def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
+    """Return the state of `process` that the resume or retry authorization applies to.
+
+    The callback that guards a resume depends on the status and on the step the process is stuck on, so both are
+    recorded. A retry that failed again leaves a new step behind, so a changed step id is detected as well.
+    The steps of the process are loaded, so call this where a blocking database call is allowed.
+    """
+    last_step = last(process.steps, None)
+    return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
+
+
 async def _async_resume_processes(
     processes: Sequence[ProcessTable],
     user_name: str,
+    authorized: Mapping[UUID, ProcessResumeSnapshot],
     broadcast_func: Callable | None = None,
 ) -> bool:
     """Asynchronously resume multiple failed processes.
 
+    The resume runs in the background, some time after the caller authorized it. A process is only resumed while it
+    is still in the state the user was authorized for (same status, same last step); otherwise it is skipped.
+
     Args:
         processes: Processes from database
         user_name: User who requested resuming the processes
+        authorized: Per process id, the state the user was authorized to resume it from, see `resume_snapshot`
         broadcast_func: The broadcast functionality
 
     Returns:
@@ -968,7 +992,15 @@ async def _async_resume_processes(
             for _proc in processes:
                 try:
                     process = _get_process(_proc.process_id)
-                    if process.last_status == ProcessStatus.RUNNING:
+                    if (snapshot := resume_snapshot(process)) != authorized.get(_proc.process_id):
+                        # Process has changed since the user was authorized to resume it
+                        logger.warning(
+                            "Cannot resume a process that changed after authorization",
+                            process_id=_proc.process_id,
+                            authorized=authorized.get(_proc.process_id),
+                            current=snapshot,
+                        )
+                    elif process.last_status == ProcessStatus.RUNNING:
                         # Process has been started by something else in the meantime
                         logger.info("Cannot resume a running process", process_id=_proc.process_id)
                     elif process.last_status == ProcessStatus.RESUMED:
