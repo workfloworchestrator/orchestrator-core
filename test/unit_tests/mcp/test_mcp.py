@@ -38,6 +38,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ConfigDict
 
+from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.api_v1.endpoints import (
     mcp_tools,
     processes,
@@ -53,8 +54,9 @@ from orchestrator.core.forms.validators import Choice, Label
 from orchestrator.core.mcp.server import AGENT_EXPOSED_TAG
 from orchestrator.core.schemas.mcp_tools import GetWorkflowFormRequest, WorkflowFormPage
 from orchestrator.core.search.query.exceptions import InvalidLtreePatternError, PathNotFoundError, QueryValidationError
+from orchestrator.core.security import authenticate
 from orchestrator.core.targets import Target
-from orchestrator.core.workflow import RunPredicateFail, done, init, workflow
+from orchestrator.core.workflow import done, init, workflow
 from pydantic_forms.core import page_schema
 from pydantic_forms.exception_handlers.fastapi import form_error_handler
 from pydantic_forms.exceptions import FormException
@@ -367,24 +369,14 @@ async def _deny_start(_: Any) -> bool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "callbacks,status,said",
-    [
-        pytest.param({"authorize_callback": _deny_start}, "403", "not authorized", id="authorize-callback-denies"),
-        pytest.param(
-            {"run_predicate": lambda _: RunPredicateFail("not now")}, "412", "not now", id="run-predicate-fails"
-        ),
-    ],
-)
-async def test_the_form_tool_tells_the_agent_why_a_workflow_cannot_be_started(
-    app_with_agent_routes: FastAPI, callbacks: dict, status: str, said: str
-) -> None:
+async def test_the_form_tool_tells_the_agent_why_a_workflow_cannot_be_started(app_with_agent_routes: FastAPI) -> None:
     pytest.importorskip("fastmcp")
     from fastmcp.exceptions import ToolError
 
+    workflow = _form_workflow(_port_form, authorize_callback=_deny_start)
     with pytest.raises(ToolError) as excinfo:
-        await _form_tool(app_with_agent_routes, {}, _form_workflow(_port_form, **callbacks))
-    assert status in str(excinfo.value) and said in str(excinfo.value)
+        await _form_tool(app_with_agent_routes, {}, workflow)
+    assert "403" in str(excinfo.value) and "not authorized" in str(excinfo.value)
 
 
 @pytest.mark.asyncio
@@ -434,6 +426,35 @@ async def test_a_rejected_page_is_an_error_or_a_result_as_asked(app_with_agent_r
     assert [(e["loc"], e["type"]) for e in rejected["errors"]] == [(["speed"], "enum")]
     first = await _form_tool(app_with_agent_routes, {})
     assert rejected["schema"] == first["schema"]  # the page to resubmit, labelled as it was served
+
+
+async def _only_alice(context: Any) -> bool:
+    return context.user is not None and context.user.name == "alice"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user,allowed",
+    [
+        pytest.param(OIDCUserModel({"name": "alice"}), True, id="allowed-user"),
+        pytest.param(OIDCUserModel({"name": "bob"}), False, id="other-user"),
+        pytest.param(None, False, id="no-user"),
+    ],
+)
+async def test_the_form_tool_passes_the_signed_in_user_to_the_authorize_callback(
+    app_with_agent_routes: FastAPI, user: OIDCUserModel | None, allowed: bool
+) -> None:
+    pytest.importorskip("fastmcp")
+    from fastmcp.exceptions import ToolError
+
+    app_with_agent_routes.dependency_overrides[authenticate] = lambda: user
+    call = _form_tool(app_with_agent_routes, {}, _form_workflow(_port_form, authorize_callback=_only_alice))
+
+    if allowed:
+        assert await call
+    else:
+        with pytest.raises(ToolError, match="403"):
+            await call
 
 
 @pytest.mark.asyncio

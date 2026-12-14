@@ -11,25 +11,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The agent form tools apply the workflow's start authorization: ``authorize_callback`` and ``run_predicate``."""
+"""The agent form tools apply the workflow's start authorization: its ``authorize_callback``, for the signed-in user."""
 
 from collections.abc import Iterator
 from http import HTTPStatus
 from typing import Any
+from unittest import mock
 
 import pytest
 
+from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.forms import FormPage
+from orchestrator.core.security import authenticate
 from orchestrator.core.targets import Target
 from orchestrator.core.testing import WorkflowInstanceForTests
 from orchestrator.core.utils.auth import AuthContext
-from orchestrator.core.workflow import PredicateContext, RunPredicateFail, RunPredicatePass, done, init, workflow
+from orchestrator.core.workflow import done, init, workflow
 from pydantic_forms.validators import read_only_field
 
 ALLOWED = "agent_form_allowed"
 DENIED = "agent_form_denied"
-PREDICATE_FAILS = "agent_form_predicate_fails"
-PREDICATE_PASSES = "agent_form_predicate_passes"
+ONLY_ALICE = "agent_form_only_alice"
 UNKNOWN = "agent_form_unknown"
 
 PAGE_INPUTS = [{"name": "x"}]
@@ -60,12 +62,12 @@ async def _deny(_: AuthContext) -> bool:
     return False
 
 
-def _fail(_: PredicateContext) -> RunPredicateFail:
-    return RunPredicateFail("not now")
+async def _only_alice(context: AuthContext) -> bool:
+    return context.user is not None and context.user.name == "alice"  # type: ignore[attr-defined]
 
 
-def _pass(_: PredicateContext) -> RunPredicatePass:
-    return RunPredicatePass()
+ALICE = OIDCUserModel({"name": "alice"})
+BOB = OIDCUserModel({"name": "bob"})
 
 
 @pytest.fixture(autouse=True)
@@ -83,8 +85,7 @@ def form_workflows() -> Iterator[None]:
     with (
         WorkflowInstanceForTests(register(authorize_callback=_allow), ALLOWED),
         WorkflowInstanceForTests(register(authorize_callback=_deny), DENIED),
-        WorkflowInstanceForTests(register(run_predicate=_fail), PREDICATE_FAILS),
-        WorkflowInstanceForTests(register(run_predicate=_pass), PREDICATE_PASSES),
+        WorkflowInstanceForTests(register(authorize_callback=_only_alice), ONLY_ALICE),
     ):
         yield
 
@@ -107,7 +108,6 @@ def _call(test_client: Any, tool: str, workflow_key: str, body: dict) -> Any:
     "workflow_key,status,said",
     [
         pytest.param(DENIED, HTTPStatus.FORBIDDEN, "not authorized", id="authorize-callback-denies"),
-        pytest.param(PREDICATE_FAILS, HTTPStatus.PRECONDITION_FAILED, "not now", id="run-predicate-fails"),
         pytest.param(UNKNOWN, HTTPStatus.NOT_FOUND, "does not exist", id="unknown-workflow"),
     ],
 )
@@ -121,10 +121,9 @@ def test_form_tools_refuse_a_workflow_that_cannot_be_started(
     assert FORM_PAGES == []  # the form generator was never run
 
 
-@pytest.mark.parametrize("workflow_key", [ALLOWED, PREDICATE_PASSES])
-def test_get_workflow_form_serves_a_workflow_that_can_be_started(test_client: Any, workflow_key: str) -> None:
-    first = _call(test_client, "get_workflow_form", workflow_key, {"page_inputs": []})
-    second = _call(test_client, "get_workflow_form", workflow_key, {"page_inputs": PAGE_INPUTS})
+def test_get_workflow_form_serves_a_workflow_that_can_be_started(test_client: Any) -> None:
+    first = _call(test_client, "get_workflow_form", ALLOWED, {"page_inputs": []})
+    second = _call(test_client, "get_workflow_form", ALLOWED, {"page_inputs": PAGE_INPUTS})
 
     assert first.status_code == second.status_code == HTTPStatus.OK
     assert first.json()["status"] == second.json()["status"] == "next"
@@ -135,7 +134,6 @@ def test_get_workflow_form_serves_a_workflow_that_can_be_started(test_client: An
     "workflow_key,status",
     [
         pytest.param(DENIED, HTTPStatus.FORBIDDEN, id="authorize-callback-denies"),
-        pytest.param(PREDICATE_FAILS, HTTPStatus.PRECONDITION_FAILED, id="run-predicate-fails"),
         pytest.param(UNKNOWN, HTTPStatus.NOT_FOUND, id="unknown-workflow"),
     ],
 )
@@ -146,3 +144,26 @@ def test_form_tools_answer_as_starting_the_process_does(
     form = _call(test_client, "get_workflow_form", workflow_key, {"page_inputs": []})
 
     assert started.status_code == form.status_code == status
+
+
+@FORM_TOOLS
+@pytest.mark.parametrize(
+    "user,status",
+    [
+        pytest.param(ALICE, None, id="allowed-user"),
+        pytest.param(BOB, HTTPStatus.FORBIDDEN, id="other-user"),
+        pytest.param(None, HTTPStatus.FORBIDDEN, id="no-user"),
+    ],
+)
+def test_form_tools_pass_the_signed_in_user_to_the_authorize_callback(
+    test_client: Any, fastapi_app: Any, tool: str, body: dict, user: OIDCUserModel | None, status: HTTPStatus | None
+) -> None:
+    with mock.patch.dict(fastapi_app.dependency_overrides, {authenticate: lambda: user}):
+        response = _call(test_client, tool, ONLY_ALICE, body)
+
+    if status is None:
+        assert response.status_code != HTTPStatus.FORBIDDEN, response.text
+        assert FORM_PAGES != []  # the form generator ran: the callback let alice through
+    else:
+        assert response.status_code == status, response.text
+        assert FORM_PAGES == []

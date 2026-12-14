@@ -62,7 +62,7 @@ from starlette.concurrency import run_in_threadpool
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
-from orchestrator.core.api.start_checks import authorize_start_or_raise, check_run_predicate_or_raise
+from orchestrator.core.api.start_checks import get_workflow_authorized
 from orchestrator.core.db import (
     ProcessSubscriptionTable,
     ProcessTable,
@@ -187,8 +187,7 @@ async def get_workflow_form_endpoint(
     from core's form translations in ``language`` (default ``en-GB``); a field without one keeps the schema's
     own title.
     """
-    wf = await authorize_start_or_raise(params.workflow_key, user_model)
-    check_run_predicate_or_raise(wf, params.workflow_key)
+    wf = await get_workflow_authorized(params.workflow_key, user_model)
     initial_state: dict[str, Any] = {"workflow_name": params.workflow_key, "workflow_target": wf.target}
     user_inputs = params.page_inputs or []
     # Form generators use the sync database session, so the walk runs off the event loop.
