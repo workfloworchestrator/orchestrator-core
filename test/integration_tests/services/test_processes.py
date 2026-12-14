@@ -40,6 +40,7 @@ from orchestrator.core.services.processes import (
     _run_process_async,
     load_process,
     resume_process,
+    resume_snapshot,
     safe_logstep,
     start_process,
 )
@@ -959,6 +960,9 @@ def test_async_resume_processes(mock_resume_process, mock_get_process, caplog):
     processes[2].process_id, processes[2].last_status = 125, ProcessStatus.API_UNAVAILABLE
     processes[3].process_id, processes[3].last_status = 126, ProcessStatus.RESUMED
 
+    for process in processes:
+        process.steps = []
+
     # get_process() should be called 4 times
     mock_get_process.side_effect = processes
 
@@ -966,7 +970,8 @@ def test_async_resume_processes(mock_resume_process, mock_get_process, caplog):
     mock_resume_process.side_effect = [None, ValueError(RESUME_WORKFLOW_REMOVED_ERROR_MSG)]
 
     # Don't set app_settings.TESTING=False because we want to await the result
-    asyncio.run(_async_resume_processes(processes, "testusername"))
+    authorized = {process.process_id: resume_snapshot(process) for process in processes}
+    asyncio.run(_async_resume_processes(processes, "testusername", authorized))
 
     assert len(mock_get_process.mock_calls) == 4
     assert len(mock_resume_process.mock_calls) == 2
