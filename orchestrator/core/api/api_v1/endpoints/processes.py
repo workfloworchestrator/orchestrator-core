@@ -18,7 +18,7 @@ import struct
 import zlib
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import structlog
@@ -61,10 +61,10 @@ from orchestrator.core.services.processes import (
     _get_process,
     abort_process,
     authorize_start_workflow,
-    can_be_resumed,
     continue_awaiting_process,
     load_process,
     resume_process,
+    resume_snapshot,
     start_process,
     update_awaiting_process_progress,
 )
@@ -86,6 +86,8 @@ from pydantic_forms.types import JSON, State
 router = APIRouter()
 
 logger = structlog.get_logger(__name__)
+
+ResumeAction = Literal["resume_workflow", "retry_workflow"]
 
 
 def check_global_lock() -> None:
@@ -143,6 +145,69 @@ def get_auth_callbacks(steps: StepList, workflow: Workflow | None) -> tuple[Auth
         filter(None, (step.retry_auth_callback or step.resume_auth_callback for step in steps)), auth_retry
     )
     return auth_resume, auth_retry
+
+
+async def resume_denial(process: ProcessTable, user_model: OIDCUserModel | None) -> tuple[HTTPStatus, str] | None:
+    """Return why `user_model` may not resume or retry `process`, or None when it may.
+
+    Deny by default: every status is mapped explicitly to the workflow callbacks that guard it, and a status without
+    a mapping is refused.
+    - SUSPENDED uses the resume callback.
+    - FAILED, WAITING, API_UNAVAILABLE and INCONSISTENT_DATA use the retry callback.
+    - RESUMED needs both: an earlier resume or retry never finished, and resuming it again re-runs the step, which can
+      be either.
+    - AWAITING_CALLBACK is refused: it can only be completed through its callback route, or aborted.
+
+    Args:
+        process: The process that should be resumed or retried.
+        user_model: The user that requests it.
+
+    Returns:
+        None when allowed, otherwise the HTTP status and message to refuse the request with.
+
+    """
+    match process.last_status:
+        case ProcessStatus.SUSPENDED:
+            actions: tuple[ResumeAction, ...] = ("resume_workflow",)
+        case ProcessStatus.RESUMED:
+            actions = ("resume_workflow", "retry_workflow")
+        case (
+            ProcessStatus.FAILED
+            | ProcessStatus.WAITING
+            | ProcessStatus.API_UNAVAILABLE
+            | ProcessStatus.INCONSISTENT_DATA
+        ):
+            actions = ("retry_workflow",)
+        case ProcessStatus.AWAITING_CALLBACK:
+            return (
+                HTTPStatus.CONFLICT,
+                "A workflow awaiting a callback cannot be resumed, complete it through its callback route or abort it",
+            )
+        case _:
+            return HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible"
+
+    pstat = load_process(process)
+    steps = get_steps_to_evaluate_for_rbac(pstat)
+    auth_resume, auth_retry = get_auth_callbacks(steps, pstat.workflow)
+    authorizers = {"resume_workflow": auth_resume, "retry_workflow": auth_retry}
+
+    async def allowed(action: ResumeAction) -> bool:
+        authorizer = authorizers[action]
+        context = AuthContext(user=user_model, workflow=pstat.workflow, step=steps[-1], action=action)
+        return authorizer is None or await authorizer(context)
+
+    if denied := [action for action in actions if not await allowed(action)]:
+        return HTTPStatus.FORBIDDEN, f"User is not authorized to {first(denied).removesuffix('_workflow')} step"
+    return None
+
+
+async def _may_resume(process: ProcessTable, user_model: OIDCUserModel | None) -> bool:
+    """Return whether `user_model` may resume `process`; a process that cannot be evaluated is not resumed."""
+    try:
+        return await resume_denial(process, user_model) is None
+    except Exception:
+        logger.exception("Cannot determine whether the process may be resumed", process_id=process.process_id)
+        return False
 
 
 def resolve_user_name(
@@ -250,30 +315,8 @@ async def resume_process_endpoint(
     """
     process = await asyncio.to_thread(_get_process, process_id)
 
-    pstat = load_process(process)
-    steps = get_steps_to_evaluate_for_rbac(pstat)
-    auth_resume, auth_retry = get_auth_callbacks(steps, pstat.workflow)
-    if process.last_status == ProcessStatus.SUSPENDED:
-        context = AuthContext(
-            user=user_model,
-            workflow=pstat.workflow,
-            step=steps[-1],
-            action="resume_workflow",
-        )
-        if auth_resume is not None and not (await auth_resume(context)):
-            raise_status(HTTPStatus.FORBIDDEN, "User is not authorized to resume step")
-    elif process.last_status in (ProcessStatus.FAILED, ProcessStatus.WAITING):
-        context = AuthContext(
-            user=user_model,
-            workflow=pstat.workflow,
-            step=steps[-1],
-            action="retry_workflow",
-        )
-        if auth_retry is not None and not (await auth_retry(context)):
-            raise_status(HTTPStatus.FORBIDDEN, "User is not authorized to retry step")
-
-    if not can_be_resumed(process.last_status):
-        raise_status(HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible")
+    if denial := await resume_denial(process, user_model):
+        raise_status(*denial)
 
     await broadcast_invalidate_status_counts_async()
     broadcast_func = api_broadcast_process_data(request)
@@ -334,10 +377,15 @@ def update_progress_on_awaiting_process_endpoint(
 @router.put(
     "/resume-all", response_model=ProcessResumeAllSchema, dependencies=[Depends(check_global_lock, use_cache=False)]
 )
-async def resume_all_processes_endpoint(request: Request, user: str = Depends(user_name)) -> dict[str, int]:
+async def resume_all_processes_endpoint(
+    request: Request,
+    user: str = Depends(user_name),
+    user_model: OIDCUserModel | None = Depends(authenticate),
+) -> dict[str, int]:
     """Retry all task processes in status Failed, Waiting, API Unavailable or Inconsistent Data.
 
-    The retry is started in the background, returning status 200 and number of processes in message.
+    Processes the user is not authorized to retry (`retry_auth_callback` of the workflow) are skipped and reported
+    as `skipped`. The retry is started in the background, returning status 200 and number of processes in message.
     When it is already running, refuse and return status 409 instead.
     """
 
@@ -356,15 +404,21 @@ async def resume_all_processes_endpoint(request: Request, user: str = Depends(us
         )
         .filter(ProcessTable.is_task.is_(True))
     )
-    processes_to_resume = db.session.scalars(stmt).all()
+    candidates = db.session.scalars(stmt).all()
+    authorized = {process.process_id: resume_snapshot(process) for process in candidates}
+    verdicts = [(process, await _may_resume(process, user_model)) for process in candidates]
+    processes_to_resume = [process for process, may_resume in verdicts if may_resume]
+    skipped = [process.process_id for process, may_resume in verdicts if not may_resume]
 
     broadcast_func = api_broadcast_process_data(request)
-    if not await _async_resume_processes(processes_to_resume, user, broadcast_func=broadcast_func):
+    if not await _async_resume_processes(processes_to_resume, user, authorized, broadcast_func=broadcast_func):
         raise_status(HTTPStatus.CONFLICT, "Another request to resume all processes is in progress")
 
-    logger.info("Resuming all processes", count=len(processes_to_resume))
+    logger.info("Resuming all processes", count=len(processes_to_resume), skipped=len(skipped))
+    if skipped:
+        logger.warning("Skipped processes the user is not authorized to resume", user=user, process_ids=skipped)
 
-    return {"count": len(processes_to_resume)}
+    return {"count": len(processes_to_resume), "skipped": len(skipped)}
 
 
 @router.put(
