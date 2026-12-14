@@ -77,7 +77,7 @@ class ProcessType:
     current_state: JSON | None
     note: str | None
 
-    @strawberry.field(description="Get traceback")  # type: ignore
+    @authenticated_field(description="Get traceback")  # type: ignore
     def traceback(self) -> str | None:
         model = get_original_model(self, ProcessTable)
         return model.traceback
@@ -96,7 +96,7 @@ class ProcessType:
             shortcode=app_settings.DEFAULT_CUSTOMER_SHORTCODE,
         )
 
-    @strawberry.field(description="Returns user permissions for operations on this process")  # type: ignore
+    @authenticated_field(description="Returns user permissions for operations on this process")  # type: ignore
     async def user_permissions(self, info: OrchestratorInfo) -> FormUserPermissionsType:
         oidc_user = await info.context.get_current_user
 

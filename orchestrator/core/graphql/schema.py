@@ -10,7 +10,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Callable, Iterable
+import inspect
+from collections.abc import Awaitable, Callable, Iterable
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Coroutine, Protocol
@@ -18,7 +19,7 @@ from typing import Any, Coroutine, Protocol
 import strawberry
 import structlog
 from fastapi.routing import APIRouter
-from graphql import GraphQLError
+from graphql import GraphQLError, default_field_resolver
 from strawberry.extensions import SchemaExtension
 from strawberry.fastapi import GraphQLRouter
 from strawberry.schema.config import StrawberryConfig
@@ -29,7 +30,7 @@ from strawberry.utils.logging import StrawberryLogger
 from nwastdlib.graphql.extensions.deprecation_checker_extension import make_deprecation_checker_extension
 from nwastdlib.graphql.extensions.error_handler_extension import ErrorHandlerExtension, ErrorType
 from oauth2_lib.fastapi import AuthManager
-from oauth2_lib.strawberry import authenticated_field
+from oauth2_lib.strawberry import IsAuthenticatedForQuery, IsAuthorizedForQuery, authenticated_field
 from orchestrator.core.domain.base import SubscriptionModel
 from orchestrator.core.graphql.autoregistration import create_subscription_strawberry_type, register_domain_models
 from orchestrator.core.graphql.extensions.db_session import DbSessionExtension
@@ -174,7 +175,50 @@ def _is_not_found(error: BaseException | None) -> bool:
     return getattr(response, "status_code", None) == HTTPStatus.NOT_FOUND
 
 
+FEDERATION_ROOT_FIELDS = ("_entities", "_service")
+"""Root fields that strawberry's federation schema adds to `Query` itself, outside of any permission class."""
+
+
+def _require_permissions(resolve: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
+    """Wrap a graphql-core field resolver so it only runs for a user that is authenticated and authorized.
+
+    Runs the same checks, in the same order, as oauth2-lib's `authenticated_field` (`IsAuthenticatedForQuery`, then
+    `IsAuthorizedForQuery`) and raises the error of the first one that fails, so a missing or invalid token yields a
+    `not_authenticated` error and a policy denial a `not_authorized` error. Both checks are no-ops when their oauth2-lib
+    setting (`OAUTH2_ACTIVE`, `OAUTH2_AUTHORIZATION_ACTIVE`) is off.
+
+    Args:
+        resolve: The graphql-core resolver of the field, called as `resolve(root, info, **arguments)`.
+
+    Returns:
+        An async resolver that raises the oauth2-lib permission error before `resolve` is called.
+    """
+
+    async def resolver(root: Any, info: Any, **arguments: Any) -> Any:
+        for permission in (IsAuthenticatedForQuery(), IsAuthorizedForQuery()):
+            if not await permission.has_permission(root, info):
+                permission.on_unauthorized()
+        result = resolve(root, info, **arguments)
+        return await result if inspect.isawaitable(result) else result
+
+    return resolver
+
+
 class OrchestratorSchema(strawberry.federation.Schema):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Create the federation schema and protect its `_entities` and `_service` root fields.
+
+        Strawberry adds these fields to `Query` without permission classes. `_entities` builds an entity from the
+        client supplied representation and resolves its fields, bypassing the protected `subscription(s)` root
+        fields, and `_service` returns the SDL of the schema. Both now require an authenticated and authorized user,
+        so with `OAUTH2_AUTHORIZATION_ACTIVE` the authorization policy must allow the paths `/_entities/` and
+        `/_service/` (prefixed with `SERVICE_NAME` when that is set).
+        """
+        super().__init__(*args, **kwargs)
+        query_fields = self._schema.query_type.fields if self._schema.query_type else {}
+        for field in (query_fields[name] for name in FEDERATION_ROOT_FIELDS if name in query_fields):
+            field.resolve = _require_permissions(field.resolve or default_field_resolver)
+
     def process_errors(
         self,
         errors: list[GraphQLError],
