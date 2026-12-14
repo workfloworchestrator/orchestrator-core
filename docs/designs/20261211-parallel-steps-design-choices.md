@@ -10,15 +10,16 @@ reviewed: false
 Branch `parallel-step-design` (PR [#1444](https://github.com/workfloworchestrator/orchestrator-core/pull/1444)), at
 `8aee5297`. Target: merge and release 5.8.0a1.
 
-This document collects the decisions the team needs to make before the implementation plan can be written. It
-combines:
+This document collects the decisions that were needed before the implementation plan could be written. They were
+made on 14 December 2026; see [Decisions](#decisions). The topics below keep the options that were considered, with a
+**Decided** line per topic. It combines:
 
 - the review comments on PR #1444 (the review pass on `128fc5ee`, and the Greptile security findings);
 - [Review of the parallel steps branch](20261208-parallel-steps-review.md), which merges the review document and its
   triage. Its finding IDs (B1, P1, …) are used below.
 
-Each topic lists the options and what each one implies. Where I have a preference it is marked **Suggested**, but the
-choice is the team's.
+Each topic lists the options and what each one implies. **Suggested** marks the preference before the decision;
+**Decided** marks the choice.
 
 ## Terminology: which table holds what
 <!-- diataxis: reference -->
@@ -39,10 +40,10 @@ So "a branch step writes a row" means: each step that runs inside a branch inser
 `process_steps` plus one relation row in `process_step_relations`** that points from the fork row to it. A branch of
 three steps therefore leaves three branch step rows and three relation rows behind. None of them is in the main log.
 
-## Already decided
+## Decisions
 <!-- diataxis: reference -->
 
-**In this PR:**
+**Requirements set before the topics were discussed:**
 
 1. Use `seed_state` on `process_step_relations`, unless it is hard to give it a clear meaning (topic 3).
 2. A process must not be resumed while its branches are still running (topic 1).
@@ -51,13 +52,39 @@ three steps therefore leaves three branch step rows and three relation rows behi
 4. Pausing and unpausing the engine while parallel workflows run must work (topic 4).
 5. Branch tasks must not use `acks_late` (topic 5).
 
-**In a follow-up issue:**
+**Decided per topic (14 December 2026):**
 
-- No support for `inputstep`, `retrystep` and `callback_step` in branches, nor for the step and process statuses they
-  produce (Suspend, Waiting, AwaitingCallback).
-- Nested parallel steps.
-- "Max recursion", read here as limits on nesting depth and fan-out. Please confirm that reading; see
-  [Postponed](#postponed-to-follow-up-issues).
+| Topic | Decision |
+|---|---|
+| 1a. Process status while branches run | **B:** a new process status `awaiting_branches`. No resume path accepts it. |
+| 1b. Ordering between the parent and the join | **ii:** the parent and the join both check under the fork row lock. Whichever comes last continues the workflow. |
+| 1c. A branch that is "running" but not actually running | **Abort only** for 5.8.0a1, documented as a known limitation. Operator recovery comes later, through `orchestrator-shell` (see the direction below). |
+| 2. Branch bookkeeping | **2A:** `[Branch i] Start` and `[Branch i] Done` marker rows, shown as normal rows in `child_steps`. The join counts finished branches under the fork row lock and writes `branches_completed`, which is kept. 2C is recorded as the follow-up for stronger guarantees. |
+| 3. `seed_state` | The complete input of a branch for both `parallel()` and `map_parallel()`, stored on the relation row of the Start row. Branch tasks carry only ids. A retry builds the seed fresh from the state of that attempt. |
+| 4a. What a pause means for running branches | **B with 2A marker rows:** a branch stops at its next step and writes a `[Branch i] Paused` row; unpause writes `[Branch i] Resumed` rows under the fork row lock and sends those branches again. |
+| 4a, sub-choice | **Fix step groups on the main path too:** a pause inside a step group stops it at its next sub-step, and unpause continues from there. |
+| 5. `acks_late` | **C: documentation only.** |
+| 6. Small items | **All five** in this PR. |
+
+**Also decided, from the postponed list:**
+
+- **Nested parallel steps are rejected at definition time.** `make_workflow` raises `ValueError` for a parallel step
+  inside a branch or a step group, and `steplens`/`focussteps` raise for a parallel step. A parallel step wrapped
+  directly by `conditional` stays allowed. Supporting nesting is a follow-up.
+- **`inputstep`, `retrystep` and `callback_step` are rejected anywhere inside a branch**, for both `parallel()` and
+  `map_parallel()`, through the step tree walk. Removing the handling of their states is the follow-up.
+- **"Max recursion"** stays in the postponed list as it is.
+
+**Direction for stuck work:**
+
+- [#1014](https://github.com/workfloworchestrator/orchestrator-core/issues/1014) ("Implement state machine and add
+  PAUSED state") will make an engine pause move running workflows into a new `PAUSED` status, and unpause restart only
+  `PAUSED` workflows. `RUNNING` then means that a worker holds the workflow.
+- A workflow stuck in `RUNNING` because its worker died is recovered by an operator, through a new action in
+  [orchestrator-shell](https://github.com/workfloworchestrator/orchestrator-shell). The operator checks that the
+  worker is really gone and consciously overrides the status. There is no automatic expiry.
+- Parallel branches follow the same rules. 2A can't mark a branch as held by a worker, so recovering a single branch
+  needs 2C; see [Follow-up: branch table](#follow-up-branch-table-2c).
 
 ## Current behaviour, for reference
 <!-- diataxis: explanation -->
@@ -117,6 +144,10 @@ These paths can resume a process today. All of them look at `processes.last_stat
 **Suggested:** A or C. A is the most truthful status; C has the smallest change to stable code. B gives the clearest
 semantics but adds to the stable API for an alpha feature.
 
+**Decided:** B, with the status `awaiting_branches`. The name mirrors `awaiting_callback` and doesn't say "parallel",
+so loop steps (#1947) can reuse it. Option A was ruled out by the direction for stuck work: `running` means that a
+worker holds the process, and none does while it waits on branches.
+
 All options also fix "sending the tasks fails, retry skips the group": the fork row must be inserted with a `status`
 that `_recoverwf` does not count as done (`waiting`, or whatever 1a uses) instead of `success`. That also fixes the zero
 duration the API shows for a group that is still running (`started_at` and `completed_at` of the fork row are now both
@@ -136,20 +167,50 @@ Three ways to make this safe:
 
 **Suggested:** i if we accept a small engine change; ii otherwise.
 
-### 1c. Escape hatch for a fork that never finishes
+**Decided:** ii. Sending the branch tasks stays in `beta/parallel`.
+
+### 1c. Recovering a branch that is "running" but not actually running
 <!-- diataxis: explanation -->
 
-With the guard, a fork whose worker crashed can no longer be retried. Today the hourly resume "recovers" it by running
-every branch again, which is wrong, but it does move.
+**The problem.** Topic 1 stops a resume from restarting branches that are still running. But nothing in the database
+can tell a branch that is *slow* from a branch that is *lost*:
+
+- **Slow:** a branch is in a step that takes an hour, for example while it waits on an external API. Its worker is
+  alive and will report.
+- **Lost:** its task will never report, because:
+  - the worker died during the branch (OOM, a deploy, a node failure). With `acks_late` off (topic 5), the task was
+    acknowledged before it ran, so the broker does not deliver it again;
+  - the task failed before it ran any step, for example because the workflow or group was not found on that worker
+    (review F1, F2);
+  - sending stopped partway: three of ten branch tasks were sent, then the broker went down.
+
+In both cases the fork row is unresolved and no new branch step row has been written for a while.
+
+**Example.** A `map_parallel` over 10 ports. The worker that runs port 7 is OOM-killed in that branch's second step.
+The other nine branches finish, and the fork shows 9 of 10, so the join never runs. With the guard, a retry is refused
+and the hourly resume skips the process. Both are what the guard is for. The only way out is to abort, which ends the
+process, so a new process provisions all ten ports again.
+
+Today, without the guard, the hourly `task_resume_workflows` "recovers" such a process: it runs the parallel step again
+in a new fork row and sends *every* branch again, because only failed forks are inherited from. That is wrong, but the
+process does move.
+
+**This is the same problem as a normal workflow stuck in `RUNNING`.** Today an engine pause and unpause resumes every
+`RUNNING` process, whether a worker still holds it or not. #1014 makes this explicit, and an operator recovers stuck
+work by hand (see the direction for stuck work in [Decisions](#decisions)).
 
 | Option | Implications |
 |---|---|
-| **Abort only** (until #1780) | Simple. An operator must abort and restart the whole workflow. |
-| **Retry allowed after inactivity** | The guard lets a resume through when no branch step row was written for the fork for N minutes (a setting). A slow branch may then run twice. |
-| **Force flag on the resume endpoint** | An explicit operator action, with an API change. |
+| **Abort only** (until operator recovery exists) | Simple. An operator must abort and restart the whole workflow. |
+| **Retry allowed after inactivity** | The guard lets a resume through when no branch step row was written for the fork for N minutes (a setting). A slow branch runs twice when N is shorter than its slowest step; no N fits every workflow. |
+| **Force flag on the resume endpoint** | An explicit operator action, with an API change. It can't act on a single branch. |
 
 **Suggested:** abort only for the alpha, and document it as a known limitation. Pair it with "abort stops queued
 branches" (topic 6).
+
+**Decided:** abort only, documented. Operator recovery comes later as an action in `orchestrator-shell`, which is a
+separate repository. Recovering a single branch (send it again, or fail it so that a normal retry inherits the others)
+needs the per-branch status of 2C.
 
 ---
 
@@ -165,7 +226,7 @@ explicit end marker per branch.
 
 | Option | What it means | Implications |
 |---|---|---|
-| **A. Start and Done step rows per branch** | When the tasks are sent, every branch gets a branch step row named `[Branch i] Start` (status `success`) with a relation row (`order_id` 0) that holds the branch's `seed_state`. When the branch ends successfully, it writes a branch step row `[Branch i] Done` (status `complete`) plus its relation row, like `Start` and `Done` in the main log. A failing branch ends on its failed branch step row. A branch is finished when its latest relation row (highest `order_id`) points to a step row with status `complete` or `failed`. | It follows the existing log model and needs no schema change. It also fixes "a branch whose last step was skipped runs again on retry", because the Done row is what counts. **But** two extra branch step rows per branch appear in `child_steps` in the API and UI, and the UI must hide them or show them as markers. To stop two deliveries running one branch at the same time, add a unique constraint on `process_step_relations (parent_step_id, branch_index, order_id)`, so that the second delivery fails when it inserts its first relation row. |
+| **A. Start and Done step rows per branch** | When the tasks are sent, every branch gets a branch step row named `[Branch i] Start` (status `success`) with a relation row (`order_id` 0) that holds the branch's `seed_state`. When the branch ends successfully, it writes a branch step row `[Branch i] Done` (status `complete`) plus its relation row, like `Start` and `Done` in the main log. A failing branch ends on its failed branch step row. A branch is finished when its latest relation row (highest `order_id`) points to a step row with status `complete` or `failed`. | It follows the existing log model and needs no schema change. It also fixes "a branch whose last step was skipped runs again on retry", because the Done row is what counts. **But** two extra branch step rows per branch appear in `child_steps` in the API and UI, and the UI must hide them or show them as markers. A unique constraint on `process_step_relations (parent_step_id, branch_index, order_id)` only *detects* two workers on one branch, after both have run a step: a branch step row is written after its step has run. Nothing records that a worker holds a branch. |
 | **B. Infer from the number of branch step rows** | A branch is finished when its latest branch step row failed, or when its number of relation rows equals the length of the branch's step list. | No extra rows. **But** it is fragile: step groups and `conditional` change how many step rows a step writes, and a redelivered branch that runs again adds rows. |
 | **C. One row per branch in a new table** (for example `process_step_branches` with `fork_step_id, branch_index, status, seed_state, started_at, completed_at`) | Status `pending` is set for every branch when the tasks are sent. A task claims its branch by changing `pending` to `running` in a single `UPDATE … RETURNING`; a redelivery that loses the claim exits. The branch ends as `success` or `failed`. Branch step rows and relation rows are still written as today. | It is the cleanest model: an idempotent claim, `seed_state` on the branch it belongs to, and a natural basis for pause and crash recovery later (topic 4B, #1780). **But** it is a larger schema change (still possible, the migration is unreleased). It doesn't literally "derive from the branch step rows", and `process_step_relations.seed_state` becomes redundant. |
 
@@ -183,6 +244,26 @@ Independent of the option:
 **Suggested:** A for this PR, because it fits the requirement and the existing model. C is the better long-term base
 if branch-level pause or crash recovery is expected soon.
 
+**Decided:** A. The marker rows are normal branch step rows in `child_steps`, with no special importance. The
+`branches_completed` column is kept, and only the join writes it, under the fork row lock. C is recorded below as the
+follow-up for the guarantees that A can't give.
+
+### Follow-up: branch table (2C)
+<!-- diataxis: explanation -->
+
+What 2A leaves open, and what a branch table with a claim would add later:
+
+| Guarantee | 2A (this PR) | 2C (follow-up) |
+|---|---|---|
+| A redelivered task for a *finished* branch doesn't run or count again | Yes: the task checks whether its branch is finished, and the count is per branch. | Yes: the claim fails. |
+| Two workers never run one *unfinished* branch at the same time | No. Detected afterwards at best (unique constraint). It happens through Redis redelivery after `visibility_timeout`, or `acks_late` enabled by the application (topic 5 is documentation only). | Yes: only one `pending` → `running` claim can win. |
+| An operator can see which branches a worker holds, and recover one | No. A slow branch looks the same as a lost one. | Yes: branches with status `running`, with `started_at` and optionally the worker and task id. |
+| Pause per branch | Yes, through `Paused` and `Resumed` rows under the fork row lock. | Yes, through a `paused` status on the branch row. |
+
+Because database schema can't be beta, the branch table is stable from the moment it ships. Design it generically,
+so loop steps (#1947) can use it as well. Moving from 2A to 2C later is a migration of released data: the marker rows
+stay as history, and new forks use the table.
+
 ---
 
 ## Topic 3: Use `seed_state`
@@ -193,6 +274,31 @@ if branch-level pause or crash recovery is expected soon.
 it is NULL. Today `make_branch_dblogstep` writes it on the first relation row of each branch (`order_id` 0), and
 `create_fork_step` copies it when a retry inherits a branch, but no code reads it. The docstring says it was meant "so
 the join can strip seed keys from branch results".
+
+**Decided:** `seed_state` holds the *complete* input of a branch, for both functions:
+
+- `parallel()`: the process state when the parallel step starts;
+- `map_parallel()`: that state merged with the item.
+
+It lives on the relation row of the `[Branch i] Start` row, which is written before the branch task is sent. A branch
+task carries only the fork step id and the branch index. A retry creates a new fork row and builds the seeds fresh from
+the state of that attempt, like a normal step that is retried; inherited branches keep their own rows.
+
+What that implies:
+
+- **Storage.** The state is stored once per branch, plus once on the fork row. For example, 1,000 items with a 100 KB
+  state is about 100 MB per fork. This is the accepted cost of a robust, secure and predictable approach; a more
+  efficient storage can come later.
+- **Predictable.** Each branch's first step gets its input back from the database as JSON, like steps in the main flow.
+  That fixes the "live objects" part of
+  [r4853580716](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580716) for the
+  first step of a branch. The input of every branch stays visible afterwards.
+- **Secure.** The state is no longer in Redis messages. In the database it is no more exposed than today, since step
+  rows already hold the state. The callback-token redaction (topic 6) covers the Start row like any other row.
+- **Not solved by this:** item keys can still overwrite engine keys such as `process_id` in `map_parallel()`. That
+  stays postponed.
+
+The rest of this topic is the analysis from before the decision.
 
 **Uses that make sense of it:**
 
@@ -245,6 +351,33 @@ Fixing it changes what users of `main` see during a pause, for the better.
 **Suggested:** A for the alpha, documented as "a pause takes effect between top-level steps"; B as a follow-up together
 with #1780. C only if large `map_parallel` runs make A unacceptable.
 
+**Decided:** B, with 2A marker rows, and the step group fix on the main path (the sub-choice above).
+
+### 4b. How option B works with 2A marker rows
+<!-- diataxis: explanation -->
+
+1. **Pausing.** A branch checks the lock between its steps. When it is set, the branch writes a branch step row
+   `[Branch i] Paused` (status `suspend`, holding the branch's current state) with its relation row, and the task
+   exits. Branches can't contain inputsteps, so `suspend` has no other meaning there.
+2. **The join.** A paused branch is not finished, so the fork stays in flight and the process stays
+   `awaiting_branches`.
+3. **Unpausing.** Unpause finds processes with status `awaiting_branches`. Under the fork row lock, it writes a
+   `[Branch i] Resumed` row for each branch whose latest row is `Paused`, commits, and then sends those branches again.
+   A second unpause sees `Resumed` as the latest row and sends nothing.
+4. **Continuing.** The resent task continues after the last real step of the branch, from the state on the `Paused`
+   row, the same way `_recoverwf` continues the main log.
+
+**Why it's safe:** unpause only acts on branches whose latest row is `Paused`. A branch in the middle of a long step has
+no `Paused` row, so unpause leaves it alone and it can't run twice because of a pause. Recording the pause and deciding
+to resend can't interleave, because both happen under the fork row lock.
+
+**What it doesn't cover:** a worker that dies while it holds a branch (topic 1c), and Redis redelivering a branch task
+(topic 5). Both need the claim of 2C.
+
+**Step groups.** On the main path, and in a branch, a pause inside a step group stops the group at its next sub-step;
+unpause continues it from there, using the group's existing `__sub_step` resume. A top-level step that is paused
+leaves the process `running`, as today. Making that a real `PAUSED` status is #1014's job.
+
 ---
 
 ## Topic 5: No `acks_late` for branch tasks
@@ -265,6 +398,10 @@ delivery**; topic 2 still has to make delivery idempotent.
 **Suggested:** A, plus a note in the docs about `visibility_timeout` and `worker_prefetch_multiplier=1` for long
 queues.
 
+**Decided:** C, documentation only. The documentation says plainly that `acks_late` must not be enabled for the branch
+tasks: with 2A, a redelivered task for an unfinished branch runs it a second time, and that is only detected
+afterwards. It also covers `visibility_timeout` and `worker_prefetch_multiplier=1`.
+
 ---
 
 ## Topic 6: Small items, now or later
@@ -282,6 +419,8 @@ Each item is small. The question is only whether it goes into this PR.
 
 **Suggested:** all five now; together they are less than a day of work.
 
+**Decided:** all five in this PR.
+
 ---
 
 ## How the topics depend on each other
@@ -291,8 +430,8 @@ Each item is small. The question is only whether it goes into this PR.
   or C it does so by itself.
 - **2 and 3.** Topic 2 decides where `seed_state` can live: A gives the relation row of the `Start` branch step row, B
   leaves it write-only, C moves it to the new branch table.
-- **2 and 4B.** Branch-level pause needs a claim per branch and resumable branches. Topic 2C provides the claim; 2A
-  provides it through a unique constraint.
+- **2 and 4B.** Branch-level pause needs a "paused" marker per branch and a way to resend each paused branch once. With
+  2A that is the `Paused` and `Resumed` rows under the fork row lock (4b); with 2C, a status on the branch row.
 - **5 and 2.** Turning off `acks_late` lowers the chance of a second delivery, but doesn't remove it. Topic 2 must be
   idempotent either way.
 - **1c and 6.** If retry is blocked while branches run, "abort stops queued branches" becomes the only clean way out.
@@ -308,19 +447,21 @@ Grouped by issue. The sources are comments on PR #1444 (link fragments `#discuss
 ### Unsupported step types and their states (new issue)
 <!-- diataxis: reference -->
 
-- Branch validation only checks top-level steps; `map_parallel` validates nothing. A `step_group` with
-  `extract_form=False` around an inputstep, or a `callback_step` inside a step group, gets through
-  ([r4853580761](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580761); review
-  F4).
-- A retry after a `Waiting` outcome runs the successful branches again, because `create_fork_step` only inherits
-  relation rows from fork rows with `status = 'failed'`
+This PR already rejects `inputstep`, `retrystep` and `callback_step` anywhere inside a branch (see
+[Decisions](#decisions)). That fixes review F4 and makes P7 unreachable. What remains for the follow-up:
+
+- Remove the handling of the states these steps produce: `worst_status` and its status priority still handle Waiting,
+  Suspend and AwaitingCallback
+  ([r4843035600](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4843035600)).
+- If support is wanted later: a retry after a `Waiting` outcome runs the successful branches again, because
+  `create_fork_step` only inherits relation rows from fork rows with `status = 'failed'`
   ([r4853580705](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580705); review
   P7).
-- `worst_status` and its status priority still handle Suspend and AwaitingCallback
-  ([r4843035600](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4843035600)).
 
 ### Nested parallel steps and wrappers (new issue, or extend #1780)
 <!-- diataxis: reference -->
+
+This PR rejects these constructs at definition time (see [Decisions](#decisions)). Supporting them needs:
 
 - A fork row created inside a branch, a `step_group` or a `focussteps`/`steplens` lens is an extra main-log step row,
   so `_recoverwf` counts one step too many and a retry skips the next step
@@ -330,10 +471,11 @@ Grouped by issue. The sources are comments on PR #1444 (link fragments `#discuss
   ([r4853580815](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580815)).
 - A nested parallel step on the worker resumes the whole process instead of the outer branch (#1780).
 - A nested group in a `map_parallel` template can inherit another item's branches on retry (#1780).
-- A `step_group` inside a branch logs through `step_log_fn_var`, which a branch task does not set. On a fresh worker
-  that is a `LookupError`, so the branch always fails; on a reused worker it writes step rows for another process
-  ([r4853580761](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580761)). Worth
-  looking at early, because it affects step groups in branches without any nesting of parallel steps.
+
+Step groups inside a branch stay allowed. They log through `step_log_fn_var`, which a branch task does not set: on a
+fresh worker that is a `LookupError`, and on a reused worker the group writes step rows for another process
+([r4853580761](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853580761)). Pausing
+inside a step group in a branch (topic 4b) depends on step groups working there, so this is fixed in this PR.
 
 ### Limits: "max recursion" (new issue)
 <!-- diataxis: reference -->
@@ -349,10 +491,11 @@ Grouped by issue. The sources are comments on PR #1444 (link fragments `#discuss
 <!-- diataxis: reference -->
 
 - A worker crashes before the join, or a branch task fails before its `try` (workflow or group not found, branch index
-  out of range). The fork row stays `waiting` forever, with no detection or logging
+  out of range). The fork stays in flight and the process stays `awaiting_branches` forever, with no detection or
+  logging
   ([r4853582192](https://github.com/workfloworchestrator/orchestrator-core/pull/1444#discussion_r4853582192); review
   F1, F2).
-- Branch-level pause (topic 4B), if not chosen now.
+- Recovering a single branch whose worker died: needs 2C and the `orchestrator-shell` action (topic 1c).
 - A rolling deploy: branch tasks go to the existing `new_tasks`/`new_workflows` queues, so a worker that is not upgraded
   yet discards them as unregistered (review body, not reproduced).
 - Downgrading the migration drops `process_step_relations` and the `branch_*` columns, so fork rows and branch step rows
@@ -417,5 +560,5 @@ Grouped by issue. The sources are comments on PR #1444 (link fragments `#discuss
 ## Next step
 <!-- diataxis: how-to -->
 
-Once the team has chosen per topic, the choices go into an implementation plan for this PR. The postponed groups above
-become the follow-up issues (or additions to #1780).
+The decisions go into an implementation plan for this PR. The postponed groups above become the follow-up issues (or
+additions to #1780), together with the branch table (2C).
