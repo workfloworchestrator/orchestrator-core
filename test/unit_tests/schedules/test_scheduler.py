@@ -76,7 +76,7 @@ def known_workflow() -> Iterator[None]:
     with (
         mock.patch(
             "orchestrator.core.schedules.service.get_workflow_by_workflow_id",
-            return_value=SimpleNamespace(description="Validate products"),
+            return_value=SimpleNamespace(name="task_validate_products", description="Validate products"),
         ),
         mock.patch("orchestrator.core.schedules.service._add_linker_entry"),
     ):
@@ -150,6 +150,7 @@ def test_delete_scheduled_task_broadcasts_the_schedule():
     scheduler_connection = mock.Mock()
 
     with (
+        mock.patch("orchestrator.core.schedules.service._linker_entry_exists", return_value=True),
         mock.patch("orchestrator.core.schedules.service._delete_linker_entry"),
         mock.patch("orchestrator.core.schedules.service.broadcast_relay") as relay,
     ):
@@ -187,7 +188,10 @@ def _update_schedule(scheduler_connection: mock.Mock) -> str:
 
 def _delete_schedule(scheduler_connection: mock.Mock) -> str:
     schedule_id = uuid4()
-    with mock.patch("orchestrator.core.schedules.service._delete_linker_entry"):
+    with (
+        mock.patch("orchestrator.core.schedules.service._linker_entry_exists", return_value=True),
+        mock.patch("orchestrator.core.schedules.service._delete_linker_entry"),
+    ):
         _delete_scheduled_task(APSchedulerJobDelete(workflow_id=uuid4(), schedule_id=schedule_id), scheduler_connection)
     return str(schedule_id)
 
