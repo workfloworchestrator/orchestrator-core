@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from inspect import isgeneratorfunction
 from typing import Annotated, Self, cast
 from uuid import UUID
@@ -85,6 +85,67 @@ def _same_value(left: object, right: object) -> bool:
     return canonical(left) == canonical(right)
 
 
+def changed_validated_keys(state: State, user_input: State, validated_keys: tuple[str, ...]) -> list[str]:
+    """Find the `validated_keys` that `user_input` sets to another value than the one in `state`.
+
+    Args:
+        state: The state that holds the validated values.
+        user_input: The values returned by a form page.
+        validated_keys: The keys of `state` that `user_input` must not change.
+
+    Returns:
+        The keys that are in both `state` and `user_input` with a different value. Repeating a value, or setting a key
+        that `state` does not have, is not a change.
+    """
+    return [
+        key
+        for key in validated_keys
+        if key in state and key in user_input and not _same_value(user_input[key], state[key])
+    ]
+
+
+def form_state_locked_error(user_input: State, keys: Sequence[str]) -> FormValidationError:
+    """Convert the keys that a form page tried to change into a form validation error.
+
+    Args:
+        user_input: The values returned by the form page.
+        keys: The keys of `user_input` that are not allowed to change.
+
+    Returns:
+        A `FormValidationError` with an error per key, which the API answers with a 400.
+    """
+    error = ValidationError.from_exception_data(
+        _FormStateMerge.__name__,
+        [
+            InitErrorDetails(
+                type=PydanticCustomError(
+                    "form_state_locked", "{key} cannot be changed after the first page", {"key": key}
+                ),
+                loc=(),
+                input=user_input[key],
+            )
+            for key in keys
+        ],
+    )
+    return FormValidationError(_FormStateMerge.__name__, error, PydanticI18n(translations))
+
+
+def ensure_validated_keys_unchanged(state: State, user_input: State, validated_keys: tuple[str, ...]) -> None:
+    """Reject `user_input` when it changes one of the `validated_keys` of `state`.
+
+    Args:
+        state: The state that holds the validated values.
+        user_input: The values returned by a form page.
+        validated_keys: The keys of `state` that `user_input` must not change.
+
+    Raises:
+        FormValidationError: `user_input` changed one of the `validated_keys`.
+    """
+    if changed := changed_validated_keys(state, user_input, validated_keys):
+        logger.warning("Form page tried to change a value validated earlier", keys=changed)
+        raise form_state_locked_error(user_input, changed)
+
+
 def merge_form_state(begin_state: State, user_input: State, validated_keys: tuple[str, ...]) -> State:
     """Merge the input of the later pages of a workflow form into the state validated on the first page.
 
@@ -103,25 +164,7 @@ def merge_form_state(begin_state: State, user_input: State, validated_keys: tupl
     Raises:
         FormValidationError: A later page changed one of the `validated_keys`.
     """
-    changed = [
-        key for key in validated_keys if key in user_input and not _same_value(user_input[key], begin_state[key])
-    ]
-    if changed:
-        logger.warning("Form page tried to change a value validated on the first page", keys=changed)
-        error = ValidationError.from_exception_data(
-            _FormStateMerge.__name__,
-            [
-                InitErrorDetails(
-                    type=PydanticCustomError(
-                        "form_state_locked", "{key} cannot be changed after the first page", {"key": key}
-                    ),
-                    loc=(),
-                    input=user_input[key],
-                )
-                for key in changed
-            ],
-        )
-        raise FormValidationError(_FormStateMerge.__name__, error, PydanticI18n(translations)) from error
+    ensure_validated_keys_unchanged(begin_state, user_input, validated_keys)
     return {**begin_state, **user_input, **{key: begin_state[key] for key in validated_keys}}
 
 
