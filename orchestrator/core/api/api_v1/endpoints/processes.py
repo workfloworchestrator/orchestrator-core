@@ -40,7 +40,7 @@ from starlette.responses import Response
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
 from orchestrator.core.api.helpers import add_response_range
-from orchestrator.core.api.start_checks import authorize_start_or_raise
+from orchestrator.core.api.start_checks import get_workflow_authorized
 from orchestrator.core.db import ProcessSubscriptionTable, ProcessTable, SubscriptionTable, db, get_async_session
 from orchestrator.core.db.database import transactional
 from orchestrator.core.db.filters import Filter
@@ -347,7 +347,7 @@ async def new_process(
     """
     broadcast_func = api_broadcast_process_data(request)
 
-    await authorize_start_or_raise(workflow_key, user_model)
+    await get_workflow_authorized(workflow_key, user_model)
 
     try:
         process_id = await run_in_threadpool(

@@ -61,7 +61,7 @@ from starlette.concurrency import run_in_threadpool
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
-from orchestrator.core.api.start_checks import authorize_start_or_raise, check_run_predicate_or_raise
+from orchestrator.core.api.start_checks import get_workflow_authorized
 from orchestrator.core.db import (
     ProcessSubscriptionTable,
     ProcessTable,
@@ -204,8 +204,7 @@ async def get_workflow_form_endpoint(
     from core's form translations in ``language`` (default ``en-GB``); a field without one keeps the schema's
     own title.
     """
-    wf = await authorize_start_or_raise(params.workflow_key, user_model)
-    check_run_predicate_or_raise(wf, params.workflow_key)
+    wf = await get_workflow_authorized(params.workflow_key, user_model)
     user_inputs = params.page_inputs or []
     fetch = own_api(request)
 
@@ -279,8 +278,7 @@ async def get_workflow_form_options_endpoint(
     that fit the words in ``search``. Submit the ``value`` of an option; its ``label`` is what a person
     reads. Only a value among the field's options is accepted for it.
     """
-    wf = await authorize_start_or_raise(params.workflow_key, user_model)
-    check_run_predicate_or_raise(wf, params.workflow_key)
+    wf = await get_workflow_authorized(params.workflow_key, user_model)
     outcome = await walk(wf, params.workflow_key, params.page_inputs or [])
     if not isinstance(outcome, NextPage):
         raise_status(HTTPStatus.BAD_REQUEST, "page_inputs must be the accepted pages before the field's page")
