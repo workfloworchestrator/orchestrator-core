@@ -2658,7 +2658,7 @@ wheels = [
 
 [[package]]
 name = "orchestrator-core"
-version = "5.0.6"
+version = "5.0.7"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
