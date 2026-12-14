@@ -31,7 +31,6 @@ from __future__ import annotations
 import json
 from collections.abc import MutableMapping
 from http import HTTPStatus
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -61,12 +60,16 @@ from orchestrator.core.search.query.exceptions import InvalidLtreePatternError, 
 from orchestrator.core.search.query.queries import SelectQuery
 from orchestrator.core.search.query.results import SearchResponse
 from orchestrator.core.search.query.state import QueryState
+from orchestrator.core.targets import Target
+from orchestrator.core.workflow import RunPredicateFail, done, init, workflow
 from pydantic_forms.core import page_schema
 from pydantic_forms.exception_handlers.fastapi import form_error_handler
 from pydantic_forms.exceptions import FormException
 
 if TYPE_CHECKING:
     from fastmcp.tools.tool import Tool
+
+    from orchestrator.core.workflow import Workflow
 
 # All tool names must match the ``operation_id`` on each tagged route.
 EXPECTED_TOOL_NAMES = {
@@ -388,16 +391,26 @@ def _port_form(state):
     return state
 
 
-_PORT_WORKFLOW = SimpleNamespace(initial_input_form=_port_form, target="CREATE")
+def _form_workflow(form: Any, **callbacks: Any) -> Workflow:
+    """A real workflow around ``form``: the start checks of the form tools evaluate its callbacks."""
+
+    @workflow(target=Target.CREATE, initial_input_form=form, **callbacks)
+    def create_port():
+        return init >> done
+
+    return create_port
 
 
-async def _call_tool(app: FastAPI, tool: str, workflow: SimpleNamespace, arguments: dict) -> dict:
+_PORT_WORKFLOW = _form_workflow(_port_form)
+
+
+async def _call_tool(app: FastAPI, tool: str, workflow: Workflow, arguments: dict) -> dict:
     """Call a form tool for ``workflow`` through fastmcp; the structured result."""
     from fastmcp import Client
 
     from orchestrator.core.mcp.server import build_mcp
 
-    with patch.object(mcp_tools, "get_workflow", return_value=workflow):
+    with patch("orchestrator.core.services.processes.get_workflow", return_value=workflow):
         async with Client(build_mcp(app)) as client:
             result = await client.call_tool(tool, {"workflow_key": "create_port", **arguments})
     assert result.structured_content is not None
@@ -406,6 +419,32 @@ async def _call_tool(app: FastAPI, tool: str, workflow: SimpleNamespace, argumen
 
 async def _form_tool(app: FastAPI, arguments: dict) -> dict:
     return await _call_tool(app, "get_workflow_form", _PORT_WORKFLOW, arguments)
+
+
+async def _deny_start(_: Any) -> bool:
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["get_workflow_form", "get_workflow_form_options"])
+@pytest.mark.parametrize(
+    "callbacks,status,said",
+    [
+        pytest.param({"authorize_callback": _deny_start}, "403", "not authorized", id="authorize-callback-denies"),
+        pytest.param(
+            {"run_predicate": lambda _: RunPredicateFail("not now")}, "412", "not now", id="run-predicate-fails"
+        ),
+    ],
+)
+async def test_the_form_tools_tell_the_agent_why_a_workflow_cannot_be_started(
+    app_with_agent_routes: FastAPI, tool: str, callbacks: dict, status: str, said: str
+) -> None:
+    pytest.importorskip("fastmcp")
+    from fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError) as excinfo:
+        await _call_tool(app_with_agent_routes, tool, _form_workflow(_port_form, **callbacks), {"field": "speed"})
+    assert status in str(excinfo.value) and said in str(excinfo.value)
 
 
 @pytest.mark.asyncio
@@ -496,7 +535,7 @@ def _sourced_form(state):
     return state
 
 
-_SOURCED_WORKFLOW = SimpleNamespace(initial_input_form=_sourced_form, target="CREATE")
+_SOURCED_WORKFLOW = _form_workflow(_sourced_form)
 
 
 @pytest.fixture
