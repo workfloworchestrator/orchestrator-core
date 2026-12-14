@@ -320,7 +320,7 @@ def _run_bulk_item(run: Callable[[ProcessTable], Any], process: ProcessTable) ->
 async def _actionable_processes(
     data: ProcessBulkSchema, user_model: OIDCUserModel | None
 ) -> tuple[dict[UUID, ProcessTable], dict[UUID, ProcessResumeSnapshot]]:
-    """Return the requested processes in request order, with the state each had when the action was validated.
+    """Return the requested processes in request order, with pre-authorization snapshots for bulk resume.
 
     Raises 404 when a process is unknown and 409 when the action cannot be applied to one, before anything is changed.
     """
@@ -331,7 +331,11 @@ async def _actionable_processes(
         raise_status(HTTPStatus.NOT_FOUND, f"Processes not found: {', '.join(map(str, missing))}")
 
     processes = {process_id: found[process_id] for process_id in process_ids}
-    snapshots = await run_in_threadpool(lambda: {process_id: resume_snapshot(p) for process_id, p in processes.items()})
+    snapshots: dict[UUID, ProcessResumeSnapshot] = {}
+    if data.action == ProcessBulkAction.RESUME:
+        snapshots = await run_in_threadpool(
+            lambda: {process_id: resume_snapshot(process) for process_id, process in processes.items()}
+        )
     errors = [
         f"{process_id}: {error}"
         for process_id, process in processes.items()

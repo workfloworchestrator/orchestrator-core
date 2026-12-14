@@ -10,6 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import re
 import uuid
 from http import HTTPStatus
 from queue import Queue
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 from inline_snapshot import snapshot
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.api_v1.endpoints.processes import get_auth_callbacks
@@ -1571,6 +1572,35 @@ def test_bulk_delete(test_client, mocked_processes_resumeall):
     assert HTTPStatus.OK == response.status_code
     assert response.json()["count"] == 2
     assert [_process_column(pid, ProcessTable.process_id) for pid in process_ids] == [None, None]
+
+
+@pytest.mark.parametrize("action", ["note", "delete"])
+def test_bulk_action_does_not_read_step_history(test_client, mocked_processes_resumeall, action):
+    process_ids = [str(pid) for pid in mocked_processes_resumeall[:3]]
+    payload = {"action": action, "process_ids": process_ids}
+    if action == "note":
+        payload["note"] = "Bulk note"
+
+    step_selects = []
+
+    def record_step_selects(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and re.search(
+            r"\b(?:FROM|JOIN)\s+process_steps\b", statement, re.IGNORECASE
+        ):
+            step_selects.append(statement)
+
+    engine = db.engine
+    event.listen(engine, "before_cursor_execute", record_step_selects)
+    try:
+        # Measure the bulk handler separately from search indexing.
+        with mock.patch("orchestrator.core.api.api_v1.endpoints.processes.run_indexing_for_entity"):
+            response = test_client.post("/api/processes/bulk", json=payload)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_step_selects)
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["count"] == len(process_ids)
+    assert not step_selects, f"Unexpected step history queries: {step_selects}"
 
 
 def test_bulk_abort(test_client, mocked_processes_resumeall):
