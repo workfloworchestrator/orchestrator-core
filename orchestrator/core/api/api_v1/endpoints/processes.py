@@ -38,6 +38,7 @@ from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.agent_tags import AgentTag
 from orchestrator.core.api.error_handling import raise_status
 from orchestrator.core.api.helpers import add_response_range
+from orchestrator.core.api.start_checks import authorize_start_or_raise
 from orchestrator.core.db import ProcessSubscriptionTable, ProcessTable, SubscriptionTable, db
 from orchestrator.core.db.filters import Filter
 from orchestrator.core.db.filters.process import filter_processes
@@ -60,7 +61,6 @@ from orchestrator.core.services.processes import (
     _async_resume_processes,
     _get_process,
     abort_process,
-    authorize_start_workflow,
     can_be_resumed,
     continue_awaiting_process,
     load_process,
@@ -72,7 +72,7 @@ from orchestrator.core.services.settings import get_engine_settings_table
 from orchestrator.core.settings import app_settings
 from orchestrator.core.utils.auth import AuthContext, Authorizer
 from orchestrator.core.utils.enrich_process import enrich_process
-from orchestrator.core.utils.errors import StartPredicateError, WorkflowNotAuthorizedError, WorkflowNotFoundError
+from orchestrator.core.utils.errors import StartPredicateError
 from orchestrator.core.websocket import (
     WS_CHANNELS,
     broadcast_invalidate_status_counts,
@@ -206,12 +206,7 @@ async def new_process(
     """
     broadcast_func = api_broadcast_process_data(request)
 
-    try:
-        await authorize_start_workflow(workflow_key, user_model)
-    except WorkflowNotFoundError as e:
-        raise_status(HTTPStatus.NOT_FOUND, str(e))
-    except WorkflowNotAuthorizedError as e:
-        raise_status(HTTPStatus.FORBIDDEN, str(e))
+    await authorize_start_or_raise(workflow_key, user_model)
 
     try:
         process_id = await asyncio.to_thread(
