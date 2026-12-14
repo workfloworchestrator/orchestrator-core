@@ -52,7 +52,7 @@ def known_workflow() -> Iterator[None]:
     with (
         mock.patch(
             "orchestrator.core.schedules.service.get_workflow_by_workflow_id",
-            return_value=SimpleNamespace(description="Validate products"),
+            return_value=SimpleNamespace(name="task_validate_products", description="Validate products"),
         ),
         mock.patch("orchestrator.core.schedules.service._add_linker_entry"),
     ):
