@@ -19,14 +19,15 @@ from uuid import UUID
 import pytest
 from sqlalchemy import select
 
+from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessSubscriptionTable, db
 from orchestrator.core.forms import FormPage
 from orchestrator.core.forms.validators import DisplaySubscription
 from orchestrator.core.targets import Target
-from orchestrator.core.workflow import StepList, begin, step, workflow
+from orchestrator.core.workflow import StepList, begin, inputstep, step, workflow
 from orchestrator.core.workflows.utils import create_workflow, modify_workflow, terminate_workflow
 from pydantic_forms.exceptions import FormValidationError
-from pydantic_forms.types import State, UUIDstr
+from pydantic_forms.types import FormGenerator, State, UUIDstr
 from pydantic_forms.validators import read_only_field
 from test.integration_tests.workflows import WorkflowInstanceForTests, extract_state, run_workflow
 
@@ -358,3 +359,124 @@ def test_process_subscription_relation_follows_validated_state(
         _, pstat, _ = run_workflow("form_merge_plain_wf", [{"subscription_id": subscriptions["first"]}])
 
         assert _related_subscriptions(pstat.process_id) == {subscriptions[expected_relation]}
+
+
+@inputstep("Confirm subscription", assignee=Assignee.CHANGES)
+def confirm_subscription() -> FormGenerator:
+    class ConfirmPage(FormPage):
+        subscription_id: UUIDstr
+
+    user_input = yield ConfirmPage
+    return user_input.model_dump()
+
+
+@inputstep("Confirm product", assignee=Assignee.CHANGES)
+def confirm_product() -> FormGenerator:
+    class ConfirmPage(FormPage):
+        product: UUIDstr
+
+    user_input = yield ConfirmPage
+    return user_input.model_dump()
+
+
+@inputstep("Confirm customer", assignee=Assignee.CHANGES)
+def confirm_customer() -> FormGenerator:
+    class ConfirmPage(FormPage):
+        customer_id: str
+
+    user_input = yield ConfirmPage
+    return user_input.model_dump()
+
+
+def _resume_wf(confirm_step):
+    @modify_workflow()  # type: ignore[untyped-decorator]
+    def form_merge_resume_wf() -> StepList:
+        return begin >> confirm_step >> record_target
+
+    return form_merge_resume_wf
+
+
+def _suspended_process(test_client, sid) -> str:
+    """Start `form_merge_resume_wf` and return the id of the process, which suspended on its confirm step."""
+    response = test_client.post("/api/processes/form_merge_resume_wf", json=[{"subscription_id": sid}])
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    process_id = response.json()["id"]
+    assert test_client.get(f"/api/processes/{process_id}").json()["last_status"] == "suspended"
+    return process_id
+
+
+def _executed_step_names(test_client, process_id) -> list[str]:
+    steps = test_client.get(f"/api/processes/{process_id}").json()["steps"]
+    return [step["name"] for step in steps if step.get("executed")]
+
+
+@pytest.mark.parametrize(
+    "confirm_step, resume_input",
+    [
+        pytest.param(confirm_subscription, lambda sub, p2: {"subscription_id": sub}, id="same-subscription-id"),
+        pytest.param(
+            confirm_subscription, lambda sub, p2: {"subscription_id": sub.upper()}, id="same-subscription-id-uppercase"
+        ),
+        pytest.param(
+            confirm_customer, lambda sub, p2: {"customer_id": "another-customer"}, id="customer-id-can-change"
+        ),
+    ],
+)
+def test_resume_accepts_repeated_validated_value_and_other_keys(
+    confirm_step, resume_input, test_client, product_type_1_subscription_factory, generic_product_1, generic_product_2
+):
+    sub = product_type_1_subscription_factory()
+
+    with WorkflowInstanceForTests(_resume_wf(confirm_step), "form_merge_resume_wf") as wf_table:
+        generic_product_1.workflows.append(wf_table)
+        db.session.commit()
+        process_id = _suspended_process(test_client, sub)
+
+        response = test_client.put(f"/api/processes/{process_id}/resume", json=[resume_input(sub, generic_product_2)])
+
+        assert response.status_code == HTTPStatus.NO_CONTENT, response.text
+        process = test_client.get(f"/api/processes/{process_id}").json()
+        assert process["last_status"] == "completed"
+        assert "Record target" in _executed_step_names(test_client, process_id)
+
+
+@pytest.mark.parametrize(
+    "confirm_step, resume_input, key",
+    [
+        pytest.param(
+            confirm_subscription,
+            lambda other, p2: {"subscription_id": other},
+            "subscription_id",
+            id="other-subscription-id",
+        ),
+        pytest.param(confirm_product, lambda other, p2: {"product": str(p2.product_id)}, "product", id="other-product"),
+    ],
+)
+def test_resume_cannot_change_validated_value(
+    confirm_step,
+    resume_input,
+    key,
+    test_client,
+    product_type_1_subscription_factory,
+    generic_subscription_2,
+    generic_product_1,
+    generic_product_2,
+):
+    sub = product_type_1_subscription_factory()
+
+    with WorkflowInstanceForTests(_resume_wf(confirm_step), "form_merge_resume_wf") as wf_table:
+        generic_product_1.workflows.append(wf_table)
+        db.session.commit()
+        process_id = _suspended_process(test_client, sub)
+        executed_before = _executed_step_names(test_client, process_id)
+
+        response = test_client.put(
+            f"/api/processes/{process_id}/resume", json=[resume_input(generic_subscription_2, generic_product_2)]
+        )
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
+        assert response.json()["validation_errors"][0]["msg"] == f"{key} cannot be changed after the first page"
+        process = test_client.get(f"/api/processes/{process_id}").json()
+        assert process["last_status"] == "suspended"
+        assert _executed_step_names(test_client, process_id) == executed_before
+        assert _related_subscriptions(process_id) == {sub}
