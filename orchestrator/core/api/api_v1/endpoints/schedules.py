@@ -27,7 +27,7 @@ from orchestrator.core.schedules.service import (
 )
 from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobDelete, APSchedulerJobUpdate
 from orchestrator.core.security import authenticate
-from orchestrator.core.services.workflows import get_workflow_by_workflow_id_async
+from orchestrator.core.services.workflows import get_workflow_by_name_async, get_workflow_by_workflow_id_async
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.workflow import Workflow
 from orchestrator.core.workflows import get_workflow
@@ -47,13 +47,23 @@ async def validate_schedule_authorization(task: Workflow | None, user_model: OID
 
 @router.post("/", status_code=HTTPStatus.CREATED)
 async def create_scheduled_task(
-    payload: APSchedulerJobCreate, user_model: OIDCUserModel | None = Depends(authenticate)
+    payload: APSchedulerJobCreate,
+    user_model: OIDCUserModel | None = Depends(authenticate),
+    session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, str]:
-    """Create a scheduled task."""
+    """Create a scheduled task.
+
+    The schedule is linked to the workflow named by `workflow_name`, which is the workflow the user is authorized
+    for and the one that runs. A `workflow_id` that belongs to another workflow is rejected.
+    """
     task_key = payload.workflow_name
     task = get_workflow(task_key)
 
     await validate_schedule_authorization(task, user_model)
+    if not (workflow_table := await get_workflow_by_name_async(task_key, session)):
+        raise_status(HTTPStatus.NOT_FOUND, "Task does not exist")
+    if workflow_table.workflow_id != payload.workflow_id:
+        raise_status(HTTPStatus.UNPROCESSABLE_ENTITY, f"workflow_id does not match workflow '{task_key}'")
     await add_scheduled_task_to_queue_async(payload)
     return {"message": "Added to Create Queue", "status": "CREATED"}
 
@@ -85,12 +95,24 @@ async def delete_scheduled_task(
     user_model: OIDCUserModel | None = Depends(authenticate),
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, str]:
-    """Delete a scheduled task."""
-    if not (workflow_table := await get_workflow_by_workflow_id_async(str(payload.workflow_id), session)):
+    """Delete a scheduled task.
+
+    The user must be authorized for the workflow the schedule is linked to. A `workflow_id` that belongs to
+    another workflow than the schedule's is rejected.
+    """
+    if payload.schedule_id is None:
+        raise_status(HTTPStatus.UNPROCESSABLE_ENTITY, "schedule_id is required")
+
+    schedules = await get_linker_entries_by_schedule_ids_async([str(payload.schedule_id)], session)
+    if not (schedule := first(schedules, None)):
+        raise_status(HTTPStatus.NOT_FOUND, "Schedule does not exist")
+    if not (workflow_table := await get_workflow_by_workflow_id_async(str(schedule.workflow_id), session)):
         raise_status(HTTPStatus.NOT_FOUND, "Task does not exist")
 
     task = get_workflow(workflow_table.name)
 
     await validate_schedule_authorization(task, user_model)
+    if schedule.workflow_id != payload.workflow_id:
+        raise_status(HTTPStatus.UNPROCESSABLE_ENTITY, "workflow_id does not match the workflow of the schedule")
     await add_scheduled_task_to_queue_async(payload)
     return {"message": "Added to Delete Queue", "status": "DELETED"}
