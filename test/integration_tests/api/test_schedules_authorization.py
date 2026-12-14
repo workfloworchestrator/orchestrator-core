@@ -22,10 +22,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from orchestrator.core.db import db
 from orchestrator.core.db.models import WorkflowApschedulerJob
+from orchestrator.core.schedules import service as schedules_service
 from orchestrator.core.schedules.scheduler import get_scheduler
 from orchestrator.core.schedules.service import (
     SCHEDULER_QUEUE,
@@ -268,3 +269,75 @@ def test_queued_create_for_another_workflows_id_adds_nothing(workflow_ids):
 
     assert job_ids() == set()
     assert linker_rows() == {}
+
+
+def relink_to(schedule_id: str, workflow_id: str) -> None:
+    """Make the linker table row of the schedule link another workflow than the one its job runs.
+
+    That is what a schedule created before create checked `workflow_id` against `workflow_name` can look like.
+    """
+    db.session.execute(
+        update(WorkflowApschedulerJob)
+        .where(WorkflowApschedulerJob.schedule_id == schedule_id)
+        .values(workflow_id=workflow_id)
+    )
+    db.session.commit()
+
+
+@pytest.mark.parametrize(
+    ("allowed", "expected_status"),
+    [
+        pytest.param({OWN}, HTTPStatus.FORBIDDEN, id="authorized-for-the-linked-workflow-only"),
+        pytest.param({OTHER}, HTTPStatus.FORBIDDEN, id="authorized-for-the-executed-workflow-only"),
+        pytest.param(set(), HTTPStatus.FORBIDDEN, id="authorized-for-neither"),
+        pytest.param({OWN, OTHER}, HTTPStatus.OK, id="authorized-for-both"),
+    ],
+)
+@pytest.mark.parametrize("method", ["DELETE", "PUT"])
+def test_legacy_schedule_that_links_one_workflow_and_runs_another_needs_authorization_for_both(
+    test_client, workflow_ids, method, allowed, expected_status
+):
+    """The job runs OTHER but the linker table row says OWN: a user who may only manage OWN must not touch it."""
+    ALLOWED.update({OWN, OTHER})
+    schedule_id = create_schedule(test_client, OTHER, workflow_ids[OTHER])
+    relink_to(schedule_id, workflow_ids[OWN])
+    ALLOWED.clear()
+    ALLOWED.update(allowed)
+
+    body = (
+        {"workflow_id": workflow_ids[OWN], "schedule_id": schedule_id}
+        if method == "DELETE"
+        else {"schedule_id": schedule_id, "name": "renamed"}
+    )
+    response = test_client.request(method, "/api/schedules/", json=body)
+    drain_queue()
+
+    assert response.status_code == expected_status, response.text
+    allowed_through = expected_status == HTTPStatus.OK
+    match method:
+        case "DELETE":
+            assert (schedule_id not in job_ids()) is allowed_through
+        case _:
+            with get_scheduler(paused=True) as scheduler:
+                assert (scheduler.get_job(schedule_id).name == "renamed") is allowed_through
+
+
+def housekeeping() -> None:
+    """A job function that is not a workflow starter, so its job carries no `workflow_name`."""
+
+
+def test_schedule_without_a_workflow_name_in_its_job_is_authorized_for_the_linked_workflow(test_client, workflow_ids):
+    """A job added by the scheduler decorator has no kwargs; it is tied to the workflow it is linked to."""
+    schedule_id = str(uuid4())
+    with get_scheduler(paused=True) as scheduler:
+        scheduler.add_job(housekeeping, "interval", hours=1, id=schedule_id)
+    schedules_service._add_linker_entry(workflow_id=workflow_ids[OWN], schedule_id=schedule_id)
+    ALLOWED.add(OWN)
+
+    response = test_client.request(
+        "DELETE", "/api/schedules/", json={"workflow_id": workflow_ids[OWN], "schedule_id": schedule_id}
+    )
+    drain_queue()
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert job_ids() == set()
