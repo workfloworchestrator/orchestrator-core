@@ -83,6 +83,23 @@ def get_scheduler_task(job_id: str) -> Job | None:
         return scheduler_store.lookup_job(job_id)
 
 
+def scheduled_task_workflow_name(job: Job) -> str | None:
+    """Get the name of the workflow a scheduled job starts.
+
+    The name lives in the job's kwargs, under ``workflow_name``: the argument ``run_start_workflow_scheduler_task``
+    starts the workflow with. Jobs added without kwargs (by the decorator) have none.
+
+    Args:
+        job: The APScheduler job, or any object exposing ``kwargs``.
+
+    Returns:
+        The ``workflow_name`` of the job, or None for a job added by the decorator.
+    """
+    kwargs = getattr(job, "kwargs", None) or {}
+    workflow_name = kwargs.get("workflow_name")
+    return workflow_name if isinstance(workflow_name, str) and workflow_name else None
+
+
 @contextmanager
 def get_scheduler(paused: bool = False) -> Generator[BackgroundScheduler, Any, None]:
     with get_scheduler_store() as store:

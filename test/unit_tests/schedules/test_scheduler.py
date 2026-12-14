@@ -28,7 +28,7 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 from structlog.testing import capture_logs
 
-from orchestrator.core.schedules.scheduler import job_defaults, log_missed_job
+from orchestrator.core.schedules.scheduler import job_defaults, log_missed_job, scheduled_task_workflow_name
 from orchestrator.core.schedules.service import _add_scheduled_task, _update_scheduled_task
 from orchestrator.core.schemas.schedules import APSchedulerJobCreate, APSchedulerJobUpdate
 
@@ -195,3 +195,23 @@ def test_jobs_missed_with_default_grace_time_are_reported(known_workflow):
     assert missed, "with a single thread and the 1s default grace time some jobs should be missed"
     assert len(executed) + len(missed) == JOB_COUNT
     assert sorted(log["schedule_id"] for log in error_logs) == sorted(missed)
+
+
+@pytest.mark.parametrize(
+    "job_kwargs,expected",
+    [
+        pytest.param({"workflow_name": "my_workflow", "user_inputs": []}, "my_workflow", id="started-workflow"),
+        pytest.param({"workflow_name": "my_workflow"}, "my_workflow", id="without-user-inputs"),
+        pytest.param({}, None, id="empty-kwargs"),
+        pytest.param(None, None, id="no-kwargs-as-added-by-the-decorator"),
+        pytest.param({"workflow_name": None}, None, id="workflow-name-none"),
+        pytest.param({"workflow_name": ""}, None, id="workflow-name-empty"),
+        pytest.param({"workflow_name": 42}, None, id="workflow-name-not-a-string"),
+    ],
+)
+def test_scheduled_task_workflow_name(job_kwargs, expected):
+    assert scheduled_task_workflow_name(SimpleNamespace(kwargs=job_kwargs)) == expected
+
+
+def test_scheduled_task_workflow_name_of_an_object_without_kwargs():
+    assert scheduled_task_workflow_name(SimpleNamespace()) is None
