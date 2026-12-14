@@ -89,6 +89,11 @@ Since strawberry-graphql `0.285.0` federation is turned on by default
   - orchestrator-core default is `2.9` to keep compatibility with `example-orchestrator`.
 - See the [`example-orchestrator` documentation][example-orchestrator] for a detailed example of
   setting up federation with the orchestrator-core and other backend services.
+- When `OAUTH2_ACTIVE` is enabled, the federation root fields `_service` and `_entities` require an authenticated
+  user, like the other GraphQL queries. A gateway, or a tool such as `rover subgraph introspect`, has to send a valid
+  `Authorization` header to fetch the schema or resolve entities. With `OAUTH2_AUTHORIZATION_ACTIVE` they are also
+  authorized as the query paths `/_service/` and `/_entities/` (prefixed with `SERVICE_NAME` when that is set), which
+  your authorization policy has to allow explicitly.
 
 ## Extending the Query and Mutation
 <!-- diataxis: -->

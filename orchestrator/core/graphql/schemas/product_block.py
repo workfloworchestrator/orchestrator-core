@@ -17,6 +17,7 @@ from uuid import UUID
 import strawberry
 from sqlalchemy import select
 
+from oauth2_lib.strawberry import authenticated_field
 from orchestrator.core.db import ProductBlockTable, db
 from orchestrator.core.db.models import SubscriptionTable
 from orchestrator.core.graphql.schemas.helpers import get_original_model
@@ -74,6 +75,6 @@ class BaseProductBlockType:
     name: str | None = None
     label: str | None = None
     title: str | None = None
-    subscription: Annotated["SubscriptionInterface", strawberry.lazy(".subscription")] | None = strawberry.field(
+    subscription: Annotated["SubscriptionInterface", strawberry.lazy(".subscription")] | None = authenticated_field(
         description="resolve to subscription of the product block", resolver=owner_subscription_resolver
     )
