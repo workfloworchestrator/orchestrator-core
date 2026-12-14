@@ -15,6 +15,8 @@
 What needs the search index or a saved query is covered in test/integration_tests/graphql/test_resources_search.py.
 """
 
+import asyncio
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -22,6 +24,7 @@ import pytest
 from graphql import GraphQLError
 from strawberry.types.nodes import SelectedField
 
+from orchestrator.core.db import db
 from orchestrator.core.graphql.resource_search import (
     _reject_non_search_arguments,
     matching_field_to_gql,
@@ -39,6 +42,18 @@ from orchestrator.core.search.query.page import SearchPage
 from orchestrator.core.search.query.results import MatchingField, SearchResponse, SearchResult
 
 EXECUTE_SEARCH_PAGE = "orchestrator.core.graphql.resource_search.execute_search_page"
+
+
+@pytest.fixture(autouse=True)
+def async_session_per_search():
+    """No database in unit tests: every `db.async_session()` yields a fresh stand-in session."""
+
+    @asynccontextmanager
+    async def new_session():
+        yield object()
+
+    with patch.object(db, "async_session", new_session):
+        yield
 
 
 def _info(repeat=1, **arguments):
@@ -170,6 +185,29 @@ async def test_search_resource_maps_invalid_page_size():
         await search_resource(_info(), EntityType.SUBSCRIPTION, ResourceSearchInput(), AsyncMock(), first=0, after=0)
 
     assert exc_info.value.extensions["code"] == "VALIDATION_ERROR"
+
+
+async def test_concurrent_searches_do_not_share_a_session():
+    """Nested `search` fields resolve concurrently on one `info`, and an AsyncSession allows one operation at a time."""
+    sessions_used = []
+
+    async def execute_search_page(session, **kwargs):
+        sessions_used.append(session)
+        await asyncio.sleep(0)
+        return _page()
+
+    info = _info()
+    info.context.session = object()
+    with patch(EXECUTE_SEARCH_PAGE, execute_search_page):
+        await asyncio.gather(
+            *(
+                search_resource(info, EntityType.SUBSCRIPTION, ResourceSearchInput(), AsyncMock(), first=10, after=0)
+                for _ in range(3)
+            )
+        )
+
+    assert len({id(session) for session in sessions_used}) == 3
+    assert info.context.session not in sessions_used
 
 
 def test_matching_field_to_gql_passes_retriever() -> None:
