@@ -391,6 +391,12 @@ If `retry_auth_callback` is omitted, then `authorize_callback` is used to author
 
 (This does not percolate past an `@inputstep` that specifies `resume_auth_callback` or `retry_auth_callback`.)
 
+The resume endpoint and resume-all apply these callbacks per process status:
+`SUSPENDED` uses the resume callback; `FAILED`, `WAITING`, `API_UNAVAILABLE` and `INCONSISTENT_DATA` use the retry
+callback; `RESUMED` needs both, because an earlier resume or retry never finished and resuming it again re-runs the
+step. A process in `AWAITING_CALLBACK` cannot be resumed this way, it is completed through its callback route or
+aborted. Resume-all skips the processes the user may not retry and reports their number as `skipped`.
+
 Examples:
 
 - `authorize_callback=None, retry_auth_callback=None`: any user may run the workflow.
