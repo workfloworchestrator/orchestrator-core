@@ -3320,7 +3320,7 @@ wheels = [
 
 [[package]]
 name = "oauth2-lib"
-version = "3.2.0"
+version = "3.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "asyncstdlib" },
@@ -3333,9 +3333,9 @@ dependencies = [
     { name = "strawberry-graphql" },
     { name = "structlog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/90/91f2cd7f04b18749e1b93a4b0456331d3d8c727e64b18f94e4a6454a160b/oauth2_lib-3.2.0.tar.gz", hash = "sha256:c32ad1b5b41f17d89d684c75e24f61edfbb506f1761d21b1fcfd1e6676dcb57e", size = 30148, upload-time = "2026-10-30T13:01:04.377Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c6/b3/f7119e0f4158b3b3aac059ac24f33ba9d298361393ffafed0b5f8639c183/oauth2_lib-3.2.1.tar.gz", hash = "sha256:2e3927374f9b227e17fdc9f511cc0e8207c3600a2d6aedbe17b8b1414a119cd7", size = 34051, upload-time = "2026-12-14T09:34:32.691Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dd/88/45f87b7cc1e19288d83935e92ad8a895766b3a1d5ef55ea40c1d9114f89a/oauth2_lib-3.2.0-py3-none-any.whl", hash = "sha256:dc5b0cf6343ca867c5ee6355c528b92179e97dab004a4fa03cc840b8096ebb99", size = 19157, upload-time = "2026-10-30T13:01:02.773Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/5b/46229e876e75cb483c7dceb38a59a52d9d415fe0c7004ec1065bf3e021ac/oauth2_lib-3.2.1-py3-none-any.whl", hash = "sha256:cdea69e5cd704d64fa90c576b4871c120dcd8154b18fe96ef64fc8925a14a335", size = 20968, upload-time = "2026-12-14T09:34:31.438Z" },
 ]
 
 [[package]]
@@ -3519,7 +3519,7 @@ requires-dist = [
     { name = "litellm", marker = "python_full_version >= '3.15'", specifier = ">=1.109.0" },
     { name = "more-itertools", specifier = "~=11.2.1" },
     { name = "nwa-stdlib", specifier = ">=1.14.0,<2" },
-    { name = "oauth2-lib", specifier = ">=2.6.1,<4" },
+    { name = "oauth2-lib", specifier = ">=3.2.1,<4" },
     { name = "orjson", specifier = "==3.13.0" },
     { name = "pgvector", specifier = ">=0.4.1" },
     { name = "prometheus-client", specifier = "==0.25.0" },
