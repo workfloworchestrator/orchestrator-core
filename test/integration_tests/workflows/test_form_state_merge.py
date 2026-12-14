@@ -78,8 +78,12 @@ def form_mutable_generator(subscription_id: UUIDstr):
 
 
 def form_read_only_field(subscription_id: UUIDstr):
+    # Bind a second name: a class body that annotates `subscription_id` makes it class-local, so reading the enclosing
+    # function's `subscription_id` in that annotation only works on Python 3.12+.
+    read_only_sid = UUID(subscription_id)
+
     class Page2(FormPage):
-        subscription_id: read_only_field(UUID(subscription_id))  # type: ignore
+        subscription_id: read_only_field(read_only_sid)  # type: ignore
 
     return Page2
 
