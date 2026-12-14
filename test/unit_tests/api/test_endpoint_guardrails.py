@@ -29,7 +29,6 @@ KNOWN_SYNC_ENDPOINTS: frozenset[str] = frozenset(
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.get_subscription_available_workflows_endpoint",
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.get_subscription_details_endpoint",
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.get_valid_operators_endpoint",
-        "orchestrator.core.api.api_v1.endpoints.mcp_tools.get_workflow_form_endpoint",
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.list_recent_processes_endpoint",
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.list_workflows_endpoint",
         "orchestrator.core.api.api_v1.endpoints.mcp_tools.resolve_entity_endpoint",
