@@ -512,6 +512,13 @@ def test_insync_invalid_tagged(seed, test_client):
     assert response.status_code == HTTPStatus.OK
     assert response.json() == {
         "reason": "subscription.not_in_sync",
+        "CREATE": [],
+        "MODIFY": [],
+        "TERMINATE": [],
+        "SYSTEM": [],
+        "VALIDATE": [],
+        "RECONCILE": [],
+        # Deprecated lowercase aliases of the uppercase keys above; removed in 6.0.0.
         "create": [],
         "modify": [],
         "terminate": [],
@@ -519,6 +526,27 @@ def test_insync_invalid_tagged(seed, test_client):
         "validate": [],
         "reconcile": [],
     }
+
+
+@pytest.mark.parametrize("target", list(Target), ids=lambda target: target.value)
+def test_subscription_workflows_lowercase_aliases_uppercase(seed, test_client, target):
+    """Every deprecated lowercase target key holds the same list as its uppercase counterpart."""
+
+    @workflow(target=target)
+    def parity_workflow():
+        return init >> done
+
+    with WorkflowInstanceForTests(parity_workflow, "parity_workflow") as wf:
+        product = db.session.get(ProductTable, PORT_A_PRODUCT_ID)
+        product.workflows.append(wf)
+        db.session.commit()
+
+        response = test_client.get(f"/api/subscriptions/workflows/{PORT_A_SUBSCRIPTION_ID}")
+        assert response.status_code == HTTPStatus.OK
+
+        body = response.json()
+        assert [w["name"] for w in body[target.value]] == ["parity_workflow"]
+        assert body[target.value.lower()] == body[target.value]
 
 
 def test_in_use_by_subscriptions_not_insync(seed, test_client):

@@ -63,16 +63,33 @@ class WorkflowListItemSchema(OrchestratorBaseModel):
     unterminated_in_use_by_subscriptions_detail: list[SubscriptionRelationSchema] | None = None
 
 
+#: The lowercase target fields of :class:`SubscriptionWorkflowListsSchema`. They duplicate the
+#: uppercase ``CREATE`` / ``MODIFY`` / ... keys and are deprecated since 5.7. Removed in 6.0.0,
+#: see workfloworchestrator/orchestrator-core#1820.
+DEPRECATED_TARGET_FIELDS: frozenset[str] = frozenset(
+    {"create", "modify", "terminate", "system", "validate_", "reconcile"}
+)
+
+
 class SubscriptionWorkflowListsSchema(OrchestratorBaseModel):
     reason: str | None = None
     locked_relations: list[UUID] | None = None
     locked_relations_detail: list[SubscriptionRelationSchema] | None = None
-    create: list[WorkflowListItemSchema]
-    modify: list[WorkflowListItemSchema]
-    terminate: list[WorkflowListItemSchema]
-    system: list[WorkflowListItemSchema]
-    reconcile: list[WorkflowListItemSchema]
-    validate_: list[WorkflowListItemSchema] = Field(default_factory=list, alias="validate")
+    CREATE: list[WorkflowListItemSchema]
+    MODIFY: list[WorkflowListItemSchema]
+    TERMINATE: list[WorkflowListItemSchema]
+    SYSTEM: list[WorkflowListItemSchema]
+    RECONCILE: list[WorkflowListItemSchema]
+    VALIDATE: list[WorkflowListItemSchema] = Field(default_factory=list)
+    # Deprecated lowercase aliases of the uppercase fields above; removed in 6.0.0.
+    create: list[WorkflowListItemSchema] = Field(json_schema_extra={"deprecated": True})
+    modify: list[WorkflowListItemSchema] = Field(json_schema_extra={"deprecated": True})
+    terminate: list[WorkflowListItemSchema] = Field(json_schema_extra={"deprecated": True})
+    system: list[WorkflowListItemSchema] = Field(json_schema_extra={"deprecated": True})
+    reconcile: list[WorkflowListItemSchema] = Field(json_schema_extra={"deprecated": True})
+    validate_: list[WorkflowListItemSchema] = Field(
+        default_factory=list, alias="validate", json_schema_extra={"deprecated": True}
+    )
 
 
 class WorkflowPatchSchema(OrchestratorBaseModel):
