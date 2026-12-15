@@ -182,8 +182,8 @@ def _is_not_found(error: BaseException | None) -> bool:
     return getattr(response, "status_code", None) == HTTPStatus.NOT_FOUND
 
 
+# Root fields that strawberry's federation schema adds to `Query` itself, outside of any permission class.
 FEDERATION_ROOT_FIELDS = ("_entities", "_service")
-"""Root fields that strawberry's federation schema adds to `Query` itself, outside of any permission class."""
 
 
 def _require_permissions(resolve: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
