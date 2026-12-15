@@ -62,6 +62,22 @@ def test_get_subscription_available_workflows_db_error(mock_get_subscription_asy
     assert "abc-123" not in response.text
 
 
+def test_get_subscription_available_workflows_returns_uppercase_targets_only(
+    product_type_1_subscription_factory, test_client
+):
+    """The agent tool omits the deprecated lowercase target aliases (removed in 6.0.0)."""
+    subscription_id = product_type_1_subscription_factory()
+
+    response = test_client.post(
+        "/api/agent/get_subscription_available_workflows", json={"subscription_id": subscription_id}
+    )
+
+    assert response.status_code == HTTPStatus.OK
+    body = response.json()
+    assert {"CREATE", "MODIFY", "TERMINATE", "SYSTEM", "VALIDATE", "RECONCILE"} <= body.keys()
+    assert not {"create", "modify", "terminate", "system", "validate", "reconcile"} & body.keys()
+
+
 def test_resolve_entity_gives_a_unique_subscription_with_its_header(product_type_1_subscription_factory, test_client):
     subscription_id = product_type_1_subscription_factory(description="a resolved subscription")
 

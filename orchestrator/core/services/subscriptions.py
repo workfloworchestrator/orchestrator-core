@@ -611,16 +611,26 @@ def subscription_workflows(subscription: SubscriptionTable) -> dict[str, Any]:
         subscription: an SqlAlchemy instance of a `db.SubscriptionTable`
 
     Returns:
-        A dictionary with the following structure (reason and its related keys are only present when workflows are blocked):
+        A dictionary with the following structure (reason and its related keys are only present when workflows are blocked).
+        Every target is available twice: as its uppercase name (`CREATE`, `MODIFY`, ...) and as a
+        deprecated lowercase alias (`create`, `modify`, ...). Both keys point at the same list
+        object. The lowercase aliases are removed in 6.0.0, see
+        workfloworchestrator/orchestrator-core#1820.
 
         >>> {  # doctest:+SKIP
         ...     "reason": "Optional global reason like subscription is in use"
-        ...     "create": [{"name": "workflow.name", "description": "workflow.description", "reason": "Optional reason why this specific workflow is blocked"}],
+        ...     "CREATE": [{"name": "workflow.name", "description": "workflow.description", "reason": "Optional reason why this specific workflow is blocked"}],
+        ...     "MODIFY": [],
+        ...     "TERMINATE": [],
+        ...     "SYSTEM": [],
+        ...     "VALIDATE": [],
+        ...     "RECONCILE": [],
+        ...     "create": [],  # deprecated alias of CREATE, removed in 6.0.0
         ...     "modify": [],
         ...     "terminate": [],
         ...     "system": [],
         ...     "validate": [],
-        ...     "reconcile: [],
+        ...     "reconcile": [],
         ... }
 
     """
@@ -637,12 +647,12 @@ def subscription_workflows(subscription: SubscriptionTable) -> dict[str, Any]:
             default_json["locked_relations_detail"] = data["locked_relations"]
 
     workflows: dict[str, Any] = {
-        "create": [],
-        "modify": [],
-        "terminate": [],
-        "system": [],
-        "validate": [],
-        "reconcile": [],
+        "CREATE": [],
+        "MODIFY": [],
+        "TERMINATE": [],
+        "SYSTEM": [],
+        "VALIDATE": [],
+        "RECONCILE": [],
     }
     for workflow in subscription.product.workflows:
         if workflow.name in WF_USABLE_WHILE_OUT_OF_SYNC or workflow.is_task or workflow.target == Target.RECONCILE:
@@ -681,9 +691,20 @@ def subscription_workflows(subscription: SubscriptionTable) -> dict[str, Any]:
                 ]
                 workflow_json["action"] = "terminated" if workflow.target == Target.TERMINATE else "modified"
 
-        workflows[workflow.target.lower()].append(workflow_json)
+        workflows[workflow.target.upper()].append(workflow_json)
 
-    return {**workflows, **default_json}
+    # Deprecated lowercase aliases of the very same lists; removed in 6.0.0. Aliasing instead of
+    # copying keeps the authorization pass in `_authorized_subscription_workflows` to one traversal.
+    deprecated_lowercase = {
+        "create": workflows["CREATE"],
+        "modify": workflows["MODIFY"],
+        "terminate": workflows["TERMINATE"],
+        "system": workflows["SYSTEM"],
+        "validate": workflows["VALIDATE"],
+        "reconcile": workflows["RECONCILE"],
+    }
+
+    return {**workflows, **deprecated_lowercase, **default_json}
 
 
 def _generate_etag(model: dict) -> str:
