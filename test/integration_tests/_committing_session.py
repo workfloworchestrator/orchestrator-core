@@ -20,8 +20,8 @@ import pytest
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionmaker
 
-from orchestrator.core.db import db, models
-from orchestrator.core.db.database import SESSION_ARGUMENTS, BaseModel, SearchQuery
+from orchestrator.core.db import WrappedDatabase, db, models
+from orchestrator.core.db.database import BaseModel, SearchQuery, WrappedSession
 
 
 @pytest.fixture
@@ -34,7 +34,8 @@ def committing_db_session(db_session) -> Iterator[None]:
     deleting index rows first lets the path-maintenance trigger undo their refcounts.
     This is not a general-purpose replacement for the rollback fixture.
     """
-    database = db.wrapped_database
+    database = cast(WrappedDatabase, db).wrapped_database
+    assert database is not None, "committing_db_session needs a configured database"
     factory, scoped = database.session_factory, database.scoped_session
     cleanup_order = tuple(
         getattr(models, name)
@@ -57,7 +58,9 @@ def committing_db_session(db_session) -> Iterator[None]:
             for model in cleanup_order
         }
 
-    database.session_factory = sessionmaker(**SESSION_ARGUMENTS, bind=database.engine)
+    database.session_factory = sessionmaker(
+        bind=database.engine, class_=WrappedSession, autocommit=False, autoflush=True, query_cls=SearchQuery
+    )
     database.scoped_session = scoped_session(database.session_factory, database._scopefunc)
     try:
         BaseModel.set_query(cast(SearchQuery, database.scoped_session.query_property()))
