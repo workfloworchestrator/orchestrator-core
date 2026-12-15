@@ -84,7 +84,7 @@ from decimal import Decimal
 from typing import Any, Union
 from uuid import UUID
 
-import orjson as json
+import meteorjson as json
 import rapidjson as rjson
 import structlog
 from pydantic import BaseModel
@@ -105,15 +105,15 @@ def json_loads(s: str | bytes | bytearray) -> PY_JSON_TYPES:
 
 
 def json_dumps(obj: PY_JSON_TYPES, indent: bool = False, sort_keys: bool = False) -> str:
-    orjson_options = json.OPT_PASSTHROUGH_DATETIME | json.OPT_OMIT_MICROSECONDS | json.OPT_NON_STR_KEYS
+    meteorjson_options = json.OPT_PASSTHROUGH_DATETIME | json.OPT_OMIT_MICROSECONDS | json.OPT_NON_STR_KEYS
     if sort_keys:
-        orjson_options |= json.OPT_SORT_KEYS
+        meteorjson_options |= json.OPT_SORT_KEYS
     if indent:
-        orjson_options |= json.OPT_INDENT_2
+        meteorjson_options |= json.OPT_INDENT_2
     try:
-        return json.dumps(obj, default=to_serializable, option=orjson_options).decode("utf8")
+        return json.dumps(obj, default=to_serializable, option=meteorjson_options).decode("utf8")
     except TypeError as e:
-        # When Recursion limit is not configurable in orjson, falling back to the next best lib.
+        # When the recursion limit is not configurable in meteorjson, fall back to the next best library.
         if str(e) == "default serializer exceeds recursion limit":
             return rjson.dumps(obj, default=to_serializable)
         raise e
