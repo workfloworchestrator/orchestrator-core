@@ -34,7 +34,10 @@ def test_uppercase_target_is_canonical_and_lowercase_is_deprecated(target):
 
 
 def test_schema_has_a_lowercase_alias_for_every_target():
-    """Every target has a canonical uppercase field and exactly one deprecated lowercase sibling."""
+    """Every target has a canonical uppercase field and exactly one deprecated lowercase sibling.
+
+    TODO: Remove this test in 6.0 release as we remove lowercase targets.
+    """
     fields = set(SubscriptionWorkflowListsSchema.model_fields)
 
     assert {target.value for target in TARGETS} <= fields
