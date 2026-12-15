@@ -19,7 +19,7 @@ These tests run against whatever oauth2-lib is installed: before 3.2.1 `orchestr
 import importlib.metadata
 import re
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import asyncstdlib
@@ -27,7 +27,7 @@ import pytest
 import strawberry
 import structlog
 from fastapi import FastAPI
-from graphql import build_schema, parse
+from graphql import FragmentDefinitionNode, build_schema, parse
 from graphql.pyutils import Path
 from packaging.version import Version
 from starlette.testclient import TestClient
@@ -82,51 +82,51 @@ def authorization():
 
 @strawberry.interface
 class ShelfItem:
-    @authenticated_field("title")
+    @authenticated_field("title")  # type: ignore[untyped-decorator]
     def title(self) -> str:
         return f"public {type(self).__name__} title"
 
 
 @strawberry.type
 class BookType(ShelfItem):
-    @authenticated_field("isbn")
+    @authenticated_field("isbn")  # type: ignore[untyped-decorator]
     def isbn(self) -> str:
         return "secret isbn"
 
 
 @strawberry.type
 class MagazineType(ShelfItem):
-    @authenticated_field("issn")
+    @authenticated_field("issn")  # type: ignore[untyped-decorator]
     def issn(self) -> str:
         return "secret issn"
 
 
 @strawberry.type
 class Query:
-    @authenticated_field("allowed")
+    @authenticated_field("allowed")  # type: ignore[untyped-decorator]
     def book(self) -> BookType:
         return BookType()
 
-    @authenticated_field("allowed list")
+    @authenticated_field("allowed list")  # type: ignore[untyped-decorator]
     def books(self) -> list[BookType]:
         return [BookType(), BookType()]
 
-    @authenticated_field("not allowed")
+    @authenticated_field("not allowed")  # type: ignore[untyped-decorator]
     def secret_book(self) -> BookType:
         return BookType()
 
-    @authenticated_field("allowed interface list")
+    @authenticated_field("allowed interface list")  # type: ignore[untyped-decorator]
     def shelf(self) -> list[ShelfItem]:
         return [BookType(), MagazineType()]
 
 
 @strawberry.type
 class Mutation:
-    @authenticated_mutation_field("allowed")
+    @authenticated_mutation_field("allowed")  # type: ignore[untyped-decorator]
     def add_book(self) -> BookType:
         return BookType()
 
-    @authenticated_mutation_field("not allowed")
+    @authenticated_mutation_field("not allowed")  # type: ignore[untyped-decorator]
     def delete_book(self) -> BookType:
         return BookType()
 
@@ -383,7 +383,7 @@ def _raw_info(query: str, path: Path, field_name: str) -> Any:
     operation, *fragments = parse(query).definitions
     return SimpleNamespace(
         operation=operation,
-        fragments={fragment.name.value: fragment for fragment in fragments},
+        fragments={cast(FragmentDefinitionNode, fragment).name.value: fragment for fragment in fragments},
         schema=SCHEMA,
         path=path,
         field_name=field_name,
