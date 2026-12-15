@@ -64,7 +64,7 @@ class WorkflowListItemSchema(OrchestratorBaseModel):
 
 
 #: The lowercase target fields of :class:`SubscriptionWorkflowListsSchema`. They duplicate the
-#: uppercase ``CREATE`` / ``MODIFY`` / ... keys and are deprecated since 5.7. Removed in 6.0.0,
+#: uppercase ``CREATE`` / ``MODIFY`` / ... keys and are deprecated since 5.8. Removed in 6.0.0,
 #: see workfloworchestrator/orchestrator-core#1820.
 DEPRECATED_TARGET_FIELDS: frozenset[str] = frozenset(
     {"create", "modify", "terminate", "system", "validate_", "reconcile"}
