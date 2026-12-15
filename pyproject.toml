@@ -51,7 +51,7 @@ dependencies = [
     "more-itertools~=11.2.1",
     "nwa-stdlib>=1.14.0,<2",
     "oauth2-lib>=3.2.1,<4",
-    "orjson==3.13.0",
+    "meteorjson>=3.12,<4",
     "pgvector>=0.4.1",
     "prometheus-client==0.25.0",
     "psycopg[binary]>=3.3.3",
