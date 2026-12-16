@@ -963,10 +963,6 @@ def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
     return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
 
 
-#: Statuses that show something else picked the process up after the user was authorized to resume it.
-_PICKED_UP_STATUSES = (ProcessStatus.RUNNING, ProcessStatus.RESUMED)
-
-
 def _resume_if_unchanged(
     process_id: UUID,
     user_name: str,
@@ -983,7 +979,8 @@ def _resume_if_unchanged(
             authorized=authorized,
             current=snapshot,
         )
-    elif process.last_status in _PICKED_UP_STATUSES:
+    elif not can_transition(process.last_status, "bulk_resume"):
+        # Process has been picked up by something else after the user was authorized to resume it
         logger.info(f"Cannot resume a {process.last_status.lower()} process", process_id=process_id)
     else:
         resume_process(process, user=user_name, broadcast_func=broadcast_func)

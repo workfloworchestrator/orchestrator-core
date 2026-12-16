@@ -41,6 +41,7 @@ subtypes of `FAILED`: every event that applies to `FAILED` applies to them too.
 | `resume_workflow` | `RESUMED` | `SUSPENDED`, `RESUMED` |
 | `retry_workflow` | `RESUMED` | `WAITING`, the failure statuses, `RESUMED` |
 | `resume` | `RESUMED` | `SUSPENDED`, `WAITING`, `AWAITING_CALLBACK`, the failure statuses, `RESUMED` |
+| `bulk_resume` | `RESUMED` | `WAITING`, the failure statuses |
 | `restart` | `RESUMED` | `RUNNING` |
 | `cancel` | `ABORTED` | every status except `COMPLETED` and `ABORTED` |
 
@@ -55,7 +56,8 @@ The result of `step_failed` depends on the `error_class` of the failed step, whi
 `_default_process_func` only refines the status of a failed *task*; a failed workflow is always `FAILED`.
 
 `resume_workflow` and `retry_workflow` name the authorization callback that guards the action, see `resume_denial`.
-`resume` is the broader set that the executors accept, it includes `AWAITING_CALLBACK`, which the API refuses.
+`bulk_resume` is `retry_workflow` without `RESUMED`: resuming many processes at once skips a process that is already
+resumed. `resume` is the broader set that the executors accept, it includes `AWAITING_CALLBACK`, which the API refuses.
 
 ## Diagram
 <!-- diataxis: reference -->

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.core.api.api_v1.endpoints.processes import _abort_error
+from orchestrator.core.api.api_v1.endpoints.processes import BULK_RESUME_STATUSES, _abort_error
 from orchestrator.core.services.processes import RESUMABLE_STATUSES, can_be_resumed
 from orchestrator.core.workflow import Process, ProcessStatus, StepStatus
 from orchestrator.core.workflows.status_machine import (
@@ -50,6 +50,23 @@ def test_resume_matches_legacy_list(current):
 
 def test_resumable_statuses_constant_is_unchanged():
     assert set(RESUMABLE_STATUSES) == LEGACY_RESUMABLE
+
+
+LEGACY_BULK_RESUMABLE = {
+    ProcessStatus.FAILED,
+    ProcessStatus.WAITING,
+    ProcessStatus.API_UNAVAILABLE,
+    ProcessStatus.INCONSISTENT_DATA,
+}
+
+
+def test_bulk_resume_statuses_constant_is_unchanged():
+    assert set(BULK_RESUME_STATUSES) == LEGACY_BULK_RESUMABLE
+
+
+@pytest.mark.parametrize("current", ALL_STATUSES)
+def test_bulk_resume_matches_legacy_list(current):
+    assert ("bulk_resume" in allowed_events(current)) == (current in LEGACY_BULK_RESUMABLE)
 
 
 @pytest.mark.parametrize("current", ALL_STATUSES)
