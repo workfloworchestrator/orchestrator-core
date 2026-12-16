@@ -141,12 +141,18 @@ def _celery_set_process_status_resumed(process_id: UUID) -> None:
     """Set the process status to RESUMED to show its waiting to be picked up by a worker.
 
     Uses with_for_update to lock the process row, preventing other changes.
+    The row is read again under that lock: a status that the session loaded before the lock does not decide.
     Raises an exception when it can't change to RESUMED to prevent it from being added to the queue.
 
     Args:
         process_id: Process ID to fetch process from DB
     """
-    stmt = select(ProcessTable).where(ProcessTable.process_id == process_id).with_for_update()
+    stmt = (
+        select(ProcessTable)
+        .where(ProcessTable.process_id == process_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     result = db.session.execute(stmt)
     locked_process = result.scalar_one_or_none()
