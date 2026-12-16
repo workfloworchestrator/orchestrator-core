@@ -96,6 +96,7 @@ from orchestrator.core.websocket import (
     websocket_manager,
 )
 from orchestrator.core.workflow import ProcessStat, ProcessStatus, StepList, Workflow
+from orchestrator.core.workflows.status_machine import can_transition
 from pydantic_forms.types import JSON, State
 
 router = APIRouter()
@@ -276,7 +277,7 @@ BULK_RESUME_STATUSES = (
 
 def _abort_error(process: ProcessTable) -> str | None:
     """Return why `process` cannot be aborted, or None when it can."""
-    if process.last_status in (ProcessStatus.COMPLETED, ProcessStatus.ABORTED):
+    if not can_transition(process.last_status, "cancel"):
         return f"Aborting a {process.last_status.lower()} process is not possible"
     return None
 
