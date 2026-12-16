@@ -597,6 +597,34 @@ def step_group(
     return _step_group(name, steps, extract_form, retry_auth_callback, importance)
 
 
+def _step_group_logger(
+    name: str,
+    importance: StepImportance,
+    step_list: StepList,
+    continues_group: bool,
+    step_log_fn: StepLogFuncInternal,
+) -> StepLogFuncInternal:
+    """Return the logger of the sub steps of step group ``name``, which writes them all to the row of the group."""
+
+    def dblogstep(step_: Step, p: Process) -> Process:
+        # The last sub step is not written: the write of the group's own result completes the row. An error of that
+        # write, a lost acknowledgement included, is then handled as for any step, instead of failing the group. It
+        # is recognised by its name, which a wrapper of the sub step keeps.
+        if step_.name == f"{name} - Exit":
+            return p
+        p = p.map(
+            lambda s: (
+                s | {"__sub_step": step_.name, "__step_name_override": name, "__step_importance_override": importance}
+            )
+        )
+        # If this is not the first step to be executed, replace previous state
+        if step_list[0] != step_ or continues_group:
+            p = p.map(lambda s: s | {"__replace_last_state": True})
+        return step_log_fn(step_, p)
+
+    return dblogstep
+
+
 def _step_group(
     name: str,
     steps: StepList,
@@ -613,8 +641,6 @@ def _step_group(
     steps = _extend_step_group_steps(name, steps)
 
     def func(initial_state: State) -> Process:
-        step_log_fn = step_log_fn_var.get()
-
         # If the state names this group and its last sub step, resume from the next sub step. A later step can carry the
         # marker of an earlier group forward in its state: that is not a checkpoint of this group.
         continues_group = _marks_step_group_in_progress(initial_state, name)
@@ -623,23 +649,7 @@ def _step_group(
         else:
             step_list = steps
 
-        def dblogstep(step_: Step, p: Process) -> Process:
-            # The last sub step is not written: the write of the group's own result completes the row. An error of that
-            # write, a lost acknowledgement included, is then handled as for any step, instead of failing the group. It
-            # is recognised by its name, which a wrapper of the sub step keeps.
-            if step_.name == f"{name} - Exit":
-                return p
-            p = p.map(
-                lambda s: (
-                    s
-                    | {"__sub_step": step_.name, "__step_name_override": name, "__step_importance_override": importance}
-                )
-            )
-            # If this is not the first step to be executed, replace previous state
-            if step_list[0] != step_ or continues_group:
-                p = p.map(lambda s: s | {"__replace_last_state": True})
-            return step_log_fn(step_, p)
-
+        dblogstep = _step_group_logger(name, importance, step_list, continues_group, step_log_fn_var.get())
         step_group_start_time = nowtz().timestamp()
         process: Process = Success(initial_state)
         process = _exec_steps(step_list, process, dblogstep)
