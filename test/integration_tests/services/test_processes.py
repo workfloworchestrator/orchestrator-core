@@ -20,12 +20,13 @@ from uuid import uuid4
 
 import pytest
 from pydantic_i18n import PydanticI18n
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from orchestrator.core.api.error_handling import ProblemDetailException
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessStepTable, ProcessSubscriptionTable, ProcessTable, db
 from orchestrator.core.db.database import transactional
+from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.domain.base import SubscriptionModel
 from orchestrator.core.services.executors.threadpool import thread_start_process
 from orchestrator.core.services.processes import (
@@ -36,8 +37,10 @@ from orchestrator.core.services.processes import (
     _db_log_process_ex,
     _db_log_step,
     _get_process,
+    _get_running_processes,
     _run_process_async,
     load_process,
+    marshall_processes,
     resume_process,
     resume_snapshot,
     safe_logstep,
@@ -50,21 +53,25 @@ from orchestrator.core.testing import WorkflowInstanceForTests, run_workflow, st
 from orchestrator.core.utils.errors import ApiException, error_state_to_dict
 from orchestrator.core.workflow import (
     Abort,
+    BranchKind,
     Complete,
     Failed,
     ProcessStat,
     ProcessStatus,
     Skipped,
+    StepImportance,
     StepList,
     StepStatus,
     Success,
     Suspend,
     Waiting,
+    begin,
     done,
     init,
     make_step_function,
     make_workflow,
     step,
+    step_group,
     workflow,
 )
 from orchestrator.core.workflows.removed_workflow import removed_workflow
@@ -861,6 +868,73 @@ def test_process_log_db_step_deduplication(simple_workflow):
     assert p.assignee == Assignee.SYSTEM
 
 
+def test_failure_of_a_step_group_that_replaces_its_row_in_progress_is_a_first_failure_not_a_retry(simple_workflow):
+    """The row of the group was a success before the failure replaced it: the failure is compared with that row."""
+    process_id = uuid4()
+    db.session.add(
+        ProcessTable(
+            process_id=process_id,
+            workflow_id=simple_workflow.workflow_id,
+            last_status=ProcessStatus.CREATED,
+            created_by=SYSTEM_USER,
+        )
+    )
+    db.session.commit()
+    pstat = ProcessStat(process_id, None, None, None, current_user="user")
+    group = step_group("Group", begin >> step("g1")(dict))
+    error_state = {"error": "Commit failed"}
+    _db_log_step(pstat, group, Success({"__step_name_override": "Group", "__step_group": "Group", "__sub_step": "x"}))
+
+    # when the group fails on the row of its Enter sub-step
+    _db_log_step(pstat, group, Failed(error_state))
+
+    # then
+    psteps = _get_process_steps(process_id)
+    assert [(row.name, row.status, row.state) for row in psteps] == [("Group", "failed", error_state)]
+
+    # when the same failure is saved again
+    _db_log_step(pstat, group, Failed(error_state))
+
+    # then that is a retry of the failed row
+    psteps = _get_process_steps(process_id)
+    assert len(psteps) == 1
+    assert psteps[0].state["retries"] == 1
+    assert len(psteps[0].state["completed_at"]) == 1
+
+
+def test_repeated_failure_that_replaces_the_last_state_keeps_its_retry_history_and_takes_the_new_importance(
+    simple_workflow,
+):
+    process_id = uuid4()
+    db.session.add(
+        ProcessTable(
+            process_id=process_id,
+            workflow_id=simple_workflow.workflow_id,
+            last_status=ProcessStatus.CREATED,
+            created_by=SYSTEM_USER,
+        )
+    )
+    db.session.commit()
+    pstat = ProcessStat(process_id, None, None, None, current_user="user")
+    failing_step = make_step_function(lambda: None, "step", None, Assignee.SYSTEM)
+    error_state = {"error": "Soft failure"}
+    _db_log_step(pstat, failing_step, Failed(error_state))
+
+    # when
+    _db_log_step(
+        pstat,
+        failing_step,
+        Failed(error_state | {"__replace_last_state": True, "__step_importance_override": StepImportance.HIGH}),
+    )
+
+    # then
+    psteps = _get_process_steps(process_id)
+    assert len(psteps) == 1
+    assert psteps[0].importance == StepImportance.HIGH
+    assert psteps[0].state["retries"] == 1
+    assert len(psteps[0].state["completed_at"]) == 1
+
+
 def test_safe_logstep(simple_workflow):
     process_id = uuid4()
     p = ProcessTable(
@@ -1312,3 +1386,122 @@ def test_resume_process_full_happy_flow(mock_run_process_async, sample_workflow_
             resume_process(process, user_inputs=[{"test_field_2": "test input 2"}])
             process = _get_process(process_id)
             assert process.last_status == ProcessStatus.COMPLETED
+
+
+def _running_process_whose_latest_step_is(workflow_id, name: str, status: StepStatus, **columns) -> ProcessTable:
+    """Return a `running` process whose latest step of the main log is ``name``, with ``status`` and ``columns``."""
+    process = ProcessTable(
+        process_id=uuid4(), workflow_id=workflow_id, last_status=ProcessStatus.RUNNING, created_by=SYSTEM_USER
+    )
+    db.session.add(process)
+    db.session.flush()
+    db.session.add_all(
+        [
+            ProcessStepTable(process_id=process.process_id, name="earlier", status=StepStatus.SUCCESS, state={}),
+            ProcessStepTable(process_id=process.process_id, name=name, status=status, state={}, **columns),
+        ]
+    )
+    db.session.commit()
+    return process
+
+
+@pytest.mark.parametrize(
+    ("latest_step_status", "columns", "resumed"),
+    [
+        pytest.param(StepStatus.SUCCESS, {}, True, id="plain-step"),
+        pytest.param(StepStatus.WAITING, {}, True, id="plain-waiting-step"),
+        pytest.param(
+            StepStatus.WAITING, {"branch_kind": BranchKind.PARALLEL, "branch_count": 2}, False, id="waiting-fork"
+        ),
+        pytest.param(
+            StepStatus.SUCCESS, {"branch_kind": BranchKind.PARALLEL, "branch_count": 2}, True, id="resolved-fork"
+        ),
+        pytest.param(
+            StepStatus.FAILED, {"branch_kind": BranchKind.PARALLEL, "branch_count": 2}, True, id="failed-fork"
+        ),
+    ],
+)
+def test_unpausing_the_engine_leaves_a_parent_that_is_dispatching_its_branches_alone(
+    simple_workflow, latest_step_status, columns, resumed
+):
+    """A running process whose latest step is a fork row that waits is not resumed: its parent is still dispatching.
+
+    Its parent has not saved the parallel step yet, so the process is `running`. Resuming it would run the parallel
+    group a second time next to that parent.
+    """
+    process = _running_process_whose_latest_step_is(simple_workflow.workflow_id, "step", latest_step_status, **columns)
+    engine_settings = get_engine_settings_table()
+    engine_settings.global_lock = True
+    db.session.commit()
+
+    # when
+    with mock.patch("orchestrator.core.services.processes.resume_process") as resume:
+        marshall_processes(engine_settings, new_global_lock=False)
+
+    # then
+    assert [call.args[0].process_id for call in resume.call_args_list] == ([process.process_id] if resumed else [])
+
+
+def test_the_processes_that_an_unpause_resumes_are_selected_with_one_query(simple_workflow):
+    """The running processes are selected in one query, however many there are, and the waiting fork row is not."""
+    for _ in range(3):
+        _running_process_whose_latest_step_is(simple_workflow.workflow_id, "step", StepStatus.SUCCESS)
+    _running_process_whose_latest_step_is(
+        simple_workflow.workflow_id,
+        "fork",
+        StepStatus.WAITING,
+        branch_kind=BranchKind.PARALLEL,
+        branch_count=2,
+    )
+    statements: list[str] = []
+
+    def record_statement(_connection, _cursor, statement, *_args) -> None:
+        statements.append(statement)
+
+    # when
+    event.listen(db.session.get_bind(), "before_cursor_execute", record_statement)
+    try:
+        processes = _get_running_processes()
+    finally:
+        event.remove(db.session.get_bind(), "before_cursor_execute", record_statement)
+
+    # then
+    assert len(processes) == 3
+    assert len(statements) == 1
+
+
+def test_branch_children_of_another_process_do_not_hide_the_latest_step_of_a_process(simple_workflow):
+    """The branch rows that are excluded from the main log are those of the process itself.
+
+    The waiting fork row of the first process is, as a row, a child of a fork of the second one. That says nothing of
+    the main log of the first process, so its parent is still dispatching and the unpause leaves it alone.
+    """
+    dispatching = _running_process_whose_latest_step_is(
+        simple_workflow.workflow_id, "fork", StepStatus.WAITING, branch_kind=BranchKind.PARALLEL, branch_count=2
+    )
+    other = _running_process_whose_latest_step_is(
+        simple_workflow.workflow_id, "fork", StepStatus.SUCCESS, branch_kind=BranchKind.PARALLEL, branch_count=1
+    )
+
+    def fork_row_of(process):
+        return db.session.scalars(
+            select(ProcessStepTable).where(
+                ProcessStepTable.process_id == process.process_id, ProcessStepTable.name == "fork"
+            )
+        ).one()
+
+    db.session.add(
+        ProcessStepRelationTable(
+            parent_step_id=fork_row_of(other).step_id,
+            child_step_id=fork_row_of(dispatching).step_id,
+            order_id=0,
+            branch_index=0,
+        )
+    )
+    db.session.commit()
+
+    # when
+    running = _get_running_processes()
+
+    # then
+    assert [process.process_id for process in running] == [other.process_id]

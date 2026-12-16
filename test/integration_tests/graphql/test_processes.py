@@ -15,11 +15,13 @@ from http import HTTPStatus
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import update
 
 from orchestrator.core import app_settings
-from orchestrator.core.db import ProcessStepTable, db
+from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
-from orchestrator.core.workflow import BranchKind
+from orchestrator.core.utils.callback_secrets import REDACTED
+from orchestrator.core.workflow import CALLBACK_TOKEN_KEY, BranchKind, ProcessStatus
 from test.integration_tests.config import GRAPHQL_ENDPOINT
 from test.integration_tests.fixtures.workflows import add_soft_deleted_workflows  # noqa: F401
 
@@ -386,6 +388,28 @@ def test_processes_has_filtering(
         assert process["lastStatus"] == "COMPLETED"
 
 
+def test_processes_last_status_awaiting_branches(test_client_graphql, mocked_processes, mocked_processes_resumeall):
+    """A process in AWAITING_BRANCHES is returned with that status and found by a filter on it."""
+    process_id = mocked_processes[0]
+    db.session.execute(
+        update(ProcessTable)
+        .where(ProcessTable.process_id == process_id)
+        .values(last_status=ProcessStatus.AWAITING_BRANCHES)
+    )
+    db.session.commit()
+
+    data = get_processes_query(filter_by=[{"field": "lastStatus", "value": "awaiting_branches"}])
+
+    response = test_client_graphql.post(GRAPHQL_ENDPOINT, content=data, headers={"Content-Type": "application/json"})
+
+    assert HTTPStatus.OK == response.status_code
+    result = response.json()
+    assert "errors" not in result
+    processes = result["data"]["processes"]["page"]
+    assert [process["processId"] for process in processes] == [str(process_id)]
+    assert processes[0]["lastStatus"] == "AWAITING_BRANCHES"
+
+
 def test_processes_filtering_with_invalid_filter(
     test_client_graphql,
     mocked_processes,
@@ -706,6 +730,25 @@ def test_processes_step_importance(test_client_graphql, mocked_processes, mocked
     assert {step["importance"] for step in steps} == {"default"}
 
 
+def _add_fork_with_branch(process_id, fork_state: dict, branch_state: dict) -> None:
+    fork = ProcessStepTable(
+        process_id=process_id,
+        name="Fork",
+        status="success",
+        state=fork_state,
+        branch_count=1,
+        branch_kind=BranchKind.PARALLEL,
+        branches_completed=1,
+    )
+    branch = ProcessStepTable(process_id=process_id, name="Branch", status="success", state=branch_state)
+    db.session.add_all([fork, branch])
+    db.session.flush()
+    db.session.add(
+        ProcessStepRelationTable(parent_step_id=fork.step_id, child_step_id=branch.step_id, order_id=0, branch_index=0)
+    )
+    db.session.commit()
+
+
 @pytest.mark.parametrize(
     "step_fields,expected_child_steps",
     [
@@ -721,22 +764,7 @@ def test_processes_steps_of_parallel_fork(
     """Fork steps only get their branch steps when the query selects `childSteps`, and the query works either way."""
     # given
     process_id = mocked_processes[0]
-    fork = ProcessStepTable(
-        process_id=process_id,
-        name="Fork",
-        status="success",
-        state={},
-        branch_count=1,
-        branch_kind=BranchKind.PARALLEL,
-        branches_completed=1,
-    )
-    branch = ProcessStepTable(process_id=process_id, name="Branch", status="success", state={})
-    db.session.add_all([fork, branch])
-    db.session.flush()
-    db.session.add(
-        ProcessStepRelationTable(parent_step_id=fork.step_id, child_step_id=branch.step_id, order_id=0, branch_index=0)
-    )
-    db.session.commit()
+    _add_fork_with_branch(process_id, fork_state={}, branch_state={})
 
     data = get_processes_state_updates_and_delta(
         filter_by=[{"field": "processId", "value": str(process_id)}], step_fields=step_fields
@@ -752,6 +780,35 @@ def test_processes_steps_of_parallel_fork(
     steps = result["data"]["processes"]["page"][0]["steps"]
     fork_step = next(step for step in steps if step["name"] == "Fork")
     assert fork_step.get("childSteps") == expected_child_steps
+
+
+def test_processes_callback_secrets_are_redacted_from_child_steps(
+    test_client_graphql, mocked_processes, mocked_processes_resumeall
+):
+    """A callback token of a branch step that was copied to another key is redacted from the state and the delta."""
+    # given
+    process_id = mocked_processes[0]
+    token = "s3cr3t-T0ken_value-1234567890abcdefghijklmnop"  # noqa: S105
+    vendor_url = f"https://vendor.example/hook?token={token}"
+    _add_fork_with_branch(process_id, fork_state={}, branch_state={CALLBACK_TOKEN_KEY: token, "vendor_url": vendor_url})
+
+    data = get_processes_state_updates_and_delta(
+        filter_by=[{"field": "processId", "value": str(process_id)}],
+        step_fields="name childSteps { name state stateDelta }",
+    )
+
+    # when
+    response = test_client_graphql.post(GRAPHQL_ENDPOINT, content=data, headers={"Content-Type": "application/json"})
+
+    # then
+    assert HTTPStatus.OK == response.status_code
+    result = response.json()
+    assert "errors" not in result
+    steps = result["data"]["processes"]["page"][0]["steps"]
+    fork_step = next(step for step in steps if step["name"] == "Fork")
+    redacted_state = {"vendor_url": f"https://vendor.example/hook?token={REDACTED}"}
+    assert fork_step["childSteps"] == [{"name": "Branch", "state": redacted_state, "stateDelta": redacted_state}]
+    assert token not in response.text
 
 
 @pytest.mark.parametrize(

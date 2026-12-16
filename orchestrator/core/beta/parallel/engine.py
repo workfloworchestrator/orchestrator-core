@@ -19,12 +19,17 @@ worker executor (``EXECUTOR=celery``).
 
 from __future__ import annotations
 
+from functools import partial
+
 from orchestrator.core.beta.parallel import executor
-from orchestrator.core.beta.parallel.branching import create_fork_step
+from orchestrator.core.beta.parallel.branching import create_fork_step, pending_branch_indices
+from orchestrator.core.services.processes import fork_save_var
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
     BranchSpec,
     Process,
+    Success,
+    Waiting,
     _assert_parallel_step_is_visible,
     process_stat_var,
 )
@@ -38,7 +43,7 @@ class ParallelStepsUnsupportedError(Exception):
 def exec_parallel_branches(
     branching: BranchSpec,
     initial_state: State,
-    seeds: list[State] | None = None,
+    item_seeds: list[State] | None = None,
 ) -> Process:
     """Create the fork step of ``branching`` and dispatch its branches to Celery workers.
 
@@ -48,15 +53,26 @@ def exec_parallel_branches(
     2. A process must be running in this context.
     3. The step must be visible in the workflow's step tree (see :func:`_assert_parallel_step_is_visible`).
 
-    Only then is the fork step created and are the branches dispatched.
+    Only then is the fork step created and are the branches dispatched. Both are committed before the branch tasks
+    are sent: a branch task reads its input from the database, not from its message. A failure while sending raises
+    out of the step, so the step fails and the fork row stays unresolved.
+
+    The branches can all finish before the parent has saved the result of this step, and the process can be aborted
+    meanwhile. The step therefore sets ``fork_save_var`` to
+    :func:`~orchestrator.core.beta.parallel.executor.decide_fork_save`, which the parent's save calls under the lock of
+    the fork row, as its last action before it returns. The process awaits its branches only once the parent has saved.
+
+    A retry inherits the branches of an earlier fork that succeeded. When it inherits every branch, no branch runs:
+    the fork row is created as resolved and the step returns ``Success``, which is saved under the same decision.
 
     Args:
         branching: The branching step to execute.
-        initial_state: The state each branch starts from.
-        seeds: Optional per-branch state overrides (used by ``map_parallel``).
+        initial_state: The state the parallel step got. Each branch starts from it.
+        item_seeds: Optional per-branch item seeds (used by ``map_parallel``).
 
     Returns:
-        The result of dispatching the branches: the parent workflow suspends as ``Waiting``.
+        ``Waiting`` when the branches were sent: the parent workflow suspends while they run. The parent's save may
+        replace it, see ``fork_save_var``. ``Success`` when every branch was inherited, so the workflow continues.
 
     Raises:
         ParallelStepsUnsupportedError: If the executor is not the worker executor.
@@ -76,18 +92,39 @@ def exec_parallel_branches(
     process_id = pstat.process_id
     current_user = pstat.current_user
     # A template kind runs its one list per seed; the other kinds have one list per branch.
-    n_branches = len(seeds) if seeds else len(branching.branches)
+    n_branches = len(item_seeds) if item_seeds else len(branching.branches)
 
     # Refuse to run a parallel step that the workflow's step tree walk cannot see. See
     # _assert_parallel_step_is_visible for why that matters.
     _assert_parallel_step_is_visible(pstat.workflow.steps, branching)
 
-    fork_step_id = create_fork_step(process_id, branching.name, initial_state, n_branches, current_user, branching.kind)
+    # The step logger strips the start time of the step from the state it stores. The fork row and the branch
+    # inputs are stored without going through it, so they leave the key out here.
+    stored_state = {key: value for key, value in initial_state.items() if key != "__last_step_started_at"}
+    fork_step_id = create_fork_step(
+        process_id=process_id,
+        name=branching.name,
+        branch_kind=branching.kind,
+        initial_state=stored_state,
+        item_seeds=item_seeds,
+        n_branches=n_branches,
+        current_user=current_user,
+    )
+
+    branch_indices = pending_branch_indices(fork_step_id, n_branches)
+    # __replace_last_state tells safe_logstep to update the fork row in-place rather than write a separate main-log
+    # row alongside it.
+    result_state = initial_state | {"__replace_last_state": True}
+    save_decision = partial(executor.decide_fork_save, process_id, fork_step_id)
+    if not branch_indices:
+        # Every branch was inherited: the fork row is created as resolved, and the workflow continues in this run.
+        fork_save_var.set(save_decision)
+        return Success(result_state)
 
     from orchestrator.core.services.workflows import get_workflow_by_name
 
     wf_table = get_workflow_by_name(pstat.workflow.name)
     is_task = wf_table.is_task if wf_table else False
-    return executor.dispatch_branches(
-        initial_state, process_id, current_user, fork_step_id, is_task, n_branches, seeds=seeds
-    )
+    executor.dispatch_branches(process_id, fork_step_id, current_user, is_task, branch_indices)
+    fork_save_var.set(save_decision)
+    return Waiting(result_state)

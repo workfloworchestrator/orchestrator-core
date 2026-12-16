@@ -279,6 +279,61 @@ def test_resume_process_returns_none_on_exception(celery_resume_fn, failing_fn):
 
 
 # ---------------------------------------------------------------------------
+# _run_parallel_branch (inner closure) — called by the parallel branch tasks
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=[EXECUTE_PARALLEL_BRANCH_TASK, EXECUTE_PARALLEL_BRANCH_WORKFLOW])
+def celery_parallel_branch_fn(request):
+    """Return the inner branch task closure for the requested task, via the capturing celery pattern."""
+    celery, captured = _make_capturing_celery()
+    with patch("orchestrator.core.services.tasks.register_custom_serializer"):
+        initialise_celery(celery)
+    return captured[request.param]
+
+
+def _arguments_the_dispatcher_sends() -> tuple:
+    """Return the positional arguments ``dispatch_branches`` hands to the Celery task, taken from its ``delay`` call."""
+    from orchestrator.core.beta.parallel.executor import dispatch_branches
+
+    process_id, fork_step_id = uuid4(), uuid4()
+    task = MagicMock()
+    with patch("orchestrator.core.services.tasks.get_celery_task", return_value=task):
+        dispatch_branches(process_id, fork_step_id, "user", False, [1])
+
+    assert task.delay.call_count == 1
+    sent = task.delay.call_args.args
+    assert sent == (process_id, fork_step_id, 1, "user")
+    return sent
+
+
+def test_parallel_branch_task_accepts_the_arguments_the_dispatcher_sends(celery_parallel_branch_fn):
+    """A branch task binds the positional arguments of the dispatcher's message in their order.
+
+    It hands the ids on to the branch executor. The arguments come from the dispatcher itself, so the two sides of
+    the message cannot drift apart unnoticed.
+    """
+    sent = _arguments_the_dispatcher_sends()
+    process_id, fork_step_id, branch_index, user = sent
+
+    with patch("orchestrator.core.services.tasks.executor.run_branch") as mock_run_branch:
+        result = celery_parallel_branch_fn(*sent)
+
+    mock_run_branch.assert_called_once_with(
+        process_id=process_id, fork_step_id=fork_step_id, branch_index=branch_index, current_user=user
+    )
+    assert result == process_id
+
+
+def test_parallel_branch_task_returns_none_on_exception(celery_parallel_branch_fn):
+    """A branch task that fails logs the failure and returns None, as the start and resume tasks do."""
+    with patch("orchestrator.core.services.tasks.executor.run_branch", side_effect=RuntimeError("boom")):
+        result = celery_parallel_branch_fn(*_arguments_the_dispatcher_sends())
+
+    assert result is None
+
+
+# ---------------------------------------------------------------------------
 # CeleryJobWorkerStatus — Celery inspection API edge cases (None, partial, empty)
 # ---------------------------------------------------------------------------
 

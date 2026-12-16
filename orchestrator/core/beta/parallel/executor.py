@@ -15,76 +15,100 @@
 
 Handles:
 - Executing a single branch in a worker task
-- Atomic join counter (UPDATE...RETURNING)
-- Last-finisher detection and parent workflow resumption
+- The join: counting the finished branches under the fork row lock
+- Resolving the fork row and resuming the parent workflow once every branch has finished
+- The parent's side of the same decision: how it saves its result when a join or an abort came first
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from copy import deepcopy
+from functools import partial
+from typing import TypeVar
 from uuid import UUID
 
 import structlog
+from psycopg.errors import SerializationFailure
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
+from structlog.stdlib import BoundLogger
 
 from orchestrator.core.beta.parallel.branching import (
-    collect_branch_results,
+    BranchPauseError,
+    BranchPosition,
+    BranchPositionChangedError,
+    BranchProgress,
+    branch_position,
+    branch_progress,
+    escalate_step_group_failure,
+    log_branch_done,
+    log_branch_paused,
+    log_branch_step_failure,
     make_branch_dblogstep,
-    pending_branch_indices,
     reconstruct_branch,
-    worst_status,
 )
-from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
+from orchestrator.core.db import EngineSettingsTable, ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.db.database import transactional
-from orchestrator.core.services.processes import record_step_outcome
+from orchestrator.core.services.processes import (
+    ForkSave,
+    is_latest_main_log_step,
+    record_step_outcome,
+    set_process_status,
+)
 from orchestrator.core.workflow import (
+    Abort,
+    Complete,
+    Failed,
     Process,
     ProcessStat,
+    ProcessStatus,
     Step,
     StepList,
+    StepLogFuncInternal,
     StepStatus,
     Success,
-    Waiting,
     Workflow,
-    _exec_steps,
+    _can_run_next_step,
+    _exec_step,
     _find_step_by_group_name,
+    _without_engine_paused,
+    cond_bind,
+    done,
     invalidate_status_counts,
+    is_paused,
     process_stat_var,
+    step_log_fn_var,
 )
 from pydantic_forms.types import State
 
 logger = structlog.get_logger(__name__)
 
+#: How often a transaction is tried when the database refuses it with a serialization failure.
+_SERIALIZATION_ATTEMPTS = 5
 
-def _atomic_increment_completed(fork_step_id: UUID) -> tuple[int, int | None]:
-    """Atomically increment branches_completed and return (new_count, branch_count).
+#: The result of the parallel step when the process was stopped before the parent saved it, per status of the process:
+#: aborted by a user, or completed.
+_STOPPED_PROCESS_RESULTS: dict[str, Callable[[State], Process]] = {
+    ProcessStatus.ABORTED: Abort,
+    ProcessStatus.COMPLETED: Complete,
+}
 
-    Uses UPDATE...RETURNING for atomic last-finisher detection, avoiding an extra SELECT. Does not commit: the row
-    lock taken by the UPDATE is held until :func:`run_branch` commits, so the last finisher can update the fork
-    row in the same transaction.
-    """
-    stmt = (
-        update(ProcessStepTable)
-        .where(ProcessStepTable.step_id == fork_step_id)
-        .values(branches_completed=ProcessStepTable.branches_completed + 1)
-        .returning(ProcessStepTable.branches_completed, ProcessStepTable.branch_count)
-    )
-    result = db.session.execute(stmt)
-    completed, total = result.one()
-    return completed, total
+T = TypeVar("T")
 
 
-def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: int) -> tuple[Step, StepList, Workflow]:
-    """Derive the parallel step, its branch step list, and the workflow from the fork step in DB.
+def _resolve_parallel_step_from_db(fork_step_id: UUID, process_id: UUID) -> tuple[Step, Workflow]:
+    """Derive the parallel step and the workflow from the fork step in DB.
 
     The fork step's ``name`` stores the parallel group name, and the process's
     workflow relationship provides the workflow key. This avoids passing workflow
     metadata through the Celery task arguments.
 
-    An unknown fork step is rejected here with ``ValueError``, before the branch runs.
+    An unknown fork step is rejected here with ``ValueError``.
 
     Returns:
-        (parallel_step, branch_step_list, workflow)
+        (parallel_step, workflow)
     """
     from orchestrator.core.workflows import get_workflow
 
@@ -108,114 +132,511 @@ def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: 
     if parallel_step is None:
         raise ValueError(f"Parallel group '{parallel_group_name}' not found in workflow '{workflow_key}'")
 
+    return parallel_step, wf
+
+
+def _resolve_branch_from_db(fork_step_id: UUID, process_id: UUID, branch_index: int) -> tuple[Step, StepList, Workflow]:
+    """Derive the parallel step, its branch step list, and the workflow from the fork step in DB.
+
+    An unknown fork step is rejected here with ``ValueError``, before the branch runs.
+
+    Returns:
+        (parallel_step, branch_step_list, workflow)
+    """
+    parallel_step, wf = _resolve_parallel_step_from_db(fork_step_id, process_id)
     return parallel_step, reconstruct_branch(parallel_step, branch_index), wf
 
 
-def run_branch(
-    *,
-    process_id: UUID,
-    branch_index: int,
-    fork_step_id: UUID,
-    initial_state: State,
-    current_user: str,
-    seed_state: State | None = None,
-) -> None:
+def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, current_user: str) -> None:
     """Execute a single parallel branch in a distributed worker.
 
-    Derives the parallel step and its branch step list from the fork step in DB,
-    then executes the branch with DB logging. After execution, atomically
-    increments the completed counter. If this is the last branch, collects all
-    results and resolves the fork step.
+    Derives the parallel step and its branch step list from the fork step in DB, then runs the branch with DB
+    logging. After its last step the branch writes a Done row, from the result of that step, so with exactly the
+    state the step left; a failed step ends the branch on its failed row. Then the branch calls :func:`_join`.
 
-    The increment and, for the last branch, the fork update run in one
-    transaction that is committed exactly once. After that commit, the parent
-    workflow is resumed when every branch succeeded. When the group did not
-    succeed, its outcome is recorded on the process instead, so the parent is not
-    resumed and cannot dispatch the branch again.
+    A branch of a process that was stopped (aborted or completed) runs nothing more: it checks the status of the
+    process, read again, when it starts and before each step, writes no row and does not join. A step that is running
+    always finishes.
+
+    A branch checks that the workflow engine is not paused before each step. When it is, the branch writes a Paused row
+    with its current state instead, and joins: a paused branch is not finished, so the fork stays in flight. A step
+    that is running always finishes. The Paused row is written under the lock of the fork row, after the lock of the
+    engine is read again, see :func:`_log_pause`. An unpause sends the branch again after it wrote a Resumed row, see
+    :func:`orchestrator.core.beta.parallel.pause.resume_paused_branches`, and the branch continues after the last step
+    before the Paused row, with the state of that step.
+
+    A branch task can be delivered more than once. A branch that is done, failed or paused has nothing left to run: its
+    task only joins, which counts the branch once and does nothing when the fork row is resolved already, and it also
+    completes the join of a worker that died after it wrote the last row of its branch. A branch that a worker left
+    unfinished continues after the last step of its latest attempt, with the state of that step.
+
+    When writing the log transaction of a step fails, at a flush or at the commit, the transaction is rolled back and
+    the failure is written as the row of that step, once, in a new transaction; the branch is then failed and joins. The
+    Done row is handled the same way. An exception that is not a failure to write a row (for example a step that
+    returns a result a branch does not support) fails the branch at the step that raised, unless that step has its row
+    after all (a commit whose acknowledgement was lost, or a row that another worker running the same branch wrote),
+    see :func:`_recover_branch`. When the failed row cannot be written either, the task logs it and does not join: the
+    branch stays at its last durable position, which is pending when no step row was written, and a redelivery
+    continues from there.
+
+    Two workers can run the same unfinished branch at the same time. Every row is written only right after the row
+    its worker expects to be the latest, and the database keeps one row per position of a branch, so neither writes a
+    row behind or after a row of the other; the one whose write is refused goes on after the rows of the other.
+
+    Raises:
+        ValueError: If the fork step is unknown, or has no Start row for the branch.
     """
     parallel_step, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
-    parallel_group_name = parallel_step.name
+    position = branch_position(fork_step_id, branch_index, branch)
+    if _process_was_stopped(process_id):
+        logger.info(
+            "The process was stopped, the branch does not run",
+            branch_index=branch_index,
+            parallel_group=parallel_step.name,
+        )
+        return
+    if position.progress.is_stopped:
+        logger.info("Branch has no step to run", branch_index=branch_index, parallel_group=parallel_step.name)
+        _join(process_id, fork_step_id, current_user)
+        return
 
-    # process_stat_var is how the engine knows this process when a branch runs a nested parallel step:
-    # exec_parallel_branches reads process_id, current_user and workflow.name from it to create a fork row and
-    # dispatch its branches to Celery workers. state and log are placeholders, because the
-    # branch runs its own step list (and its own step log) rather than the workflow's.
+    # A step finds its process and its user in process_stat_var, in a branch as in the workflow itself. state and log
+    # are placeholders, because the branch runs its own step list (and its own step log) rather than the workflow's.
     pstat = ProcessStat(
         process_id=process_id,
         workflow=wf,
-        state=Success(initial_state),
+        state=Success(position.state),
         log=wf.steps,
         current_user=current_user,
     )
     process_stat_var.set(pstat)
 
-    branch_state = deepcopy(initial_state)
-    dblogstep = make_branch_dblogstep(process_id, fork_step_id, branch_index, current_user, seed_state=seed_state)
-    try:
-        _exec_steps(branch, Success(branch_state), dblogstep)
-    except Exception as e:
-        logger.error(
-            "Worker branch execution failed",
-            branch_index=branch_index,
-            parallel_group=parallel_group_name,
-            error=str(e),
-        )
-
-    with transactional(db, logger):
-        completed, total = _atomic_increment_completed(fork_step_id)
-        is_last_branch = total is not None and completed >= total
-
-        logger.info(
-            "Branch completed",
-            branch_index=branch_index,
-            completed=completed,
-            total=total,
-            parallel_group=parallel_group_name,
-        )
-
-        worst = _resolve_fork_step(fork_step_id=fork_step_id, initial_state=initial_state) if is_last_branch else None
-        if worst is not None:
-            record_step_outcome(process_id, parallel_step, worst)
-
-    if not is_last_branch:
-        return
-
-    # The commit above is the hand-off point. Only a successful group is resumed; any other outcome is recorded on
-    # the process, so a resume cannot dispatch the failed branch again.
-    if worst is None:
-        _resume(process_id, current_user)
-    elif worst.isfailed():
-        invalidate_status_counts()
+    if _run_branch_steps(process_id, fork_step_id, branch_index, branch, position, current_user):
+        _join(process_id, fork_step_id, current_user)
 
 
-def _resolve_fork_step(
-    *,
+def _run_branch_steps(
+    process_id: UUID,
     fork_step_id: UUID,
-    initial_state: State,
-) -> Process | None:
-    """Called by the last-finishing branch to resolve the parallel block in the DB.
+    branch_index: int,
+    branch: StepList,
+    position: BranchPosition,
+    current_user: str,
+) -> bool:
+    """Run the steps of ``branch`` from ``position`` and end the branch with its Done row, or stop it with a Paused row.
+
+    The steps run one at a time, so the step this invocation attempts is always known. After its last step the
+    branch writes its Done row, from the result of that step; a step that does not let the branch go on (see
+    :func:`_can_run_next_step`) is the end of the branch, and so is a step that the paused engine did not run, which
+    leaves a Paused row (see :func:`_exec_branch_step`). A step catches its own failure, so what escapes is not a
+    failure of a step. It is the log transaction of the attempted row (the flush of its rows or the commit, also of the
+    Done row), or the conversion of a step's result before that result is logged. :func:`_recover_branch` then decides
+    from the rows, and the branch goes on from the position it returns, with a step logger created there.
+
+    A branch of a process that was stopped is stopped before its next step, without a row.
+
+    Returns:
+        Whether the branch has ended or paused and can join: ``False`` when the row that ends it could not be written,
+        which is logged, and when the process was stopped.
+    """
+    new_dblogstep = partial(make_branch_dblogstep, process_id, fork_step_id, branch_index, current_user)
+    consolelogger = cond_bind(logger, position.state, "reporter", "created_by")
+    # A copy of the state, here and where the branch goes on from a recovered position: it is the dict of a row that the
+    # session holds, which a step that changes its input in place must not change.
+    result: Process = Success(deepcopy(position.state))
+    index, dblogstep = position.steps_done, new_dblogstep(position.order_id)
+    with _step_groups_log_through(dblogstep):
+        while _can_run_next_step(result):
+            if _process_was_stopped(process_id):
+                logger.info("The process was stopped, the branch stops", branch_index=branch_index)
+                return False
+            writes_done_row = index >= len(branch)
+            step_ = done[0] if writes_done_row else branch[index]
+            try:
+                result = (
+                    log_branch_done(dblogstep, result)
+                    if writes_done_row
+                    else _exec_branch_step(fork_step_id, result, step_, dblogstep, consolelogger)
+                )
+            except Exception as e:
+                _log_branch_write_error(branch_index, step_, e)
+                recovered = _recover_branch(fork_step_id, branch_index, branch, new_dblogstep, step_, index, e)
+                if recovered is None:
+                    logger.error("The branch stays unfinished", branch_index=branch_index, step_name=step_.name)
+                    return False
+                if recovered.progress.is_stopped:
+                    return True
+                result, index, dblogstep = (
+                    Success(deepcopy(recovered.state)),
+                    recovered.steps_done,
+                    new_dblogstep(recovered.order_id),
+                )
+                step_log_fn_var.set(dblogstep)
+                continue
+            index += 1
+    return True
+
+
+def _process_was_stopped(process_id: UUID) -> bool:
+    """Return whether the process was aborted or has completed, from its status read again: its branches stop."""
+    status = db.session.scalar(select(ProcessTable.last_status).where(ProcessTable.process_id == process_id))
+    return status in _STOPPED_PROCESS_RESULTS
+
+
+def _exec_branch_step(
+    fork_step_id: UUID, process: Process, step_: Step, dblogstep: StepLogFuncInternal, consolelogger: BoundLogger
+) -> Process:
+    """Execute ``step_`` for a branch, and write the Paused row of the branch when the paused engine did not run it.
+
+    The result of a step that was not run carries the marker that :func:`is_paused` tests for, which stops the step
+    loop of the branch. When the engine was unpaused meanwhile, see :func:`_log_pause`, the step is offered again.
+    """
+    result = _exec_step(process, step_, escalate_step_group_failure(dblogstep), consolelogger)
+    if is_paused(result) and not _log_pause(fork_step_id, dblogstep, result):
+        return _exec_branch_step(fork_step_id, _without_engine_paused(result), step_, dblogstep, consolelogger)
+    return result
+
+
+def _log_pause(fork_step_id: UUID, dblogstep: StepLogFuncInternal, paused: Process) -> bool:
+    """Write the Paused row of a branch, unless the engine is not paused any more, and return whether it was written.
+
+    The engine's lock was read by the step that did not run, in a transaction that ended before this one. An unpause
+    that came in between finds no Paused row to resume, so the row is written under the lock of the fork row, which
+    that unpause takes as well, and only when the lock of the engine is still set when it is read again: the unpause
+    cleared it before it took the fork lock. At `REPEATABLE READ` that read can come from a snapshot from before the
+    unpause, so the fork row is updated as well, without a change: an unpause that waited for the fork lock is refused
+    it with a serialization failure and reads the Paused row when it tries again.
+
+    Raises:
+        BranchPositionChangedError: If the position of the row was taken by another worker.
+        BranchPauseError: If the row could not be written for another reason: the branch stays at its last durable
+            position, as no step failed.
+    """
+    try:
+        with transactional(db, logger):
+            # Only the lock is tried again after a serialization failure: the logger has taken its position when it
+            # wrote the row, so the write cannot be replayed.
+            retry_on_serialization_failure(partial(lock_row, ProcessStepTable, fork_step_id))
+            if not db.session.scalar(select(EngineSettingsTable.global_lock)):
+                logger.info("The workflow engine is not paused any more, the branch goes on")
+                return False
+            touch_fork_row(fork_step_id)
+            log_branch_paused(dblogstep, paused)
+            return True
+    except BranchPositionChangedError:
+        raise
+    except Exception as e:
+        raise BranchPauseError(str(e)) from e
+
+
+def touch_fork_row(fork_step_id: UUID) -> None:
+    """Update the fork row without a change, so that a transaction at `REPEATABLE READ` that locks it later is refused.
+
+    A transaction that took its snapshot before this one commits is refused the row lock with a serialization failure,
+    which makes it read again. A pause and an unpause both do this, so that neither acts on a read that the other made
+    stale.
+    """
+    db.session.execute(
+        update(ProcessStepTable)
+        .where(ProcessStepTable.step_id == fork_step_id)
+        .values(branches_completed=ProcessStepTable.branches_completed)
+    )
+
+
+@contextmanager
+def _step_groups_log_through(dblogstep: StepLogFuncInternal) -> Iterator[None]:
+    """Let the step groups of a branch log through ``dblogstep``, the step logger of the branch, for the block.
+
+    A step group reads its logger from ``step_log_fn_var``. The branch task sets no other logger, so without this a
+    group finds none on a fresh worker, and the logger of another process on a worker that ran one before. The branch
+    sets the variable again when it creates a new logger. The value from before the block is restored afterwards.
+    """
+    token = step_log_fn_var.set(dblogstep)
+    try:
+        yield
+    finally:
+        step_log_fn_var.reset(token)
+
+
+def _log_branch_write_error(branch_index: int, step_: Step, error: Exception) -> None:
+    """Log what escaped the attempted row of a branch: a row of another worker at its position is no failure."""
+    if isinstance(error, BranchPositionChangedError):
+        logger.info("Another worker wrote a row of the branch first", branch_index=branch_index, step_name=step_.name)
+    else:
+        logger.error(
+            "Worker branch execution failed", branch_index=branch_index, step_name=step_.name, error=str(error)
+        )
+
+
+def _recover_branch(
+    fork_step_id: UUID,
+    branch_index: int,
+    branch: StepList,
+    new_dblogstep: Callable[[int], StepLogFuncInternal],
+    step_: Step,
+    index: int,
+    error: Exception,
+) -> BranchPosition | None:
+    """Recover a branch whose row for ``step_``, the step at ``index`` (``len(branch)`` for the Done row), raised.
+
+    The rows only tell what recovery is needed. When the branch has a row for the attempted step, or has ended or
+    paused, that row is durable: the commit succeeded and its acknowledgement was lost, or another worker that runs the
+    same branch wrote it. The attempted step did not fail then, and the branch goes on after its latest row. A step
+    group that is in progress at the attempted position is the same: when the write that raised is a position
+    conflict, another worker wrote that row, and the group goes on from it instead of being failed over the row of the
+    other worker. So is a position conflict with a Paused or a Resumed row, which an unpause wrote.
+    A Paused row that could not be written is no failed step, as the step did not run: the branch stays at its last
+    durable position. Otherwise the attempted step is written as failed, at the position read here: when another worker
+    wrote a row there in the meantime, also one that the transaction of this read cannot see, the database refuses that
+    write (see :func:`make_branch_dblogstep`), and the rows decide again.
+
+    Returns:
+        The position of the branch to go on from, which has ended when the failed row was written, or ``None`` when
+        the failed row could not be written: the branch then stays at its last durable position.
+    """
+    db.session.rollback()
+    position = branch_position(fork_step_id, branch_index, branch)
+    if _attempted_step_did_not_fail(position, index, error):
+        logger.info("The branch has a row for the step already, it goes on after it", branch_index=branch_index)
+        return position
+    if isinstance(error, BranchPauseError):
+        return None
+    try:
+        log_branch_step_failure(
+            new_dblogstep(position.order_id), step_, error, replaces_latest_row=position.step_group_in_progress
+        )
+    except BranchPositionChangedError:
+        logger.info("Another worker wrote a row of the branch first", branch_index=branch_index, step_name=step_.name)
+        return _recover_branch(fork_step_id, branch_index, branch, new_dblogstep, step_, index, error)
+    except Exception:
+        logger.exception("Failed to save the failure of a branch step", step_name=step_.name, branch_index=branch_index)
+        return None
+    return branch_position(fork_step_id, branch_index, branch)
+
+
+def _attempted_step_did_not_fail(position: BranchPosition, index: int, error: Exception) -> bool:
+    """Return whether the rows of a branch show that the attempted step at ``index`` did not fail.
+
+    The branch has a row for it, or has ended or paused. Otherwise it is a position conflict with a row that no step of
+    the branch wrote, or with the row of a step group in progress: those are conflicts, not failures of the step.
+    """
+    is_conflict = isinstance(error, BranchPositionChangedError)
+    return (
+        position.progress.is_stopped
+        or position.steps_done > index
+        or (is_conflict and (position.step_group_in_progress or position.latest_row_is_marker))
+    )
+
+
+def _failed_branch(
+    fork_step: ProcessStepTable, progress: dict[int, tuple[BranchProgress, UUID]]
+) -> tuple[int, ProcessStepTable] | None:
+    """Return the index and the latest row of the failed branch with the lowest index, or ``None`` when none failed.
+
+    The row is loaded here, and only for that branch: the classification of the branches loads no state.
+    """
+    return next(
+        (
+            (branch_index, db.session.get_one(ProcessStepTable, progress[branch_index][1]))
+            for branch_index in range(fork_step.branch_count)
+            if progress[branch_index][0] is BranchProgress.FAILED
+        ),
+        None,
+    )
+
+
+def _resolve_fork_step(fork_step: ProcessStepTable, progress: dict[int, tuple[BranchProgress, UUID]]) -> Process | None:
+    """Resolve the parallel block in the DB, once every branch has finished.
 
     The fork row IS the main-log entry for the parallel step (see ``_main_log_steps``),
-    so resolving the parallel block means updating only that row. For failures, propagate
-    the worst branch's error state so it's visible on the main log; for successes, keep
-    the pre-parallel state.
+    so resolving the parallel block means updating only that row. When a branch failed, the group fails: the fork row
+    takes the state of the failed branch with the lowest index as it is, so its error is visible on the main log.
+    Otherwise the fork row keeps the state it was created with: the state the parallel step got, without the item seed
+    of any branch. ``progress`` is what the join counted, so counting and resolving use the same classification of the
+    branches.
 
-    Returns the worst branch result, or ``None`` when every branch succeeded.
+    Returns the failure of the group to record on the process (see :func:`_failure_of_branch`), or ``None`` when every
+    branch succeeded.
 
-    Does not commit: the caller commits the fork update together with the branch
-    increment, and records the group's outcome or resumes the parent workflow afterwards.
+    Does not commit: the caller commits the fork update together with the count of finished branches, and records the
+    group's outcome or resumes the parent workflow afterwards.
     """
-    fork_step = db.session.get_one(ProcessStepTable, fork_step_id)
+    failed_branch = _failed_branch(fork_step, progress)
+    if failed_branch is None:
+        fork_step.status = StepStatus.SUCCESS
+        return None
 
-    worst = worst_status(list(collect_branch_results(fork_step_id).values()))
+    branch_index, failed_row = failed_branch
+    fork_step.status = StepStatus.FAILED
+    fork_step.state = failed_row.state
+    return _failure_of_branch(branch_index, failed_row)
 
-    resolved_status = worst.status if worst else StepStatus.SUCCESS
-    resolved_state = worst.unwrap() if worst else initial_state
 
-    fork_step.status = resolved_status
-    fork_step.state = resolved_state
+def _failure_of_branch(branch_index: int, failed_row: ProcessStepTable) -> Failed:
+    """Return the failure of the group that is recorded on the process, built from the row a branch failed on.
 
-    return worst
+    The process keeps the error as a string and cuts it. The state of a branch row is the state of any step, though: a
+    step that returned `Abort` or `Waiting` can carry a non-string ``error`` or ``traceback``. Both are converted, and
+    only a row without an error is named after its branch. The row itself keeps its state as it is.
+    """
+    state = dict(failed_row.state)
+    error = state.get("error")
+    state["error"] = f"Branch {branch_index} failed" if error is None else str(error)
+    if "traceback" in state and not isinstance(state["traceback"], str):
+        state["traceback"] = str(state["traceback"])
+    return Failed(state)
+
+
+def retry_on_serialization_failure(attempt: Callable[[], T]) -> T:
+    """Return what ``attempt`` returns, calling it again when the database refuses it with a serialization failure.
+
+    A database at `REPEATABLE READ` refuses a row lock on a row that another transaction changed after the snapshot of
+    this one. The refused transaction is rolled back, so the next attempt starts in a new transaction with a new
+    snapshot, and the failure of the last attempt is raised. ``attempt`` must therefore write nothing before it takes
+    the lock, and decide on what it reads again under that lock (see :func:`lock_row`): the rollback discards the
+    transaction, with whatever the session read in it before.
+    """
+    for attempt_number in range(1, _SERIALIZATION_ATTEMPTS):
+        try:
+            return attempt()
+        except OperationalError as e:
+            if not isinstance(e.orig, SerializationFailure):
+                raise
+            db.session.rollback()
+            logger.info("The database refused the transaction, trying again", attempt=attempt_number)
+    return attempt()
+
+
+def lock_row(model: type[T], primary_key: UUID) -> T:
+    """Return the row of ``model`` with ``primary_key``, read again under a row lock.
+
+    The decision that follows does not depend on what this session read before the lock. The lock is ``FOR NO KEY
+    UPDATE``, not ``FOR UPDATE``: it still excludes every other transaction that takes it, which is what serializes the
+    join, the parent's save and the pause and unpause, but it leaves alone the ``FOR KEY SHARE`` lock that the foreign
+    keys of a branch's rows take on the process row and on the fork row, in that order. A ``FOR UPDATE`` on the fork row
+    and then on the process row would deadlock with a branch that sits between those two inserts.
+    """
+    return db.session.get_one(model, primary_key, with_for_update={"key_share": True}, populate_existing=True)
+
+
+def _join(process_id: UUID, fork_step_id: UUID, current_user: str) -> None:
+    """Count the finished branches of a fork and, when every branch has finished, resolve the fork and continue.
+
+    Every branch that is done or failed counts as finished, which makes the count the same for a branch task that is
+    delivered twice. It is written to ``branches_completed``. The fork row is resolved only when every branch has
+    finished and the fork row is still ``waiting``: a join that finds it resolved does nothing more.
+
+    The join continues the workflow only when the parent has saved that it awaits its branches, which the process row
+    tells, and the fork is the latest row of the main log of the process: after a retry the process awaits a newer
+    fork, which this join leaves alone. Until the parent has saved, it has not saved the result of the parallel step,
+    and a continuation would be refused or overwritten by that save. The join then leaves the continuation to the
+    parent, which finds the fork row resolved, see :func:`decide_fork_save`.
+
+    The count, the resolution and the outcome on the process are committed in one transaction. After that commit the
+    parent workflow is resumed when every branch succeeded. When the group did not succeed, its outcome is recorded on
+    the process instead, so the parent is not resumed and cannot dispatch the branch again. The transaction is tried
+    again when the database refuses it with a serialization failure, so a resume is only asked for after a commit.
+    """
+    parallel_step, _ = _resolve_parallel_step_from_db(fork_step_id, process_id)
+
+    after_commit = retry_on_serialization_failure(
+        partial(_join_transaction, process_id, fork_step_id, current_user, parallel_step)
+    )
+    if after_commit is not None:
+        after_commit()
+
+
+def _join_transaction(
+    process_id: UUID, fork_step_id: UUID, current_user: str, parallel_step: Step
+) -> Callable[[], None] | None:
+    """Run the transaction of :func:`_join`.
+
+    The fork row is locked first and the process row after it, which is the order of the parent's save.
+
+    Returns:
+        What the join does after the commit: resume the parent, or tell the clients that the group failed. ``None``
+        when the join continues nothing.
+    """
+    with transactional(db, logger):
+        fork_step = lock_row(ProcessStepTable, fork_step_id)
+        progress = branch_progress(fork_step_id)
+        fork_step.branches_completed = sum(
+            progress[branch_index][0].is_finished
+            for branch_index in range(fork_step.branch_count)
+            if branch_index in progress
+        )
+        logger.info(
+            "Branch finished",
+            completed=fork_step.branches_completed,
+            total=fork_step.branch_count,
+            parallel_group=parallel_step.name,
+        )
+        if fork_step.branches_completed != fork_step.branch_count or fork_step.status != StepStatus.WAITING:
+            return None
+
+        failure = _resolve_fork_step(fork_step, progress)
+        process = lock_row(ProcessTable, process_id)
+        is_awaited = is_latest_main_log_step(fork_step)
+        if process.last_status != ProcessStatus.AWAITING_BRANCHES or not is_awaited:
+            logger.info(
+                "The process does not await this group, it is left as it is",
+                parallel_group=parallel_step.name,
+                process_status=process.last_status,
+                is_latest_main_log_step=is_awaited,
+            )
+            return None
+
+        if failure is not None:
+            record_step_outcome(process_id, parallel_step, failure)
+            return invalidate_status_counts
+        # The process awaits its branches, which no resume accepts. It is resumed, which the RESUME executor
+        # accepts, in the same transaction as the fork row it resumes for.
+        set_process_status(process, ProcessStatus.RESUMED)
+    return partial(_resume, process_id, current_user)
+
+
+def decide_fork_save(process_id: UUID, fork_step_id: UUID) -> ForkSave:
+    """Decide how the parent saves the result of its parallel step, under the lock of the fork row.
+
+    The result is ``Waiting``, or ``Success`` when the fork row was created resolved because every branch was inherited
+    from an earlier fork. The parent calls this when it saves that result, before it writes anything, see
+    ``fork_save_var``. It locks the fork row, then reads the process row fresh under its lock: the order of the join.
+    The decision is:
+
+    - The process was stopped meanwhile (it was aborted, or it completed): nothing is written and the workflow does not
+      continue. The result of the step is the terminal state, with the state of the fork row, and no process update
+      records it: that status stands, and so does every row.
+    - The fork row is still ``waiting``: the result is saved on the fork row, and the process awaits its branches.
+    - The fork row is resolved: the step succeeded with the state of the fork row, so the workflow continues in this
+      run, or it failed with the failure of the group, built as the join builds it. When a join resolved it after the
+      parent's ``Waiting`` result was produced, that result is replaced and the fork row is left as the join wrote it.
+      When it was created resolved because every branch was inherited, the parent's own ``Success`` is saved on it,
+      see ``_take_fork_save``.
+
+    Both locks are taken first in the transaction of the parent's save, so the decision is tried again after a
+    serialization failure at `REPEATABLE READ`, see :func:`retry_on_serialization_failure`. A serialization failure
+    that comes later in that transaction (the update of the process, the commit) is not replayed: it fails the parent,
+    as it fails any step that is saved at `REPEATABLE READ`.
+    """
+    return retry_on_serialization_failure(partial(_decide_fork_save, process_id, fork_step_id))
+
+
+def _decide_fork_save(process_id: UUID, fork_step_id: UUID) -> ForkSave:
+    """Take the decision of :func:`decide_fork_save` in a single attempt."""
+    fork_step = lock_row(ProcessStepTable, fork_step_id)
+    process = lock_row(ProcessTable, process_id)
+    if process.last_status in _STOPPED_PROCESS_RESULTS:
+        logger.info("The process was stopped before the parent saved the group", process_status=process.last_status)
+        return ForkSave(fork_step, _STOPPED_PROCESS_RESULTS[process.last_status](fork_step.state), records_result=False)
+    if fork_step.status == StepStatus.WAITING:
+        return ForkSave(fork_step)
+
+    logger.info("A join resolved the group before the parent saved it", group_status=fork_step.status)
+    if fork_step.status == StepStatus.SUCCESS:
+        return ForkSave(fork_step, Success(fork_step.state))
+    failed_branch = _failed_branch(fork_step, branch_progress(fork_step_id))
+    failure = _failure_of_branch(*failed_branch) if failed_branch is not None else Failed(fork_step.state)
+    return ForkSave(fork_step, failure)
 
 
 def _resume(process_id: UUID, user: str) -> None:
@@ -240,21 +661,18 @@ def _resume(process_id: UUID, user: str) -> None:
 
 
 def dispatch_branches(
-    initial_state: State,
     process_id: UUID,
-    current_user: str,
     fork_step_id: UUID,
+    current_user: str,
     is_task: bool,
-    n_branches: int,
-    seeds: list[State] | None = None,
-) -> Process:
-    """Submit the branches of a fork that have not succeeded yet as worker tasks and return Waiting.
+    branch_indices: list[int],
+) -> None:
+    """Submit the branches at ``branch_indices`` of a fork as worker tasks.
 
-    The parent workflow suspends (Waiting). Each branch executes in its own worker
-    task. The last finisher detects completion via an atomic counter. It resumes
-    the parent workflow when every branch succeeded; otherwise it records the
-    outcome of the group on the process, see :func:`run_branch`. Picks the task or
-    workflow queue based on ``is_task``.
+    A branch task carries only ids: it reads the parallel step and the input of its branch from the fork step. The
+    last branch to finish joins the group: once the parent has saved, it resumes the parent workflow when every branch
+    succeeded and otherwise records the outcome of the group on the process, see :func:`_join`. Picks the task
+    or workflow queue based on ``is_task``.
     """
     from orchestrator.core.services.tasks import (
         EXECUTE_PARALLEL_BRANCH_TASK,
@@ -265,18 +683,5 @@ def dispatch_branches(
     task_name = EXECUTE_PARALLEL_BRANCH_TASK if is_task else EXECUTE_PARALLEL_BRANCH_WORKFLOW
     trigger_task = get_celery_task(task_name)
 
-    for idx in pending_branch_indices(fork_step_id, n_branches):
-        branch_initial = (initial_state | seeds[idx]) if seeds else initial_state
-        seed = seeds[idx] if seeds else None
-        trigger_task.delay(process_id, idx, fork_step_id, branch_initial, current_user, seed)
-
-    # __replace_last_state tells safe_logstep to update the fork row in-place
-    # rather than write a separate Waiting main-log row alongside it.
-    return Waiting(
-        initial_state
-        | {
-            "__parallel_waiting": True,
-            "__fork_step_id": str(fork_step_id),
-            "__replace_last_state": True,
-        }
-    )
+    for branch_index in branch_indices:
+        trigger_task.delay(process_id, fork_step_id, branch_index, current_user)

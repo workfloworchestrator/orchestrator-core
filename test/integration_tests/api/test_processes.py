@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import pytest
 from inline_snapshot import snapshot
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.api_v1.endpoints.processes import get_auth_callbacks
@@ -384,6 +384,22 @@ def test_abort_finished_process(test_client, started_process, process_status):
     assert test_client.get(f"/api/processes/{started_process}").json()["last_status"] == process_status
 
 
+def test_awaiting_branches_process_can_be_aborted(test_client, started_process):
+    # An UPDATE statement, not the ORM: a ProcessTable left in the session gets its subscriptions loaded by the
+    # abort, and the test_workflow teardown cannot delete those.
+    db.session.execute(
+        update(ProcessTable)
+        .where(ProcessTable.process_id == started_process)
+        .values(last_status=ProcessStatus.AWAITING_BRANCHES)
+    )
+    db.session.commit()
+
+    response = test_client.put(f"/api/processes/{started_process}/abort")
+
+    assert HTTPStatus.NO_CONTENT == response.status_code
+    assert "aborted" == test_client.get(f"/api/processes/{started_process}").json()["last_status"]
+
+
 def test_new_process_invalid_body(test_client, long_running_workflow):
     response = test_client.post(f"/api/processes/{long_running_workflow}", json=[{"wrong": "body"}])
     assert HTTPStatus.BAD_REQUEST == response.status_code
@@ -475,6 +491,18 @@ def test_resume_with_incorrect_workflow_status(test_client, started_process):
     excuted_steps_after = [step for step in process_info_after["steps"] if step.get("executed")]
     assert len(excuted_steps_after) == len(excuted_steps_before)
     assert process_info_after["last_status"] == "running"
+
+
+def test_resume_endpoint_refuses_awaiting_branches(test_client, started_process):
+    process = db.session.get(ProcessTable, started_process)
+    process.last_status = ProcessStatus.AWAITING_BRANCHES
+    db.session.commit()
+
+    response = test_client.put(f"/api/processes/{started_process}/resume", json=[{}])
+
+    assert HTTPStatus.CONFLICT == response.status_code
+    assert "awaiting_branches" in response.json()["detail"]
+    assert db.session.get(ProcessTable, started_process).last_status == ProcessStatus.AWAITING_BRANCHES
 
 
 @pytest.mark.parametrize(

@@ -21,27 +21,43 @@ stays in stable code (the step tree walk and the group-name check) are tested in
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 from orchestrator.core.beta.parallel import map_parallel, parallel
-from orchestrator.core.beta.parallel.branching import branch_step_name, pending_branch_indices, reconstruct_branch
-from orchestrator.core.beta.parallel.branching import worst_status as worst_status
+from orchestrator.core.beta.parallel.branching import (
+    BRANCH_MARKER_KEY,
+    BranchProgress,
+    _branch_histories,
+    _progress_of,
+    branch_step_name,
+    pending_branch_indices,
+    reconstruct_branch,
+)
 from orchestrator.core.beta.parallel.engine import ParallelStepsUnsupportedError, exec_parallel_branches
+from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
-    AwaitingCallback,
     BranchKind,
     BranchSpec,
-    Failed,
-    Success,
+    Process,
+    Step,
     Suspend,
-    Waiting,
     begin,
+    callback_step,
+    conditional,
+    inputstep,
+    make_step_function,
+    retrystep,
     step,
+    step_group,
 )
+from pydantic_forms.core import FormPage
+from pydantic_forms.types import FormGenerator, State
 
 
 @step("Step A")
@@ -66,28 +82,21 @@ def test_dict_form_of_a_parallel_step_is_rejected() -> None:
 # -- executor support --
 
 
-def test_parallel_step_raises_when_executor_is_not_worker() -> None:
-    """Only the worker executor runs parallel steps, and it is checked before anything else happens."""
+@pytest.mark.parametrize(
+    ("executor", "error", "message"),
+    [
+        pytest.param(ExecutorType.THREADPOOL, ParallelStepsUnsupportedError, "threadpool", id="executor-is-not-worker"),
+        pytest.param(ExecutorType.WORKER, RuntimeError, "needs a process", id="without-a-process"),
+    ],
+)
+def test_parallel_step_raises_before_it_creates_the_fork_row(executor, error, message) -> None:
+    """Only the worker executor runs parallel steps, and it needs a running process: both are checked first."""
     branching = BranchSpec("Parallel", BranchKind.PARALLEL, (begin >> _step_a, begin >> _step_b))
 
     with (
-        patch.object(app_settings, "EXECUTOR", ExecutorType.THREADPOOL),
+        patch.object(app_settings, "EXECUTOR", executor),
         patch("orchestrator.core.beta.parallel.engine.create_fork_step") as mock_create_fork_step,
-        pytest.raises(ParallelStepsUnsupportedError, match="threadpool"),
-    ):
-        exec_parallel_branches(branching, {})
-
-    mock_create_fork_step.assert_not_called()
-
-
-def test_parallel_step_raises_without_a_process() -> None:
-    """Even on the worker executor a parallel step needs a running process, and that is checked before the fork row."""
-    branching = BranchSpec("Parallel", BranchKind.PARALLEL, (begin >> _step_a, begin >> _step_b))
-
-    with (
-        patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-        patch("orchestrator.core.beta.parallel.engine.create_fork_step") as mock_create_fork_step,
-        pytest.raises(RuntimeError, match="needs a process"),
+        pytest.raises(error, match=message),
     ):
         # A new context holds no process, whatever an earlier test left in the context of this thread.
         contextvars.Context().run(exec_parallel_branches, branching, {})
@@ -115,51 +124,7 @@ def test_parallel_step_without_max_concurrency_is_built() -> None:
     assert len(par_step.branching.branches) == 2
 
 
-@pytest.mark.parametrize(
-    "results, expected_check",
-    [
-        ([Failed({"error": "boom"})], "isfailed"),
-        ([Waiting({"w": 1})], "iswaiting"),
-        ([Suspend({"s": 1})], "issuspend"),
-        ([AwaitingCallback({"ac": 1})], "isawaitingcallback"),
-        ([Success({"a": 1}), Success({"b": 2})], None),
-        ([Waiting({"w": 1}), Failed({"error": "x"})], "isfailed"),
-        ([Suspend({"s": 1}), Failed({"error": "x"})], "isfailed"),
-        ([AwaitingCallback({"ac": 1}), Failed({"error": "x"})], "isfailed"),
-        ([Suspend({"s": 1}), Waiting({"w": 1})], "iswaiting"),
-        ([AwaitingCallback({"ac": 1}), Waiting({"w": 1})], "iswaiting"),
-        ([AwaitingCallback({"ac": 1}), Suspend({"s": 1})], "issuspend"),
-        ([Success({"a": 1}), Waiting({"w": 1}), Failed({"error": "x"})], "isfailed"),
-        ([Success({"a": 1}), Suspend({"s": 1}), AwaitingCallback({"ac": 1})], "issuspend"),
-    ],
-    ids=[
-        "single-failed",
-        "single-waiting",
-        "single-suspend",
-        "single-awaiting-callback",
-        "all-success",
-        "waiting-and-failed",
-        "suspend-and-failed",
-        "awaiting-callback-and-failed",
-        "suspend-and-waiting",
-        "awaiting-callback-and-waiting",
-        "awaiting-callback-and-suspend",
-        "three-branches-failed-wins",
-        "three-branches-suspend-wins",
-    ],
-)
-def test_worst_status_priority(results: list, expected_check: str | None) -> None:
-    worst = worst_status(results)
-    if expected_check is None:
-        assert worst is None
-    else:
-        assert worst is not None
-        assert getattr(worst, expected_check)()
-
-
 def test_callback_step_in_parallel_raises() -> None:
-    from orchestrator.core.workflow import callback_step
-
     @step("CB Action")
     def _cb_action() -> dict:
         return {}
@@ -179,13 +144,95 @@ def test_callback_step_in_parallel_raises() -> None:
         parallel("Invalid parallel", begin >> branch_a, _test_callback)
 
 
+# -- unsupported step types in a branch are rejected --
+
+
+def _inputstep() -> Step:
+    @inputstep("Ask the user", assignee=Assignee.SYSTEM)  # type: ignore[untyped-decorator]
+    def ask() -> type[FormPage]:
+        return FormPage
+
+    return ask
+
+
+def _retrystep() -> Step:
+    return retrystep("Try again")(lambda: {})
+
+
+def _callback_step() -> Step:
+    return callback_step("Call back", action_step=_step_a, validate_step=_step_b)
+
+
+def _step_with_own_form() -> Step:
+    """A step with a form of its own and a sub step: a hand-built group that suspends for input."""
+
+    def suspend(state: State) -> Process:
+        return Suspend(state)
+
+    return make_step_function(suspend, "Own form", form=_form_generator, sub_steps=begin >> _step_b)
+
+
+def _form_generator(state: State) -> FormGenerator:
+    yield FormPage
+
+
+def _in_step_group(step: Step) -> Step:
+    return step_group("Wrapped", begin >> step)
+
+
+def _in_conditional(step: Step) -> Step:
+    return conditional(lambda _state: True)(step)[0]
+
+
+def _bare(step: Step) -> Step:
+    return step
+
+
+def _parallel_builder(step: Step) -> Step:
+    return parallel("Group", begin >> _step_a, begin >> step)
+
+
+def _map_parallel_builder(step: Step) -> Step:
+    return map_parallel("Group", "items", step)
+
+
+_WRAPS: list[Callable[[Step], Step]] = [_bare, _in_step_group, _in_conditional]
+_BUILDERS = [
+    pytest.param(_parallel_builder, "branch 1", id="parallel"),
+    pytest.param(_map_parallel_builder, "the template", id="map_parallel"),
+]
+
+
+@pytest.mark.parametrize(("builder", "where"), _BUILDERS)
+@pytest.mark.parametrize(
+    "bad_step, kind",
+    [
+        pytest.param(_inputstep, "inputstep", id="inputstep"),
+        pytest.param(_retrystep, "retrystep", id="retrystep"),
+        pytest.param(_callback_step, "callback_step", id="callback_step"),
+        pytest.param(_step_with_own_form, "inputstep", id="step with its own form and a sub step"),
+    ],
+)
+@pytest.mark.parametrize("wrap", _WRAPS, ids=["bare", "in a step group", "conditional"])
+def test_unsupported_step_in_a_branch_is_rejected(builder, where, bad_step, kind, wrap) -> None:
+    """inputstep, retrystep and callback_step are rejected anywhere inside a branch or a template, wrapped or not.
+
+    The error names the offending step itself, not the step group or conditional around it.
+    """
+    offender = bad_step()
+
+    with pytest.raises(ValueError, match=f"{kind} '{offender.name}' in {where} of parallel group 'Group'"):
+        builder(wrap(offender))
+
+
+@pytest.mark.parametrize("builder", [_parallel_builder, _map_parallel_builder], ids=["parallel", "map_parallel"])
+@pytest.mark.parametrize("wrap", _WRAPS, ids=["bare", "in a step group", "conditional"])
+def test_supported_step_in_a_branch_is_accepted(builder, wrap) -> None:
+    """A plain step is accepted anywhere inside a branch or a template, also in a step group or a conditional."""
+    assert builder(wrap(_step_b)).branching is not None
+
+
 # -- reconstruct_branch --
-
-
-def test_reconstruct_branch_returns_step_list() -> None:
-    par_step = parallel("Test group", begin >> _step_a, begin >> _step_b)
-    branch = reconstruct_branch(par_step, 0)
-    assert len(branch) > 0
 
 
 def test_reconstruct_branch_returns_the_branch_at_the_index() -> None:
@@ -230,20 +277,157 @@ def test_branch_step_name_prefixes_the_branch_index(branch_index: int, step_name
     assert branch_step_name(branch_index, step_name) == expected
 
 
+# -- branch progress --
+
+
+def _relation(
+    branch_index: int, step_name: str, status: str = "success", is_start_row: bool = False, marker: str | None = None
+) -> SimpleNamespace:
+    """Return a relation row of ``branch_index`` that points at a step row named ``step_name``.
+
+    Only the Start row of a branch has a seed on its relation row, and only a Paused or a Resumed row has a marker.
+    """
+    seed = {"seed": branch_index} if is_start_row else None
+    state = {BRANCH_MARKER_KEY: marker} if marker else {}
+    return SimpleNamespace(
+        branch_index=branch_index,
+        seed_state=seed,
+        child_step=SimpleNamespace(name=step_name, status=status, state=state),
+    )
+
+
+def _paused(branch_index: int) -> SimpleNamespace:
+    return _relation(branch_index, f"[Branch {branch_index}] Paused", status="suspend", marker="paused")
+
+
+def _resumed(branch_index: int) -> SimpleNamespace:
+    return _relation(branch_index, f"[Branch {branch_index}] Resumed", marker="resumed")
+
+
+def _start(branch_index: int) -> SimpleNamespace:
+    return _relation(branch_index, f"[Branch {branch_index}] Start", is_start_row=True)
+
+
+def _done(branch_index: int) -> SimpleNamespace:
+    return _relation(branch_index, f"[Branch {branch_index}] Done", status="complete")
+
+
+#: The relations of a fork, latest row first within each branch, as ``_select_branch_relations`` returns them.
+@pytest.mark.parametrize(
+    "relations, expected",
+    [
+        pytest.param([_start(0)], {0: BranchProgress.PENDING}, id="start-row"),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision"), _start(0)], {0: BranchProgress.RUNNING}, id="step-that-succeeded"
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision", status="skipped"), _start(0)],
+            {0: BranchProgress.RUNNING},
+            id="step-that-was-skipped",
+        ),
+        pytest.param(
+            [_done(0), _relation(0, "[Branch 0] Provision"), _start(0)], {0: BranchProgress.DONE}, id="done-row"
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision", status="failed"), _start(0)],
+            {0: BranchProgress.FAILED},
+            id="step-that-failed",
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision", status="waiting"), _start(0)],
+            {0: BranchProgress.FAILED},
+            id="step-that-waits-ends-the-branch",
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Start"), _start(0)], {0: BranchProgress.RUNNING}, id="step-named-Start-is-a-step"
+        ),
+        pytest.param(
+            [_paused(0), _relation(0, "[Branch 0] Provision"), _start(0)], {0: BranchProgress.PAUSED}, id="paused-row"
+        ),
+        pytest.param([_paused(0), _start(0)], {0: BranchProgress.PAUSED}, id="paused-before-the-first-step"),
+        pytest.param(
+            [_resumed(0), _paused(0), _relation(0, "[Branch 0] Provision"), _start(0)],
+            {0: BranchProgress.PENDING},
+            id="resumed-row-after-a-step-may-run",
+        ),
+        pytest.param(
+            [_resumed(0), _paused(0), _start(0)], {0: BranchProgress.PENDING}, id="resumed-before-the-first-step"
+        ),
+        pytest.param(
+            [_resumed(0), _paused(0), _relation(0, "[Branch 0] Group", status="failed"), _start(0)],
+            {0: BranchProgress.FAILED},
+            id="step-group-that-failed-after-the-resume",
+        ),
+        pytest.param(
+            [_resumed(0), _paused(0), _done(0), _start(0)], {0: BranchProgress.DONE}, id="done-row-before-the-markers"
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Resumed"), _relation(0, "[Branch 0] Provision"), _start(0)],
+            {0: BranchProgress.RUNNING},
+            id="step-named-Resumed-is-a-step",
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Paused", status="suspend"), _relation(0, "[Branch 0] Provision"), _start(0)],
+            {0: BranchProgress.FAILED},
+            id="step-named-Paused-that-suspends-fails-the-branch",
+        ),
+        pytest.param(
+            [_start(0), _done(1), _start(1), _relation(2, "[Branch 2] Provision", status="failed"), _start(2)],
+            {0: BranchProgress.PENDING, 1: BranchProgress.DONE, 2: BranchProgress.FAILED},
+            id="every-branch-on-its-own-latest-row",
+        ),
+    ],
+)
+def test_progress_is_told_by_the_latest_row_of_each_branch(
+    relations: list, expected: dict[int, BranchProgress]
+) -> None:
+    """A branch is as far as its latest row says: Start is pending, a step that succeeded or was skipped is running.
+
+    The Done row ends the branch successfully and a step that did not succeed ends it as failed. The Start row is the
+    row whose relation row holds a seed, so a step that is named "Start" is a step like any other.
+    """
+    progress = {branch_index: _progress_of(history) for branch_index, history in _branch_histories(relations).items()}
+
+    assert progress == expected
+
+
 # -- pending branches --
 
 
 @pytest.mark.parametrize(
-    "branch_results, expected",
+    "relations, n_branches, expected",
     [
-        pytest.param({0: Success({"a": 1}), 1: Failed({"error": "boom"})}, [1], id="only-the-failed-branch"),
-        pytest.param({0: Success({"a": 1}), 1: Waiting({"w": 1})}, [1], id="a-waiting-branch-runs-again"),
-        pytest.param({0: Failed({"error": "boom"}), 1: Failed({"error": "boom"})}, [0, 1], id="no-branch-succeeded"),
-        pytest.param({0: Success({"a": 1}), 1: Success({"b": 2})}, [], id="every-branch-succeeded"),
+        pytest.param([_start(0), _start(1)], 2, [0, 1], id="no-branch-has-run"),
+        pytest.param(
+            [_done(0), _relation(0, "[Branch 0] Provision"), _start(1)], 2, [1], id="the-done-branch-is-skipped"
+        ),
+        pytest.param([_done(0), _done(1)], 2, [], id="every-branch-is-done"),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision", status="failed"), _start(1)],
+            2,
+            [1],
+            id="the-failed-branch-is-skipped-too",
+        ),
+        pytest.param(
+            [_relation(0, "[Branch 0] Provision"), _start(1)],
+            2,
+            [0, 1],
+            id="a-branch-that-stopped-after-a-step-still-has-to-run",
+        ),
+        pytest.param([_start(2), _done(1), _start(0)], 3, [0, 2], id="first-and-last-of-three"),
+        pytest.param([_start(0)], 2, [0, 1], id="a-branch-without-rows-has-to-run"),
     ],
 )
-def test_pending_branch_indices_skips_the_branches_that_succeeded(branch_results: dict, expected: list[int]) -> None:
-    """On a retry, a branch whose latest attempt succeeded is not run again; every other branch is."""
-    fork_step_id = uuid4()
-    with patch("orchestrator.core.beta.parallel.branching.collect_branch_results", return_value=branch_results):
-        assert pending_branch_indices(fork_step_id, len(branch_results)) == expected
+def test_pending_branch_indices_returns_the_branches_that_are_neither_done_nor_failed(
+    relations: list, n_branches: int, expected: list[int]
+) -> None:
+    """A branch has to run unless its latest row is its Done row or a failed step.
+
+    A fresh fork row starts every branch it has to run with a Start row. A branch it inherits from an earlier fork
+    keeps the rows of that fork, so its latest row is a Done row.
+    """
+    progress = {
+        branch_index: (_progress_of(history), uuid4()) for branch_index, history in _branch_histories(relations).items()
+    }
+    with patch("orchestrator.core.beta.parallel.branching.branch_progress", return_value=progress):
+        assert pending_branch_indices(uuid4(), n_branches) == expected

@@ -14,6 +14,7 @@ import secrets
 import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
@@ -26,10 +27,10 @@ from deprecated import deprecated
 from more_itertools import last
 from pytz import utc
 from requests.adapters import MaxRetryError
-from sqlalchemy import Select, delete, select
+from sqlalchemy import ColumnElement, Select, delete, exists, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import InstrumentedAttribute, aliased, joinedload, selectinload
 from sqlalchemy.orm.strategy_options import _AbstractLoad
 
 from nwastdlib.ex import show_ex
@@ -80,11 +81,13 @@ from orchestrator.core.workflow import (
     RunPredicatePass,
     Step,
     StepList,
+    StepStatus,
     Success,
     Workflow,
     abort_wf,
     default_user_inputs,
     fail_awaiting_wf,
+    is_step_group_in_progress,
 )
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
@@ -259,14 +262,30 @@ def _default_process_func(p: ProcessTable, process_state: WFProcess) -> ProcessT
 PROCESS_STEP_HANDLER: ProcessHandlerFunc = _default_process_func
 
 
-def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> ProcessTable:
+def _update_process(
+    process_id: UUID,
+    step: Step,
+    process_state: WFProcess,
+    *,
+    awaits_branches: bool = False,
+) -> ProcessTable:
+    """Update the status, the last step and the failure details of a process with the result of ``step``.
+
+    Args:
+        process_id: Process to update.
+        step: The step the result belongs to.
+        process_state: The result of the step.
+        awaits_branches: Whether the process now waits on the branches of a parallel step. That status accepts no
+            resume. Only the parent sets it, when it saves the Waiting result of a parallel step; the join records
+            the outcome of the group with :func:`record_step_outcome` and leaves the status to the result.
+    """
     try:
         p = db.session.get_one(ProcessTable, process_id)
     except NoResultFound as e:
         raise ValueError(f"Failed to write step to process: process with PID {process_id} not found") from e
 
     p.last_step = step.name
-    p.last_status = process_state.overall_status
+    p.last_status = ProcessStatus.AWAITING_BRANCHES if awaits_branches else process_state.overall_status
     p.assignee = step.assignee
 
     step_state: State = process_state.unwrap()
@@ -301,8 +320,57 @@ def ensure_correct_process_status(process_id: UUID, last_status: str) -> None:
         raise AssertionError(f"Process {process_id} has last_status {p.last_status}, expected: {last_status}")
 
 
+def _latest_main_log_step_select(process_id: UUID | InstrumentedAttribute[UUID]) -> Select[Any]:
+    """Select the step that completed last in the main log of the process.
+
+    ``process_id`` can be a column of an enclosing query, which makes this a correlated subquery.
+    """
+    return (
+        select(ProcessStepTable)
+        .where(
+            ProcessStepTable.process_id == process_id,
+            ProcessStepTable.step_id.notin_(_branch_child_step_ids_select(process_id)),
+        )
+        .order_by(ProcessStepTable.completed_at.desc())
+        .limit(1)
+    )
+
+
+def latest_main_log_step(process_id: UUID) -> ProcessStepTable | None:
+    """Return the step that completed last in the main log of the process, or ``None`` when it has none."""
+    return db.session.scalars(_latest_main_log_step_select(process_id)).first()
+
+
+def is_latest_main_log_step(step: ProcessStepTable) -> bool:
+    """Return whether ``step`` is the step that completed last in the main log of its process."""
+    latest_step = latest_main_log_step(step.process_id)
+    return latest_step is not None and latest_step.step_id == step.step_id
+
+
+def _step_to_update(process_id: UUID, fork_step: ProcessStepTable | None) -> ProcessStepTable | None:
+    """Return the row that a save replaces and compares with: ``fork_step`` when given, else the latest main log row."""
+    return fork_step if fork_step is not None else latest_main_log_step(process_id)
+
+
+def _is_failed_step_group_row(step: Step, process_state: WFProcess, last_db_step: ProcessStepTable) -> bool:
+    """Return whether ``process_state``, a failure of the step group ``step``, belongs on its row ``last_db_step``.
+
+    The group failed without a result of its own sub steps, so the database decides: its row is the latest row of the
+    main log only if it is durable, and a row of another step, with the marker of another group or none, is not its row.
+    """
+    last_state = WFProcess.from_status(StepStatus(last_db_step.status), last_db_step.state)
+    return process_state.isfailed() and last_state is not None and is_step_group_in_progress(last_state, step)
+
+
+def _replaces_last_state(
+    asked_to_replace: bool, step: Step, process_state: WFProcess, last_db_step: ProcessStepTable
+) -> bool:
+    """Return whether a save replaces ``last_db_step``: it was asked to, or a failed step group has it as its row."""
+    return asked_to_replace or _is_failed_step_group_row(step, process_state, last_db_step)
+
+
 def _get_current_step_to_update(
-    stat: ProcessStat, p: ProcessTable, step: Step, process_state: WFProcess
+    stat: ProcessStat, p: ProcessTable, step: Step, process_state: WFProcess, fork_step: ProcessStepTable | None = None
 ) -> ProcessStepTable:
     """Checks if last error state is identical to determine if we add a new step or update the last one.
 
@@ -310,7 +378,11 @@ def _get_current_step_to_update(
     These keys are only used for this purpose and not stored in the database.
     - '__step_name_override' - When this key is present, the value will be used as the ProcessStepTable.name
     - '__step_importance_override' - When this key is present, the value will be used as the ProcessStepTable.importance
-    - '__replace_last_state' - When the value for this key is truthy, the previous state in the db will be overridden
+    - '__replace_last_state' - When the value for this key is truthy, the previous state in the db will be overridden.
+      The previous state is that of the latest row of the main log, or of ``fork_step`` when it is given.
+    - A step group that fails without asking to replace the last state, because logging one of its sub steps raised,
+      replaces the latest row of the main log when that is the row of the group, and adds a row otherwise. The group
+      has a durable row only if the commit of its first sub step succeeded.
     - '__remove_keys' - Removes the keys in this given list from the state
     """
     step_state: State = process_state.unwrap()
@@ -318,15 +390,7 @@ def _get_current_step_to_update(
     # Exclude rows that are branch children of a parallel fork step. Otherwise the
     # last-completed query picks the last-finishing branch and ``__replace_last_state``
     # overwrites that branch's state with the parent workflow's state.
-    last_db_step = db.session.scalars(
-        select(ProcessStepTable)
-        .where(
-            ProcessStepTable.process_id == p.process_id,
-            ProcessStepTable.step_id.notin_(_branch_child_step_ids_select(p.process_id)),
-        )
-        .order_by(ProcessStepTable.completed_at.desc())
-        .limit(1)
-    ).first()
+    last_db_step = _step_to_update(p.process_id, fork_step)
 
     # Core internal: __step_name_override
     step_name = step_state.pop("__step_name_override", step.name)
@@ -335,12 +399,7 @@ def _get_current_step_to_update(
     step_importance = step_state.pop("__step_importance_override", None)
 
     # Core internal: __replace_last_state
-    if step_state.pop("__replace_last_state", None) and last_db_step is not None:
-        current_step = last_db_step
-        current_step.status = process_state.status
-        current_step.state = step_state
-        if step_importance is not None:
-            current_step.importance = step_importance
+    asked_to_replace = bool(step_state.pop("__replace_last_state", None))
 
     # Core internal: __remove_keys
     try:
@@ -357,8 +416,11 @@ def _get_current_step_to_update(
     step_start_time = step_state.pop("__last_step_started_at", None)
 
     if process_state.isfailed() or process_state.iswaiting():
+        # A fork row waits for its branches by itself; the Waiting result of the parallel step is not a repeated
+        # attempt of that waiting step.
         if (
             last_db_step is not None
+            and last_db_step.branch_kind is None
             and last_db_step.status == process_state.status
             and last_db_step.name == step.name
             and last_db_step.created_by == stat.current_user
@@ -370,13 +432,22 @@ def _get_current_step_to_update(
                 "completed_at": last_db_step.state.get("completed_at", []) + [str(last_db_step.completed_at)],
             }
 
-            # write new state info and execution date
-            last_db_step.state = step_state | state_ex_info
+            # write new state info and execution date, also in the state that a replace below writes
+            step_state = step_state | state_ex_info
+            last_db_step.state = step_state
             logger.info(
                 "Updating existing process step with state info about the error",
                 retries=state_ex_info["retries"],
             )
             current_step = last_db_step
+
+    # Replaced after the check above, so that the check compares the result with the row as it was before this save
+    if last_db_step is not None and _replaces_last_state(asked_to_replace, step, process_state, last_db_step):
+        current_step = last_db_step
+        current_step.status = process_state.status
+        current_step.state = step_state
+        if step_importance is not None:
+            current_step.importance = step_importance
 
     if current_step is None:
         # add a new entry to the process stat
@@ -402,6 +473,43 @@ def _get_current_step_to_update(
     return current_step
 
 
+class ForkSave(NamedTuple):
+    """How to save the result of a step that fans out into branches, decided under the lock of its fork row."""
+
+    #: The fork row. The Waiting result is saved on it, instead of on the latest row of the main log.
+    fork_step: ProcessStepTable
+    #: The result to log instead of the Waiting result, because the fork row was resolved before the save.
+    result: WFProcess | None = None
+    #: Whether ``result`` is recorded on the process. It is not when the process ended meanwhile: nothing is written.
+    records_result: bool = True
+
+
+#: Set by a step that fans out into branches, right before it returns its result: the function takes the decision
+#: on saving that result, under the lock of the fork row. The save of that step consumes it, see ``_take_fork_save``.
+fork_save_var: ContextVar[Callable[[], ForkSave] | None] = ContextVar("fork_save", default=None)
+
+
+def _take_fork_save(step: Step, process_state: WFProcess) -> ForkSave | None:
+    """Take the decision on saving the result of a step that fans out into branches, or ``None``.
+
+    The save of such a step consumes ``fork_save_var``, whatever its result. The decision is taken for a Waiting result,
+    and for a Success result of a fork row that is created resolved, and before anything is written, so the fork row is
+    locked before the process row that the save writes next. A decision that replaces the step's own Success by a
+    Success is dropped: that Success is saved on the fork row, which the decision names.
+    """
+    if step.branching is None:
+        return None
+    decide = fork_save_var.get()
+    fork_save_var.set(None)
+    if decide is None or not (process_state.iswaiting() or process_state.issuccess()):
+        return None
+
+    fork_save = decide()
+    if process_state.issuccess() and fork_save.result is not None and fork_save.result.issuccess():
+        return ForkSave(fork_save.fork_step)
+    return fork_save
+
+
 def _db_log_step(
     stat: ProcessStat,
     step: Step,
@@ -413,15 +521,33 @@ def _db_log_step(
     Args:
         stat: ProcessStat of process
         step: Current step
-        process_state: State of process after current step
+        process_state: State of process after current step. The Waiting or Success result of a step that fans out into
+            branches is saved as ``fork_save_var`` decides, see :class:`ForkSave`: on its fork row, or replaced by the
+            result of a fork row that was resolved already, which leaves that row as it is.
         broadcast_func: Optional function to broadcast process data
 
     Returns:
         WFProcess: The process as stored in the database
 
     """
-    p = _update_process(stat.process_id, step, process_state)
-    current_step = _get_current_step_to_update(stat, p, step, process_state)
+    fork_save = _take_fork_save(step, process_state)
+    if fork_save is not None and fork_save.result is not None:
+        if fork_save.records_result:
+            p = _update_process(stat.process_id, step, fork_save.result)
+            db.session.add(p)
+            if broadcast_func:
+                broadcast_func(p.process_id)
+        return fork_save.result
+
+    p = _update_process(
+        stat.process_id,
+        step,
+        process_state,
+        awaits_branches=process_state.iswaiting() and step.branching is not None,
+    )
+    current_step = _get_current_step_to_update(
+        stat, p, step, process_state, fork_step=fork_save.fork_step if fork_save else None
+    )
 
     # Serialize state to a plain dict now, before the outer transactional() flushes it.
     # This ensures the next step never receives live SubscriptionModel instances and
@@ -796,8 +922,12 @@ def resume_process(
         raise ValueError(RESUME_WORKFLOW_REMOVED_ERROR_MSG)
 
     state = pstat.state.unwrap()
+    # A step group that a pause stopped did not suspend: its next sub-step has not run, so there is no form to answer.
+    # An input step in the group suspends the process when it runs, and that resume posts its form.
+    step_to_resume = pstat.log[0]
+    form = None if is_step_group_in_progress(pstat.state, step_to_resume) else step_to_resume.form
     try:
-        user_input = post_form(pstat.log[0].form, state, user_inputs=user_inputs or [{}])
+        user_input = post_form(form, state, user_inputs=user_inputs or [{}])
         # The state holds what the first form page validated: the suspended step form can repeat it, not change it.
         ensure_validated_keys_unchanged(state, user_input, MODIFY_VALIDATED_KEYS)
     except FormValidationError:
@@ -1098,7 +1228,8 @@ def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]
 
     Returns:
       - The state accumulated up until the last cleared (completed) step\
-      - The remaining steps to execute (including Failed, Suspended and (A)waiting steps)
+      - The remaining steps to execute (including Failed, Suspended, (A)waiting steps and a step group in progress)
+        The latest step group row is in progress when a pause stopped the group before its last sub-step.
     """
 
     def is_cleared(p: WFProcess) -> bool:
@@ -1107,7 +1238,17 @@ def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]
     persistent = [p for p in log if is_cleared(p)]
     stepcount = len(persistent)
 
-    if log and (log[-1].issuspend() or log[-1].isawaitingcallback()):
+    def is_paused_step_group(p: WFProcess) -> bool:
+        """Whether the latest row is the checkpoint of the step group at its position, that a pause stopped."""
+        step_at_position = wf.steps[stepcount - 1 : stepcount] if stepcount else []
+        return bool(step_at_position) and is_step_group_in_progress(p, step_at_position[0])
+
+    # Only the latest row can be the checkpoint of a step group: an earlier row that still has the key of its group
+    # was left by a run that went on after the group, and counts as cleared.
+    if log and is_paused_step_group(log[-1]):
+        stepcount -= 1
+        state = log[-1]
+    elif log and (log[-1].issuspend() or log[-1].isawaitingcallback()):
         # Use the state from the suspended/awaiting steps
         state = log[-1]
     elif persistent:
@@ -1137,7 +1278,7 @@ def _restore_log(steps: Iterator[ProcessStepTable]) -> list[WFProcess]:
     return [deserialize(step) for step in steps]
 
 
-def _branch_child_step_ids_select(process_id: UUID) -> Select[tuple[UUID]]:
+def _branch_child_step_ids_select(process_id: UUID | InstrumentedAttribute[UUID]) -> Select[tuple[UUID]]:
     """Select the ids of the steps of this process that are branch children of a parallel fork step.
 
     The join goes through the parent step purely for its ``process_id``, so the subquery is scoped to one process.
@@ -1148,6 +1289,7 @@ def _branch_child_step_ids_select(process_id: UUID) -> Select[tuple[UUID]]:
         select(ProcessStepRelationTable.child_step_id)
         .join(ProcessStepTable, ProcessStepRelationTable.parent_step_id == ProcessStepTable.step_id)
         .where(ProcessStepTable.process_id == process_id)
+        .correlate(ProcessTable)
     )
 
 
@@ -1191,8 +1333,30 @@ def load_process(process: ProcessTable) -> ProcessStat:
     )
 
 
+def latest_step_is_waiting_fork() -> ColumnElement[bool]:
+    """Return the condition on ``ProcessTable`` that the latest step of its main log is a fork row that still waits."""
+    latest_step = aliased(ProcessStepTable)
+    latest_step_id = (
+        _latest_main_log_step_select(ProcessTable.process_id)
+        .with_only_columns(ProcessStepTable.step_id)
+        .correlate(ProcessTable)
+        .scalar_subquery()
+    )
+    return exists().where(
+        latest_step.step_id == latest_step_id,
+        latest_step.branch_kind.isnot(None),
+        latest_step.status == StepStatus.WAITING,
+    )
+
+
 def _get_running_processes() -> list[ProcessTable]:
-    stmt = select(ProcessTable).where(ProcessTable.last_status == "running")
+    """Return the `running` processes that an unpause resumes: not those whose parent is still dispatching branches.
+
+    A process that is `running` with a waiting fork as its latest step has not saved the parallel step yet, or crashed
+    before that save. Resuming it would run the parallel group a second time next to the parent that is still
+    dispatching.
+    """
+    stmt = select(ProcessTable).where(ProcessTable.last_status == "running", ~latest_step_is_waiting_fork())
     return list(db.session.scalars(stmt))
 
 
@@ -1225,6 +1389,11 @@ def marshall_processes(engine_settings: EngineSettingsTable, new_global_lock: bo
             for process in _get_running_processes():
                 set_process_status(process, ProcessStatus.RESUMED)
                 resume_process(process, user=SYSTEM_USER)
+
+            # Send the parallel branches that stopped at a step because of the pause
+            from orchestrator.core.beta.parallel.pause import resume_paused_branches
+
+            resume_paused_branches()
 
         elif not engine_settings.global_lock and new_global_lock:
             # Lock the engine

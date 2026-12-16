@@ -19,6 +19,8 @@ fan-out itself to :mod:`orchestrator.core.beta.parallel.engine`.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import structlog
 
 from orchestrator.core.beta.parallel.engine import exec_parallel_branches
@@ -32,12 +34,64 @@ from orchestrator.core.workflow import (
     Step,
     StepList,
     Success,
+    _iter_steps,
     begin,
     make_step_function,
 )
 from pydantic_forms.types import State
 
 logger = structlog.get_logger(__name__)
+
+#: The plural name of each kind of step that a branch must not contain, for the error message.
+_UNSUPPORTED_STEP_KINDS = {
+    "inputstep": "inputsteps",
+    "retrystep": "retrysteps",
+    "callback_step": "callback steps",
+}
+
+
+def _unsupported_step_kind(s: Step) -> str | None:
+    """Return the kind of step that ``s`` is and that a branch must not contain, or None if it is supported."""
+    if s.form is not None and not _form_is_inherited(s):
+        return "inputstep"
+    if s.is_retry_step:
+        return "retrystep"
+    if s.is_callback_step:
+        return "callback_step"
+    return None
+
+
+def _form_is_inherited(s: Step) -> bool:
+    """Return whether the form of ``s`` is the form of one of its sub steps, as it is for a step group.
+
+    The walk reports that sub step by its own name. A form that no sub step accounts for is the step's own, and a
+    step that asks for input is not allowed in a branch, whatever sub steps it has.
+    """
+    return any(sub_step.form is s.form for sub_step in s.sub_steps or [])
+
+
+def _validate_branch_steps(name: str, branches: Iterable[StepList], *, is_template: bool = False) -> None:
+    """Raise ``ValueError`` if a branch contains a step type that branches do not support.
+
+    Walks every step of every branch, including the sub steps of step groups in it.
+
+    Args:
+        name: Group name of the parallel step, for the error message.
+        branches: The branches to check.
+        is_template: Whether ``branches`` holds the single template of a ``map_parallel``. The error then names
+            ``the template`` instead of a branch index.
+
+    Raises:
+        ValueError: If a branch contains an inputstep, a retrystep or a callback step.
+    """
+    for idx, branch in enumerate(branches):
+        where = "the template" if is_template else f"branch {idx}"
+        for s in _iter_steps(branch):
+            if (kind := _unsupported_step_kind(s)) is not None:
+                raise ValueError(
+                    f"Parallel branches must not contain {_UNSUPPORTED_STEP_KINDS[kind]}. "
+                    f"Found {kind} '{s.name}' in {where} of parallel group '{name}'."
+                )
 
 
 def make_parallel_step(
@@ -49,20 +103,7 @@ def make_parallel_step(
     if len(branches) < 2:
         raise ValueError("parallel() requires at least 2 branches")
 
-    # Validate no inputsteps or callback steps in branches
-    def _validate_branch_step(branch_idx: int, s: Step) -> bool:
-        if s.form is not None:
-            raise ValueError(
-                f"Parallel branches must not contain inputsteps. Found inputstep '{s.name}' in branch {branch_idx}."
-            )
-        if s.is_callback_step:
-            raise ValueError(
-                f"Parallel branches must not contain callback steps. "
-                f"Found callback_step '{s.name}' in branch {branch_idx}."
-            )
-        return False
-
-    any(_validate_branch_step(idx, s) for idx, branch in enumerate(branches) for s in branch)
+    _validate_branch_steps(name, branches)
 
     branching = BranchSpec(name, BranchKind.PARALLEL, tuple(branches))
 
@@ -80,18 +121,17 @@ def parallel(
 ) -> Step:
     """Execute multiple step sequences in parallel.
 
-    Each branch receives a deep copy of the current state. Branch results are
-    persisted individually in the DB (via ``ProcessStepRelationTable``) and are
-    **not** merged back into the main workflow state. The step after the parallel
-    block receives the pre-parallel state. Branch data can be accessed from the DB
-    via ``fork_step.child_steps``.
+    Each branch receives the current state, which a branch task reads as JSON from the ``seed_state`` of the relation
+    row of its Start row. Branch results are persisted individually in the DB (via ``ProcessStepRelationTable``) and
+    are **not** merged back into the main workflow state. The step after the parallel block receives the
+    pre-parallel state. Branch data can be accessed from the DB through the relation rows of the fork step
+    (``ProcessStepTable.child_step_relations``).
 
     Args:
         name: Name of the parallel step. It is the step's only identifier within the workflow at runtime: it names
             the fork step row, a worker uses it to look up the step and rebuild a branch, and a retry uses it to find
             the earlier failed fork to inherit successful branches from. It must therefore be unique within the
-            workflow, including in nested branches, step groups and ``map_parallel`` templates; ``make_workflow``
-            raises ``ValueError`` on a duplicate name.
+            workflow; ``make_workflow`` raises ``ValueError`` on a duplicate name.
         *branches: multiple Step or StepList to execute concurrently
         retry_auth_callback: Authorization callback for retrying on failure
 
@@ -100,7 +140,9 @@ def parallel(
 
     Raises:
         ValueError: If fewer than 2 branches provided
-        ValueError: If any branch contains an inputstep
+        ValueError: If any branch, or a step group in it, contains an inputstep, a retrystep or a callback step
+        ValueError: When the workflow is built, if a parallel step is nested in a branch or in a step group
+        ValueError: When a lens (``steplens`` or ``focussteps``) wraps this step
     """
     branch_steplists = [begin >> branch for branch in branches]
     return make_parallel_step(name, list(branch_steplists), retry_auth_callback=retry_auth_callback)
@@ -114,7 +156,8 @@ def map_parallel(
     """Map the Step or StepList to all items in ``state[items_key]``.
 
     At runtime the step reads ``state[items_key]`` and schedules one branch per item.
-    Each branch runs a deep copy of *branch* with the item merged into its initial state:
+    Each branch runs *branch* with the item merged into its input state, which a branch task reads as JSON from the
+    ``seed_state`` of its Start row:
 
     - **Dict items** are merged directly: ``initial_state | item``.
       The item's keys become available as ordinary step arguments in that branch.
@@ -122,8 +165,8 @@ def map_parallel(
 
     Branch results are persisted individually in the DB (via ``ProcessStepRelationTable``)
     and are **not** merged back into the main workflow state. The step after the foreach
-    block receives the pre-parallel state. Branch data can be accessed from the DB
-    via ``fork_step.child_steps``.
+    block receives the pre-parallel state. Branch data can be accessed from the DB through the
+    relation rows of the fork step (``ProcessStepTable.child_step_relations``).
 
     Example::
 
@@ -163,8 +206,7 @@ def map_parallel(
         name: Name of the parallel step. It is the step's only identifier within the workflow at runtime: it names
             the fork step row, a worker uses it to look up the step and rebuild a branch, and a retry uses it to find
             the earlier failed fork to inherit successful branches from. It must therefore be unique within the
-            workflow, including in nested branches, step groups and ``map_parallel`` templates; ``make_workflow``
-            raises ``ValueError`` on a duplicate.
+            workflow; ``make_workflow`` raises ``ValueError`` on a duplicate.
         items_key: Key in the workflow state whose value is the list to iterate over.
         branch: Step or StepList executed once per item, with the item merged into state.
 
@@ -172,9 +214,14 @@ def map_parallel(
         A Step that can be composed with the ``>>`` operator.
 
     Raises:
+        ValueError: If the branch, or a step group in it, contains an inputstep, a retrystep or a callback step
+        ValueError: When the workflow is built, if a parallel step is nested in the template
+        ValueError: When the workflow is built, if this step is nested in a branch or in a step group
+        ValueError: When a lens (``steplens`` or ``focussteps``) wraps this step
         ValueError: If ``state[items_key]`` is not iterable at runtime.
     """
     branch_steplist = begin >> branch
+    _validate_branch_steps(name, [branch_steplist], is_template=True)
     branching = BranchSpec(name, BranchKind.MAP_PARALLEL, (branch_steplist,))
 
     def func(initial_state: State) -> Process:
@@ -187,11 +234,11 @@ def map_parallel(
             if not items:
                 return Success(initial_state)
 
-            # Build per-item seeds — dict items are used as-is; scalars get a wrapper.
-            seeds: list[State] = [
+            # Build the seed of each item: a dict item is used as it is, any other item gets a wrapper.
+            item_seeds: list[State] = [
                 item if isinstance(item, dict) else {"item": item, "item_index": idx} for idx, item in enumerate(items)
             ]
 
-            return exec_parallel_branches(branching, initial_state, seeds=seeds)
+            return exec_parallel_branches(branching, initial_state, item_seeds=item_seeds)
 
     return make_step_function(func, name, branching=branching)

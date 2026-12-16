@@ -30,10 +30,7 @@ Covers three bugs surfaced by the SURF orchestrator parallel-demo workflow:
 import pytest
 from sqlalchemy.orm import selectinload
 
-from orchestrator.core.beta.parallel import (
-    map_parallel,
-    parallel,
-)
+from orchestrator.core.beta.parallel import parallel
 from orchestrator.core.beta.parallel.branching import (
     branch_step_name,
 )
@@ -209,98 +206,14 @@ def test_retry_preserves_old_fork_and_adds_new_one() -> None:
 
         # The new fork must "see" all branches' final outcomes via inherited relations.
         new_fork = forks[-1]
-        child_statuses = sorted(c.status for c in new_fork.child_steps)
-        assert child_statuses == ["success", "success"], (
-            f"new fork's child_steps should reflect all branches as success, got {child_statuses}"
-        )
-
-
-@pytest.mark.workflow
-@pytest.mark.xfail(
-    reason=(
-        "Known gap (https://github.com/workfloworchestrator/orchestrator-core/issues/1780): the prior-fork lookup of "
-        "a nested parallel in a map_parallel template is not scoped to its item"
-    ),
-    strict=True,
-)
-def test_nested_parallel_in_map_parallel_retries_only_its_own_failed_branches() -> None:
-    """A retried nested parallel in a map_parallel template re-runs its own failed branches, not a sibling's.
-
-    ``parallel("Inner", ...)`` is defined once inside a ``map_parallel`` template, so the definition-time
-    uniqueness check passes. At runtime every item creates its own ``Inner`` fork row, and all of those rows
-    share ``(process_id, name, branch_kind)``, because the group name is the only identifier of the step at
-    runtime: a worker looks the step up by it, and a retry finds the earlier failed fork by it.
-
-    Here item 0's ``Provision`` fails and item 1's ``Record`` fails, so both items leave a failed ``Inner`` fork.
-    On the worker executor inside one test process the branches run one after another, in the order of their
-    dispatch: item 0 runs and then item 1, so item 1's failed ``Inner`` fork is the newest failed ``Inner`` row of
-    the process. On the retry, ``create_fork_step`` looks for the newest failed fork by
-    ``(process_id, name, branch_kind)`` only, so item 0's new ``Inner`` fork picks item 1's failed fork. It copies
-    that fork's successful branch 0 (item 1's ``Provision``) and skips branch 0. Item 0's own ``Provision`` never
-    runs again, and item 0 succeeds although its provisioning never did.
-
-    The test asserts the intended behaviour: only item 0's own failed branch re-runs. Scoping the prior-fork
-    lookup to the enclosing branch is tracked in
-    https://github.com/workfloworchestrator/orchestrator-core/issues/1780.
-    """
-    # given
-    provision_attempts: dict[int, int] = {}
-    inner_fork_ids: list = []
-
-    @step("Seed Items")
-    def seed_items() -> dict:
-        return {"items": [{"item_index": 0}, {"item_index": 1}]}
-
-    @step("Provision")
-    def provision(item_index: int) -> dict:
-        # Item 0 never provisions successfully.
-        provision_attempts[item_index] = provision_attempts.get(item_index, 0) + 1
-        if item_index == 0:
-            raise ValueError("provisioning fails for item 0")
-        return {"provisioned": item_index}
-
-    @step("Record")
-    def record(item_index: int) -> dict:
-        # Item 1's second branch fails, so its Inner fork is a *failed* fork with a successful first branch.
-        if item_index == 1 and len(inner_fork_ids) <= 1:
-            raise ValueError("recording fails for item 1")
-        return {"recorded": item_index}
-
-    @workflow()
-    def nested_item_retry_wf():
-        return (
-            init
-            >> seed_items
-            >> map_parallel(
-                "Items",
-                "items",
-                begin >> parallel("Inner", begin >> provision, begin >> record),
-            )
-            >> done
-        )
-
-    with WorkflowInstanceForTests(nested_item_retry_wf, "nested_item_retry_wf"):
-        run = run_on_worker("nested_item_retry_wf")
-        assert run.result.isfailed(), f"expected the first run to fail, got {run.result}"
-
-        db.session.expire_all()
-        inner_fork_ids.extend(f.step_id for f in _fork_rows(run.pstat.process_id, "Inner"))
-        assert len(inner_fork_ids) == 2, "expected one Inner fork per item"
-
-        # when
-        retry = resume_on_worker(run.pstat.process_id)
-
-        # then
-        # Item 0's Provision is re-run and fails again; item 1 inherits its own successful Provision.
-        assert provision_attempts == {0: 2, 1: 1}, (
-            f"expected only item 0's failed Provision to be re-run on retry, got {provision_attempts}"
-        )
-        assert retry.result.isfailed(), f"expected the retry to fail on item 0's Provision, got {retry.result}"
-
-        db.session.expire_all()
-        retried_statuses = sorted(
-            f.status for f in _fork_rows(run.pstat.process_id, "Inner") if f.step_id not in inner_fork_ids
-        )
-        assert retried_statuses == ["failed", "success"], (
-            f"expected item 0's retried Inner fork to fail and item 1's to succeed, got {retried_statuses}"
-        )
+        # Each branch has a Start row, the row of its step and a Done row.
+        child_names = sorted(c.name for c in new_fork.child_steps)
+        assert child_names == [
+            branch_step_name(0, always_succeeds_a.name),
+            branch_step_name(0, "Done"),
+            branch_step_name(0, "Start"),
+            branch_step_name(1, "Done"),
+            branch_step_name(1, "Flaky"),
+            branch_step_name(1, "Start"),
+        ], f"new fork's child_steps should hold both branches, got {child_names}"
+        assert all(c.status == ("complete" if c.name.endswith("] Done") else "success") for c in new_fork.child_steps)

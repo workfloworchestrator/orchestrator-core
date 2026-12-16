@@ -13,28 +13,33 @@
 
 """Run a workflow on the worker executor inside the test process.
 
-The parent workflow runs first and records that it waits for its branches. Then every branch task that it dispatched
+The parent workflow runs first and records that it awaits its branches. Then every branch task that it dispatched
 runs inline, in its own database session, and a resume that the join asks for is run as well. This is the order of
 production, without Celery.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, NamedTuple
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
 
 from orchestrator.core.beta.parallel.executor import run_branch
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
+from orchestrator.core.db.models import ProcessStepRelationTable
+from orchestrator.core.services import processes
 from orchestrator.core.services.executors.types import ExecutorFunction
 from orchestrator.core.services.processes import (
     SYSTEM_USER,
     can_be_resumed,
     create_process,
+    fork_save_var,
     load_process,
     safe_logstep,
 )
@@ -85,7 +90,71 @@ class WorkerRun(NamedTuple):
     result: Process
     pstat: ProcessStat
     step_log: list[tuple[Step, Process]]
+    #: One entry for every resume the join asked for.
     resume_calls: list
+    #: The arguments of every branch task the run sent, in the order it sent them.
+    dispatched: list[tuple]
+
+
+def without_marker_rows(fork_step: ProcessStepTable) -> list[ProcessStepTable]:
+    """Return the branch step rows of a fork without its Start rows and its Done rows.
+
+    A Start row is a row whose relation row holds the seed of the branch, and a Done row is a `complete` row. A step
+    that returns `Complete` also writes a `complete` row, and no Done row; use this for branches that do not.
+    """
+    return [
+        relation.child_step
+        for relation in fork_step.child_step_relations
+        if relation.seed_state is None and relation.child_step.status != StepStatus.COMPLETE
+    ]
+
+
+def get_fork_step(process_id: UUID) -> ProcessStepTable:
+    """Return the single fork row of a process, with its relation rows and their step rows."""
+    return db.session.scalars(
+        select(ProcessStepTable)
+        .options(selectinload(ProcessStepTable.child_step_relations).selectinload(ProcessStepRelationTable.child_step))
+        .where(ProcessStepTable.process_id == process_id, ProcessStepTable.branch_count.isnot(None))
+    ).one()
+
+
+def get_forks_of_group(process_id: UUID, name: str) -> list[ProcessStepTable]:
+    """Return the fork rows of the group ``name`` of a process, oldest first."""
+    return list(
+        db.session.scalars(
+            select(ProcessStepTable)
+            .where(
+                ProcessStepTable.process_id == process_id,
+                ProcessStepTable.name == name,
+                ProcessStepTable.branch_kind.isnot(None),
+            )
+            .order_by(ProcessStepTable.started_at)
+        )
+    )
+
+
+def get_relations(fork_step_id: UUID) -> list[ProcessStepRelationTable]:
+    """Return the relation rows of a fork with their step rows, ordered by branch, then by position in the branch."""
+    return list(
+        db.session.scalars(
+            select(ProcessStepRelationTable)
+            .where(ProcessStepRelationTable.parent_step_id == fork_step_id)
+            .options(joinedload(ProcessStepRelationTable.child_step))
+            .order_by(ProcessStepRelationTable.branch_index, ProcessStepRelationTable.order_id)
+        ).unique()
+    )
+
+
+def get_branch_rows(fork_step_id: UUID, branch_index: int) -> list[ProcessStepTable]:
+    """Return the step rows of one branch of a fork, in the order the branch wrote them."""
+    return [relation.child_step for relation in get_relations(fork_step_id) if relation.branch_index == branch_index]
+
+
+def end_process(process_id: UUID, ended_as: ProcessStatus) -> None:
+    """Set the status of a process in a transaction of its own, as the end of the process does."""
+    with db.database_scope():
+        db.session.get_one(ProcessTable, process_id).last_status = ended_as
+        db.session.commit()
 
 
 def _recording_logstep(step_log: list[tuple[Step, Process]]) -> Callable[[ProcessStat, Step, Process], Process]:
@@ -112,17 +181,48 @@ def _recording_logstep(step_log: list[tuple[Step, Process]]) -> Callable[[Proces
     return logstep
 
 
-def _run_branch_inline(process_id, branch_index, fork_step_id, initial_state, current_user, seed_state) -> None:
+def _run_branch_inline(process_id, fork_step_id, branch_index, current_user) -> None:
     """Run one recorded branch task the way its Celery task does."""
     with db.database_scope():
         run_branch(
             process_id=process_id,
-            branch_index=branch_index,
             fork_step_id=fork_step_id,
-            initial_state=initial_state,
+            branch_index=branch_index,
             current_user=current_user,
-            seed_state=seed_state,
         )
+
+
+@contextmanager
+def before_the_parents_save(action: Callable[[], None]) -> Iterator[None]:
+    """Call ``action`` once, right before the parent saves the result of a parallel step that created a fork.
+
+    That result is Waiting, or Success when every branch was inherited. The parent saves it after it dispatched the
+    branches, so ``action`` stands for what a branch worker or an operator can do in between. A parallel step that
+    created no fork, because it was skipped or has no items, leaves ``action`` for a later one.
+    """
+    db_log_step = processes._db_log_step
+    pending = [action]
+
+    def act_then_save(stat, step, process_state, broadcast_func=None):
+        if step.branching is not None and fork_save_var.get() is not None and pending:
+            pending.pop()()
+        return db_log_step(stat, step, process_state, broadcast_func=broadcast_func)
+
+    with patch.object(processes, "_db_log_step", act_then_save):
+        yield
+
+
+def run_dispatched_branches(task: _RecordingTask, dispatched: list[tuple]) -> None:
+    """Run the branch tasks that ``task`` recorded, and so join, and add them to ``dispatched``."""
+    sent, task.dispatched = task.dispatched, []
+    dispatched.extend(sent)
+    for args in sent:
+        _run_branch_inline(*args)
+
+
+def join_before_parent_save(_pstat: ProcessStat, task: _RecordingTask, dispatched: list[tuple]) -> None:
+    """Let every branch run, and so join, before the parent saves its parallel step: the order of a fast worker."""
+    run_dispatched_branches(task, dispatched)
 
 
 def _recorded_outcome(process_id: UUID) -> Process | None:
@@ -151,10 +251,19 @@ def _recorded_outcome(process_id: UUID) -> Process | None:
     return Process.from_status(StepStatus(fork_step.status), fork_step.state)
 
 
-def _run_until_settled(load: Callable[[], ProcessStat], workflow_key: str) -> WorkerRun:
-    """Run the process that ``load`` returns, and everything it dispatches, until nothing is left to run."""
+def _run_until_settled(
+    load: Callable[[], ProcessStat],
+    workflow_key: str,
+    before_parent_save: Callable[[ProcessStat, _RecordingTask, list[tuple]], None] | None = None,
+) -> WorkerRun:
+    """Run the process that ``load`` returns, and everything it dispatches, until nothing is left to run.
+
+    ``before_parent_save`` is called once, with the process, the recorder of the branch tasks and the list of the tasks
+    that ran, right before the parent saves the first parallel step, see :func:`before_the_parents_save`.
+    """
     step_log: list[tuple[Step, Process]] = []
     resume_calls: list = []
+    dispatched: list[tuple] = []
     task = _RecordingTask()
     resumes = _ResumeRecorder()
     logstep = _recording_logstep(step_log)
@@ -165,14 +274,18 @@ def _run_until_settled(load: Callable[[], ProcessStat], workflow_key: str) -> Wo
         patch("orchestrator.core.services.processes.get_execution_context", return_value=resumes),
     ):
         pstat = load()
-        result = runwf(pstat, logstep)
+        with (
+            before_the_parents_save(partial(before_parent_save, pstat, task, dispatched))
+            if before_parent_save
+            else nullcontext()
+        ):
+            result = runwf(pstat, logstep)
+        resume_calls.extend(resumes.process_ids)
 
         for _ in range(MAX_ROUNDS):
             if not task.dispatched:
                 break
-            dispatched, task.dispatched = task.dispatched, []
-            for args in dispatched:
-                _run_branch_inline(*args)
+            run_dispatched_branches(task, dispatched)
 
             new_resumes = resumes.process_ids[len(resume_calls) :]
             resume_calls.extend(new_resumes)
@@ -188,7 +301,7 @@ def _run_until_settled(load: Callable[[], ProcessStat], workflow_key: str) -> Wo
         else:
             raise AssertionError(f"Workflow {workflow_key} did not finish within {MAX_ROUNDS} rounds")
 
-    return WorkerRun(result, pstat, step_log, resume_calls)
+    return WorkerRun(result, pstat, step_log, resume_calls, dispatched)
 
 
 def _load_for_resume(process_id: UUID) -> ProcessStat:
@@ -221,19 +334,28 @@ def _first_run_then_recover(first_run: Callable[[], ProcessStat]) -> Callable[[]
     return load
 
 
-def run_on_worker(workflow_key: str, input_data: State | list[State] | None = None) -> WorkerRun:
+def run_on_worker(
+    workflow_key: str,
+    input_data: State | list[State] | None = None,
+    before_parent_save: Callable[[ProcessStat, _RecordingTask, list[tuple]], None] | None = None,
+) -> WorkerRun:
     """Run ``workflow_key`` on the worker executor, inside the test process.
 
     Args:
         workflow_key: Name of the workflow, as registered in ``ALL_WORKFLOWS``.
         input_data: Input for the first form. A single dict is one page.
+        before_parent_save: Called once right before the parent saves its parallel step, see :func:`_run_until_settled`.
+            Pass :func:`join_before_parent_save` to let every branch run, and join, first.
 
     Returns:
         The final result of the workflow, the process stat, the step log of the main workflow, and one entry for
-        every resume the join asked for. The helper ran those resumes itself.
+        every resume the join asked for, and the arguments of every branch task it sent. The helper ran the branch
+        tasks and the resumes itself.
     """
     return _run_until_settled(
-        _first_run_then_recover(partial(create_process, workflow_key, _as_pages(input_data))), workflow_key
+        _first_run_then_recover(partial(create_process, workflow_key, _as_pages(input_data))),
+        workflow_key,
+        before_parent_save,
     )
 
 
@@ -289,9 +411,12 @@ def create_process_with_state(workflow_key: str, initial_state: State) -> Proces
     )
 
 
-def resume_on_worker(process_id: UUID) -> WorkerRun:
+def resume_on_worker(
+    process_id: UUID, before_parent_save: Callable[[ProcessStat, _RecordingTask, list[tuple]], None] | None = None
+) -> WorkerRun:
     """Resume the process ``process_id`` on the worker executor, as a retry or a scheduled resume does.
 
-    The step log of the result holds only the steps of this resume.
+    The step log of the result holds only the steps of this resume. ``before_parent_save`` is as for
+    :func:`run_on_worker`.
     """
-    return _run_until_settled(partial(_load_for_resume, process_id), str(process_id))
+    return _run_until_settled(partial(_load_for_resume, process_id), str(process_id), before_parent_save)

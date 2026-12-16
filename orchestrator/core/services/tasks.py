@@ -128,14 +128,7 @@ def initialise_celery(celery: Celery) -> None:  # noqa: C901
         local_logger.info("Resume workflow", process_id=process_id)
         return resume_process(process_id, user=user)
 
-    def _run_parallel_branch(
-        process_id: UUID,
-        branch_index: int,
-        fork_step_id: UUID,
-        initial_state: dict,
-        user: str,
-        seed_state: dict | None = None,
-    ) -> UUID | None:
+    def _run_parallel_branch(process_id: UUID, fork_step_id: UUID, branch_index: int, user: str) -> UUID | None:
         local_logger.info(
             "Execute parallel branch",
             process_id=process_id,
@@ -147,9 +140,7 @@ def initialise_celery(celery: Celery) -> None:  # noqa: C901
                 process_id=process_id,
                 branch_index=branch_index,
                 fork_step_id=fork_step_id,
-                initial_state=initial_state,
                 current_user=user,
-                seed_state=seed_state,
             )
         except Exception as exc:
             local_logger.error(
@@ -163,26 +154,14 @@ def initialise_celery(celery: Celery) -> None:  # noqa: C901
             return process_id
 
     @celery_task(name=EXECUTE_PARALLEL_BRANCH_TASK)
-    def execute_parallel_branch_task(
-        process_id: UUID,
-        branch_index: int,
-        fork_step_id: UUID,
-        initial_state: dict,
-        user: str,
-        seed_state: dict | None = None,
-    ) -> UUID | None:
-        return _run_parallel_branch(process_id, branch_index, fork_step_id, initial_state, user, seed_state)
+    def execute_parallel_branch_task(process_id: UUID, fork_step_id: UUID, branch_index: int, user: str) -> UUID | None:
+        return _run_parallel_branch(process_id, fork_step_id, branch_index, user)
 
     @celery_task(name=EXECUTE_PARALLEL_BRANCH_WORKFLOW)
     def execute_parallel_branch_workflow(
-        process_id: UUID,
-        branch_index: int,
-        fork_step_id: UUID,
-        initial_state: dict,
-        user: str,
-        seed_state: dict | None = None,
+        process_id: UUID, fork_step_id: UUID, branch_index: int, user: str
     ) -> UUID | None:
-        return _run_parallel_branch(process_id, branch_index, fork_step_id, initial_state, user, seed_state)
+        return _run_parallel_branch(process_id, fork_step_id, branch_index, user)
 
 
 class CeleryJobWorkerStatus(WorkerStatus):

@@ -30,6 +30,8 @@ Wiring imports (the exceptions to "stable code doesn't import beta code"):
 
 - ``services/tasks.py`` registers the Celery tasks that call through to
   :mod:`orchestrator.core.beta.parallel.executor`.
+- ``services/processes.py`` (``marshall_processes``) sends the paused branches again on an unpause, through
+  :func:`orchestrator.core.beta.parallel.pause.resume_paused_branches`.
 """
 
 from orchestrator.core.beta.parallel.dsl import map_parallel, parallel
