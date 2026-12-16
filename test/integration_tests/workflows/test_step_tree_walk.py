@@ -16,6 +16,8 @@
 ``_find_step_by_group_name`` is what a worker uses to rebuild a branch, and it walks the tree that
 ``BranchSpec`` describes. Both are stable code that ``make_workflow`` relies on, which is why they stay in
 ``orchestrator.core.workflow`` while the beta parallel steps move to ``orchestrator.core.beta.parallel``.
+
+The walk is tested on step lists directly, without a workflow or a database.
 """
 
 from __future__ import annotations
@@ -23,16 +25,14 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.core.beta.parallel import map_parallel, parallel
-from orchestrator.core.testing import WorkflowInstanceForTests
 from orchestrator.core.workflow import (
+    StepList,
     _find_step_by_group_name,
     begin,
     done,
     init,
     step,
-    workflow,
 )
-from orchestrator.core.workflows import get_workflow
 
 
 @step("Outer A")
@@ -75,64 +75,43 @@ def deep_q() -> dict:
     return {"deep_q": "done"}
 
 
-def _make_find_wf(name: str):
-    """Factory for workflow definitions used by _find_step_by_group_name tests."""
+def _steps(name: str) -> StepList:
+    """Build the step list of a ``_find_step_by_group_name`` test case, without making a workflow of it."""
     match name:
         case "flat":
-
-            @workflow()
-            def flat_wf():
-                return init >> parallel("TopLevel", begin >> outer_a, begin >> outer_b) >> done
-
-            return flat_wf, "flat_wf"
+            return init >> parallel("TopLevel", begin >> outer_a, begin >> outer_b) >> done
         case "nested_parallel":
-
-            @workflow()
-            def nested_wf():
-                return (
-                    init
-                    >> parallel(
-                        "Outer",
-                        begin >> outer_a >> parallel("Inner", begin >> inner_x, begin >> inner_y),
-                        begin >> outer_b,
-                    )
-                    >> done
+            return (
+                init
+                >> parallel(
+                    "Outer",
+                    begin >> outer_a >> parallel("Inner", begin >> inner_x, begin >> inner_y),
+                    begin >> outer_b,
                 )
-
-            return nested_wf, "nested_find_wf"
+                >> done
+            )
         case "nested_map_parallel":
-
-            @workflow()
-            def fe_nested_wf():
-                return (
-                    init
-                    >> map_parallel(
-                        "FEOuter",
-                        "items",
-                        begin >> parallel("InsideFE", begin >> inner_x, begin >> inner_y),
-                    )
-                    >> done
+            return (
+                init
+                >> map_parallel(
+                    "FEOuter",
+                    "items",
+                    begin >> parallel("InsideFE", begin >> inner_x, begin >> inner_y),
                 )
-
-            return fe_nested_wf, "fe_nested_find_wf"
+                >> done
+            )
         case "three_levels":
-
-            @workflow()
-            def deep_wf():
-                return (
-                    init
-                    >> parallel(
-                        "L1",
-                        begin
-                        >> parallel("L2", begin >> parallel("L3", begin >> deep_p, begin >> deep_q), begin >> mid_m),
-                        begin >> top_c,
-                    )
-                    >> done
+            return (
+                init
+                >> parallel(
+                    "L1",
+                    begin >> parallel("L2", begin >> parallel("L3", begin >> deep_p, begin >> deep_q), begin >> mid_m),
+                    begin >> top_c,
                 )
-
-            return deep_wf, "deep_find_wf"
+                >> done
+            )
         case _:
-            raise ValueError(f"Unknown workflow: {name}")
+            raise ValueError(f"Unknown step list: {name}")
 
 
 @pytest.mark.workflow
@@ -149,17 +128,16 @@ def _make_find_wf(name: str):
     ],
 )
 def test_find_step_by_group_name(wf_key: str, search_name: str, expected_found: bool) -> None:
-    """_find_step_by_group_name finds (or not) a parallel step at various nesting depths."""
-    wf_func, wf_name = _make_find_wf(wf_key)
+    """_find_step_by_group_name finds (or not) a parallel step at various nesting depths.
 
-    with WorkflowInstanceForTests(wf_func, wf_name):
-        wf = get_workflow(wf_name)
-        assert wf is not None
-        result = _find_step_by_group_name(wf.steps, search_name)
+    The step lists with a nested parallel step are walked directly: ``make_workflow`` rejects them, see
+    ``test_nested_parallel_step_is_rejected`` in ``test/unit_tests/test_workflow.py``.
+    """
+    result = _find_step_by_group_name(_steps(wf_key), search_name)
 
-        if expected_found:
-            assert result is not None, f"Expected to find '{search_name}' but got None"
-            assert result.branching is not None
-            assert result.branching.name == search_name
-        else:
-            assert result is None, f"Expected None for '{search_name}' but found a step"
+    if expected_found:
+        assert result is not None, f"Expected to find '{search_name}' but got None"
+        assert result.branching is not None
+        assert result.branching.name == search_name
+    else:
+        assert result is None, f"Expected None for '{search_name}' but found a step"

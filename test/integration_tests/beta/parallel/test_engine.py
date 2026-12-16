@@ -55,7 +55,6 @@ from orchestrator.core.testing import (
     assert_failed,
     assert_waiting,
 )
-from orchestrator.core.testing.workflows import TEST_USER
 from orchestrator.core.workflow import (
     BranchKind,
     ProcessStatus,
@@ -1128,73 +1127,6 @@ def test_run_worker_branch_last_finisher_records_the_group_status_without_resumi
         assert process.last_step == "Worker join group"
         if branch_status is StepStatus.FAILED:
             assert process.failed_reason == "Branch 0 failed"
-
-
-def test_run_worker_branch_runs_a_nested_parallel_step_under_its_process():
-    """A parallel step nested in a worker branch runs, and creates its own fork row under the same process.
-
-    ``run_branch`` installs ``process_stat_var`` before the branch runs. A nested parallel step reads
-    ``process_id``, ``current_user`` and ``workflow.name`` from it to create the nested fork row and dispatch its
-    branches. Without it, ``exec_parallel_branches`` gets ``process_id = None``, writes no fork row and runs the
-    nested branches without database logging.
-    """
-
-    # given
-    @step("Nested Other Branch Step")
-    def nested_other_branch_step():
-        return {"nested_other": "done"}
-
-    @workflow()
-    def worker_nested_parallel_wf():
-        return (
-            init
-            >> parallel(
-                "Outer",
-                begin >> parallel("Inner", begin >> branch_a_step1, begin >> branch_b_step1),
-                begin >> nested_other_branch_step,
-            )
-            >> done
-        )
-
-    with (
-        _worker_branch_environment("worker_nested_parallel_wf", wf=worker_nested_parallel_wf) as resume_calls,
-        # The branch runs a nested parallel step, which only the worker executor supports.
-        patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-    ):
-        pstat = create_process("worker_nested_parallel_wf", [{}])
-        initial_state = pstat.state.unwrap()
-        outer_fork = _make_fork_step(pstat.process_id, "Outer", branch_count=2, state=initial_state)
-
-        # when
-        run_branch(
-            process_id=pstat.process_id,
-            branch_index=0,
-            fork_step_id=outer_fork.step_id,
-            initial_state=initial_state,
-            current_user=TEST_USER,
-        )
-
-        # then
-        db.session.expire_all()
-        inner_forks = (
-            db.session.query(ProcessStepTable)
-            .filter(
-                ProcessStepTable.process_id == pstat.process_id,
-                ProcessStepTable.name == "Inner",
-                ProcessStepTable.branch_kind == BranchKind.PARALLEL,
-            )
-            .all()
-        )
-        assert len(inner_forks) == 1
-        inner_fork = inner_forks[0]
-        assert inner_fork.created_by == TEST_USER
-        assert inner_fork.branch_count == 2
-        assert inner_fork.status == StepStatus.SUCCESS
-
-        outer_fork = db.session.get(ProcessStepTable, outer_fork.step_id)
-        assert outer_fork.branches_completed == 1
-        # The branch that ran is not the last of the outer fork, so nothing resumes.
-        assert resume_calls.process_ids == []
 
 
 def test_run_worker_branch_failing_resume_leaves_fork_resolved():
