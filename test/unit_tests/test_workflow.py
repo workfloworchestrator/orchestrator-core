@@ -25,6 +25,7 @@ from orchestrator.core import begin, step
 from orchestrator.core.beta.parallel import map_parallel, parallel
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.services.processes import SYSTEM_USER
+from orchestrator.core.targets import Target
 from orchestrator.core.workflow import (
     ENGINE_PAUSED_KEY,
     Abort,
@@ -38,7 +39,6 @@ from orchestrator.core.workflow import (
     StepList,
     Success,
     Suspend,
-    Target,
     Waiting,
     _can_run_next_step,
     _validate_unique_parallel_group_names,
@@ -618,7 +618,7 @@ def test_a_step_group_whose_log_does_not_commit_fails_without_deciding_which_row
     assert "__replace_last_state" not in logged[-1][1]
 
 
-def test_runwf_returns_a_paused_process_without_the_pause_marker(monkeypatch):
+def test_runwf_returns_a_paused_process_without_the_pause_marker(monkeypatch) -> None:
     """A paused top-level process is returned as it was before the paused step: no marker, no new state."""
 
     @step("Step A")

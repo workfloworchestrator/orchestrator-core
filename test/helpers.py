@@ -25,6 +25,7 @@ from sqlalchemy import event, select
 from orchestrator.core.db import ProcessStepTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.services.processes import fork_save_var
+from orchestrator.core.testing.fixtures import _wrapped_database
 from orchestrator.core.workflow import Step, conditional, make_step_function
 
 
@@ -79,6 +80,7 @@ def contains_key(value, key: str) -> bool:
 
 def wrap_the_exit_of(group: Step, wrap: Callable[[Step], Step]) -> Step:
     """Replace the last sub-step of ``group``, its Exit, by ``wrap`` of it, as an author can, and return ``group``."""
+    assert group.sub_steps is not None
     group.sub_steps[-1] = wrap(group.sub_steps[-1])
     return group
 
@@ -126,7 +128,7 @@ def record_statements() -> Iterator[list[str]]:
     def record_statement(_connection, _cursor, statement, *_args) -> None:
         statements.append(statement)
 
-    engine = db.wrapped_database.engine
+    engine = _wrapped_database().engine
     event.listen(engine, "before_cursor_execute", record_statement)
     try:
         yield statements

@@ -268,7 +268,7 @@ def required_input() -> type[FormPage]:
     return Form
 
 
-def test_unpause_of_a_step_group_does_not_ask_for_the_form_of_a_later_sub_step():
+def test_unpause_of_a_step_group_does_not_ask_for_the_form_of_a_later_sub_step() -> None:
     """The group exposes the form of its input step, but a pause during the sub-step before it has no form to answer.
 
     The unpause resumes the group without user input. The workflow runs to the input step and suspends there, as it
@@ -314,7 +314,7 @@ def test_unpause_of_a_step_group_does_not_ask_for_the_form_of_a_later_sub_step()
         assert [(row.name, row.status) for row in rows] == [("Start", "success"), ("Group", "suspend")]
 
 
-def test_step_group_ignores_the_marker_of_an_earlier_group_that_a_cleared_step_carried_forward():
+def test_step_group_ignores_the_marker_of_an_earlier_group_that_a_cleared_step_carried_forward() -> None:
     """A step keeps the marker of an old group in the state, then a later group runs all its sub-steps."""
     executed: list[str] = []
 

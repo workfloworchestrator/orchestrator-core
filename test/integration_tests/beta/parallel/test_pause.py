@@ -366,7 +366,7 @@ def test_double_unpause_resends_each_paused_branch_once(worker, executed):
         pytest.param(False, [ran("Slow"), PAUSED], id="still-paused-at-the-next-step"),
     ],
 )
-def test_unpause_leaves_a_branch_that_is_mid_step_alone(worker, executed, unpaused_meanwhile, expected_tail):
+def test_unpause_leaves_a_branch_that_is_mid_step_alone(worker, executed, unpaused_meanwhile, expected_tail) -> None:
     """A branch in a long step has no Paused row, so an unpause does not send it: it notices the lock at its next step.
 
     It continues when the lock was released by then, and stops there when it was not.
@@ -909,7 +909,7 @@ def test_concurrent_unpauses_resume_each_paused_branch_once(worker, executed):
         assert [branch_log(started.fork_step_id, index) for index in (0, 1)] == [[STARTED, PAUSED, RESUMED]] * 2
 
 
-def test_a_step_group_that_fails_after_the_resume_fails_the_branch(worker, executed):
+def test_a_step_group_that_fails_after_the_resume_fails_the_branch(worker, executed) -> None:
     """The group goes on in its own row, so a failing sub-step fails the branch, whatever marker row comes last."""
 
     @step("G2 fails")
@@ -939,7 +939,9 @@ def test_a_step_group_that_fails_after_the_resume_fails_the_branch(worker, execu
         assert worker.resumes.process_ids == []
 
 
-def test_a_branch_redelivered_after_a_sub_step_that_ran_after_the_resume_continues_from_that_sub_step(worker, executed):
+def test_a_branch_redelivered_after_a_sub_step_that_ran_after_the_resume_continues_from_that_sub_step(
+    worker, executed
+) -> None:
     """The group row holds the state of the last sub-step: a redelivery does not go back to the Resumed state."""
     crashes = [True]
 
@@ -1030,7 +1032,7 @@ def test_a_step_named_paused_that_suspends_is_a_failed_step_not_a_pause(worker, 
         assert resume_paused_branches() == 0
 
 
-def test_no_step_of_a_resumed_branch_sees_the_marker_of_the_markers_rows(worker, executed):
+def test_no_step_of_a_resumed_branch_sees_the_marker_of_the_markers_rows(worker, executed) -> None:
     """The state a step gets is that of the step before the Paused row, without the key that tells a marker row."""
     seen: list[set[str]] = []
 

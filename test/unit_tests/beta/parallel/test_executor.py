@@ -20,6 +20,7 @@ and returns ``Waiting``. These tests live here rather than with the branching he
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -111,6 +112,7 @@ def test_parallel_step_creates_the_fork_and_sends_the_pending_branches(
     assert isinstance(result, Waiting)
     assert result.unwrap() == {"x": 1, "__replace_last_state": True}
     decide = fork_save_var.get()
+    assert isinstance(decide, partial)
     assert (decide.func, decide.args) == (decide_fork_save, (process_stat.process_id, fork_step_id))
 
 
@@ -138,6 +140,7 @@ def test_parallel_step_continues_when_every_branch_is_inherited(process_stat) ->
     assert isinstance(result, Success)
     assert result.unwrap() == {"x": 1, "__replace_last_state": True}
     decide = fork_save_var.get()
+    assert isinstance(decide, partial)
     assert (decide.func, decide.args) == (decide_fork_save, (process_stat.process_id, fork_step_id))
 
 
@@ -173,7 +176,9 @@ def test_worker_branches_submits_the_branches_by_id(mock_get_task: MagicMock, is
     process_id = uuid4()
 
     # when
-    result = dispatch_branches(process_id, fork_id, "test_user", is_task, branch_indices=[0, 2])
+    result = dispatch_branches(  # type: ignore[func-returns-value]
+        process_id, fork_id, "test_user", is_task, branch_indices=[0, 2]
+    )
 
     # then
     assert result is None

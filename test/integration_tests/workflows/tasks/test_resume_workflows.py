@@ -57,6 +57,7 @@ def waiting_process():
 def _note_process_without_steps(status: ProcessStatus) -> ProcessTable:
     workflow = db.session.scalar(select(WorkflowTable).where(WorkflowTable.name == "modify_note"))
 
+    assert workflow is not None
     process = ProcessTable(
         process_id=uuid4(),
         workflow_id=workflow.workflow_id,

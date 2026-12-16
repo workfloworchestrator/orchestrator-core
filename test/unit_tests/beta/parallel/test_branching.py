@@ -148,7 +148,7 @@ def test_callback_step_in_parallel_raises() -> None:
 
 
 def _inputstep() -> Step:
-    @inputstep("Ask the user", assignee=Assignee.SYSTEM)  # type: ignore[untyped-decorator]
+    @inputstep("Ask the user", assignee=Assignee.SYSTEM)
     def ask() -> type[FormPage]:
         return FormPage
 
@@ -174,6 +174,7 @@ def _step_with_own_form() -> Step:
 
 def _form_generator(state: State) -> FormGenerator:
     yield FormPage
+    return {}
 
 
 def _in_step_group(step: Step) -> Step:

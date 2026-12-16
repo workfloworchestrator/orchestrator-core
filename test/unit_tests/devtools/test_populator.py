@@ -42,7 +42,7 @@ def _populator(*process_responses) -> tuple[_Populator, mock.Mock]:
     session.get.side_effect = [_response(PRODUCTS), *(_response(body) for body in process_responses)]
     with mock.patch("orchestrator.core.devtools.populator.requests.Session", return_value=session):
         populator = _Populator()
-    populator.process_id = uuid4()
+    populator.process_id = uuid4()  # type: ignore[assignment]
     populator.started = True
     return populator, session.request
 

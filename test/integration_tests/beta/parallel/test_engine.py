@@ -2480,7 +2480,7 @@ _ABORT_WITH_DICT_ERROR = make_step_function(lambda state: Abort({**state, "error
         pytest.param(_ABORT_WITH_DICT_ERROR, {"code": "domain error"}, id="abort-with-an-error-that-is-no-string"),
     ],
 )
-def test_failed_group_before_parent_save_records_failure_once(failing_step, error):
+def test_failed_group_before_parent_save_records_failure_once(failing_step, error) -> None:
     """A group that fails before the parent saved fails the process, with the error of the branch as a string.
 
     The join only resolves the fork row. The parent finds it failed and takes the failure as the result of its step,
@@ -2644,7 +2644,7 @@ def test_join_of_a_fork_that_the_process_has_gone_past_does_not_continue_the_pro
         assert resume_calls.process_ids == []
 
 
-def test_the_step_after_a_retried_group_runs_once_although_the_superseded_fork_joined_late():
+def test_the_step_after_a_retried_group_runs_once_although_the_superseded_fork_joined_late() -> None:
     """The join of a superseded fork leaves it waiting, so recovery counts the group once and runs the next step.
 
     The parent failed after it sent the branches of the first fork and was retried into a second one. The branches of
@@ -3066,7 +3066,7 @@ def commit_fails_while_the_group_row_is_at(sub_step: str) -> Iterator[list[str]]
         row_state = session.scalar(
             select(ProcessStepTable.state).where(ProcessStepTable.name == branch_step_name(0, "G"))
         )
-        return bool(row_state) and row_state.get("__sub_step") == sub_step
+        return row_state is not None and row_state.get("__sub_step") == sub_step
 
     with failing_commit(row_is_at_the_sub_step, sub_step) as raised:
         yield raised
@@ -3141,7 +3141,7 @@ def test_position_conflict_inside_a_step_group_in_a_branch_is_recovered_not_fail
         assert resume_calls.process_ids == [pstat.process_id]
 
 
-def test_step_group_whose_enter_commit_fails_on_the_main_path_fails_as_a_new_row_after_the_step_before():
+def test_step_group_whose_enter_commit_fails_on_the_main_path_fails_as_a_new_row_after_the_step_before() -> None:
     """Enter was rolled back: there is no group row to replace, so the failed group row must not replace a step."""
     calls: list[str] = []
 
@@ -3149,7 +3149,7 @@ def test_step_group_whose_enter_commit_fails_on_the_main_path_fails_as_a_new_row
     def before_the_group() -> dict:
         return {"before": True}
 
-    group = step_group("G", begin >> step("a")(lambda: calls.append("a") or {}))
+    group = step_group("G", begin >> step("a")(lambda: calls.append("a") or {}))  # type: ignore[func-returns-value]
     wf = workflow()(lambda: init >> before_the_group >> group >> done)
 
     with register_test_workflow(wf) as wf_table:
@@ -3270,7 +3270,7 @@ def conversion_of_a_result_that_fails(key: str) -> Iterator[list[str]]:
 )
 def test_step_group_that_fails_after_a_durable_enter_on_the_main_path_fails_on_the_one_row_it_has(
     failure, id_of_the_failure
-):
+) -> None:
     """Enter committed: the group has its row, which the failure of the group replaces instead of adding another one.
 
     Two rows, `G(success)` and `G(failed)`, would let a retry count the successful one as a cleared group and skip it.
@@ -3281,7 +3281,7 @@ def test_step_group_that_fails_after_a_durable_enter_on_the_main_path_fails_on_t
     def before_the_group() -> dict:
         return {"before": True}
 
-    group = step_group("G", begin >> step("g1")(lambda: calls.append("g1") or {"g1": True}))
+    group = step_group("G", begin >> step("g1")(lambda: calls.append("g1") or {"g1": True}))  # type: ignore[func-returns-value]
     wf = workflow()(lambda: init >> before_the_group >> group >> done)
 
     with register_test_workflow(wf) as wf_table:
@@ -3323,7 +3323,9 @@ def commit_of_the_completed_group_row_loses_its_acknowledgement(row_name: str) -
 
 
 @pytest.mark.parametrize("wrap_exit", EXIT_WRAPPERS)
-def test_step_group_whose_completing_write_is_not_acknowledged_on_the_main_path_keeps_its_one_successful_row(wrap_exit):
+def test_step_group_whose_completing_write_is_not_acknowledged_on_the_main_path_keeps_its_one_successful_row(
+    wrap_exit,
+) -> None:
     """The group ran all its sub-steps and its row is completed: a lost acknowledgement is no failure of the group.
 
     The error goes to the caller of the workflow, as for any step whose commit is not acknowledged. A retry continues
@@ -3336,7 +3338,8 @@ def test_step_group_whose_completing_write_is_not_acknowledged_on_the_main_path_
         return {"before": True}
 
     group = wrap_the_exit_of(
-        step_group("G", begin >> step("g1")(lambda: calls.append("g1") or {"g1": True})), wrap_exit
+        step_group("G", begin >> step("g1")(lambda: calls.append("g1") or {"g1": True})),  # type: ignore[func-returns-value]
+        wrap_exit,
     )
     wf = workflow()(lambda: init >> before_the_group >> group >> done)
 

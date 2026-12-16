@@ -56,7 +56,7 @@ def process_stat() -> ProcessStat:
         )
     )
     db.session.commit()
-    return ProcessStat(process_id, None, None, None, current_user="user")
+    return ProcessStat(process_id, None, None, None, current_user="user")  # type: ignore[arg-type]
 
 
 @pytest.fixture

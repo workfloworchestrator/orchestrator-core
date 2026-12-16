@@ -1116,7 +1116,7 @@ def test_an_abort_after_an_all_inherited_fork_was_created_is_not_undone():
         assert [row.name for row in main_log].count("Done") == 0
 
 
-def test_a_branch_step_named_start_is_not_the_start_row():
+def test_a_branch_step_named_start_is_not_the_start_row() -> None:
     """A step of a branch that is named "Start" is a step like any other.
 
     The Start row of a branch is told apart by the seed on its relation row, not by its name. The step named "Start"
