@@ -972,6 +972,32 @@ def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
     return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
 
 
+#: Statuses that show something else picked the process up after the user was authorized to resume it.
+_PICKED_UP_STATUSES = (ProcessStatus.RUNNING, ProcessStatus.RESUMED)
+
+
+def _resume_if_unchanged(
+    process_id: UUID,
+    user_name: str,
+    authorized: ProcessResumeSnapshot | None,
+    broadcast_func: Callable | None,
+) -> None:
+    """Resume a process, unless it changed since `authorized` was taken or was picked up by something else."""
+    process = _get_process(process_id)
+    snapshot = resume_snapshot(process)
+    if snapshot != authorized:
+        logger.warning(
+            "Cannot resume a process that changed after authorization",
+            process_id=process_id,
+            authorized=authorized,
+            current=snapshot,
+        )
+    elif process.last_status in _PICKED_UP_STATUSES:
+        logger.info(f"Cannot resume a {process.last_status.lower()} process", process_id=process_id)
+    else:
+        resume_process(process, user=user_name, broadcast_func=broadcast_func)
+
+
 async def _async_resume_processes(
     processes: Sequence[ProcessTable],
     user_name: str,
@@ -1002,23 +1028,7 @@ async def _async_resume_processes(
         try:
             for _proc in processes:
                 try:
-                    process = _get_process(_proc.process_id)
-                    if (snapshot := resume_snapshot(process)) != authorized.get(_proc.process_id):
-                        # Process has changed since the user was authorized to resume it
-                        logger.warning(
-                            "Cannot resume a process that changed after authorization",
-                            process_id=_proc.process_id,
-                            authorized=authorized.get(_proc.process_id),
-                            current=snapshot,
-                        )
-                    elif process.last_status == ProcessStatus.RUNNING:
-                        # Process has been started by something else in the meantime
-                        logger.info("Cannot resume a running process", process_id=_proc.process_id)
-                    elif process.last_status == ProcessStatus.RESUMED:
-                        # Process has been resumed by something else in the meantime
-                        logger.info("Cannot resume a resumed process", process_id=_proc.process_id)
-                    else:
-                        resume_process(process, user=user_name, broadcast_func=broadcast_func)
+                    _resume_if_unchanged(_proc.process_id, user_name, authorized.get(_proc.process_id), broadcast_func)
                 except Exception:
                     logger.exception("Failed to resume process", process_id=_proc.process_id)
             logger.info("Completed resuming processes")
