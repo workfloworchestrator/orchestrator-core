@@ -31,7 +31,7 @@ from uuid import uuid4
 import pytest
 import structlog
 from psycopg.errors import DeadlockDetected, SerializationFailure
-from sqlalchemy import event, func, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import selectinload
 from structlog.testing import capture_logs
@@ -65,7 +65,6 @@ from orchestrator.core.services import processes
 from orchestrator.core.services.executors.types import ExecutorFunction
 from orchestrator.core.services.processes import (
     SYSTEM_USER,
-    abort_process,
     can_be_resumed,
     create_process,
     load_process,
@@ -104,10 +103,12 @@ from orchestrator.core.workflow import (
     workflow,
 )
 from pydantic_forms.core import FormPage
-from test.helpers import EXIT_WRAPPERS, get_main_log, wrap_the_exit_of
+from test.helpers import EXIT_WRAPPERS, get_main_log, record_statements, wrap_the_exit_of
 from test.integration_tests.beta.parallel._worker_helpers import (
     _RecordingTask,
+    abort_in_scope,
     create_process_with_state,
+    failing_commit,
     get_branch_rows,
     get_fork_step,
     get_forks_of_group,
@@ -1377,19 +1378,6 @@ def test_send_failure_then_retry_runs_the_parallel_step():
     def send_failure_wf():
         return init >> parallel("Send group", begin >> branch_a_step1, begin >> branch_b_step1) >> done
 
-    def fork_rows(process_id) -> list[ProcessStepTable]:
-        return list(
-            db.session.scalars(
-                select(ProcessStepTable)
-                .where(
-                    ProcessStepTable.process_id == process_id,
-                    ProcessStepTable.name == "Send group",
-                    ProcessStepTable.branch_kind.isnot(None),
-                )
-                .order_by(ProcessStepTable.started_at)
-            )
-        )
-
     with WorkflowInstanceForTests(send_failure_wf, "send_failure_wf"):
         # when: the broker is down
         with (
@@ -1404,7 +1392,7 @@ def test_send_failure_then_retry_runs_the_parallel_step():
         db.session.expire_all()
         process = db.session.get_one(ProcessTable, pstat.process_id)
         assert process.last_status == ProcessStatus.FAILED
-        (first_fork,) = fork_rows(pstat.process_id)
+        (first_fork,) = get_forks_of_group(pstat.process_id, "Send group")
         assert first_fork.status == StepStatus.WAITING
         assert first_fork.branches_completed == 0
         assert [s.name for s in load_process(process).log] == ["Send group", "Done"]
@@ -1416,7 +1404,9 @@ def test_send_failure_then_retry_runs_the_parallel_step():
         assert_complete(retry.result)
         first_fork_id = first_fork.step_id
         db.session.expire_all()
-        new_forks = [fork for fork in fork_rows(pstat.process_id) if fork.step_id != first_fork_id]
+        new_forks = [
+            fork for fork in get_forks_of_group(pstat.process_id, "Send group") if fork.step_id != first_fork_id
+        ]
         assert len(new_forks) == 1
         new_fork_id = new_forks[0].step_id
         assert sorted(args[1:3] for args in retry.dispatched) == [(new_fork_id, 0), (new_fork_id, 1)]
@@ -1667,19 +1657,12 @@ def commits_that_fail(row_name: str, failures: int, lose_acknowledgement: bool =
     after it, as when the connection drops before the worker gets the acknowledgement. Yields the failures that were
     raised.
     """
-    real_commit = WrappedSession.commit
-    raised: list[str] = []
-
-    def commit(session: WrappedSession) -> None:
-        writes_the_row = session.scalar(select(func.count()).where(ProcessStepTable.name == row_name))
-        if not session.is_commit_disabled() and writes_the_row and len(raised) < failures:
-            raised.append(row_name)
-            if lose_acknowledgement:
-                real_commit(session)
-            raise OperationalError("COMMIT", {}, ConnectionError("connection lost while committing"))
-        real_commit(session)
-
-    with patch.object(WrappedSession, "commit", commit):
+    with failing_commit(
+        lambda session: bool(session.scalar(select(func.count()).where(ProcessStepTable.name == row_name))),
+        row_name,
+        failures=failures,
+        lose_acknowledgement=lose_acknowledgement,
+    ) as raised:
         yield raised
 
 
@@ -2577,11 +2560,6 @@ def test_parent_takes_the_fork_row_lock_before_it_writes_the_process_row():
 
     The two sides lock the same two rows. Taking them in the same order, fork row first, cannot deadlock.
     """
-    statements: list[str] = []
-
-    def record_statement(_connection, _cursor, statement, *_args) -> None:
-        statements.append(statement)
-
     task = _RecordingTask()
     wf = workflow()(lambda: init >> parallel("Lock order group", begin >> branch_a_step1, begin >> branch_b_step1))
     with register_test_workflow(wf) as wf_table:
@@ -2590,11 +2568,8 @@ def test_parent_takes_the_fork_row_lock_before_it_writes_the_process_row():
             patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
         ):
             pstat = create_process(wf_table.name, [{}])
-            event.listen(db.wrapped_database.engine, "before_cursor_execute", record_statement)
-            try:
+            with record_statements() as statements:
                 assert runwf(pstat, partial(safe_logstep)).iswaiting()
-            finally:
-                event.remove(db.wrapped_database.engine, "before_cursor_execute", record_statement)
 
         # then: after the fork row and the Start rows were written, the fork row is locked, then the process written
         last_start_row_insert = max(i for i, s in enumerate(statements) if s.startswith("INSERT INTO process_step_rel"))
@@ -2805,8 +2780,7 @@ def test_an_abort_before_the_parents_save_is_not_undone(join_first: bool, fork_s
     def abort_first(pstat, task, dispatched) -> None:
         if join_first:
             run_dispatched_branches(task, dispatched)
-        with db.database_scope():
-            abort_process(db.session.get_one(ProcessTable, pstat.process_id), SYSTEM_USER)
+        abort_in_scope(pstat.process_id)
 
     with register_test_workflow(wf) as wf_table:
         # when
@@ -3033,19 +3007,14 @@ def test_redelivered_branch_does_not_rewind_a_plain_step_that_carries_the_marker
 @contextmanager
 def commit_fails_while_the_group_row_is_at(sub_step: str) -> Iterator[list[str]]:
     """Make the commit of the transaction that leaves the row of group ``G`` in branch 0 at ``sub_step`` fail, once."""
-    real_commit = WrappedSession.commit
-    raised: list[str] = []
 
-    def commit(session: WrappedSession) -> None:
+    def row_is_at_the_sub_step(session: WrappedSession) -> bool:
         row_state = session.scalar(
             select(ProcessStepTable.state).where(ProcessStepTable.name == branch_step_name(0, "G"))
         )
-        if not session.is_commit_disabled() and not raised and row_state and row_state.get("__sub_step") == sub_step:
-            raised.append(sub_step)
-            raise OperationalError("COMMIT", {}, ConnectionError("connection lost while committing"))
-        real_commit(session)
+        return bool(row_state) and row_state.get("__sub_step") == sub_step
 
-    with patch.object(WrappedSession, "commit", commit):
+    with failing_commit(row_is_at_the_sub_step, sub_step) as raised:
         yield raised
 
 
@@ -3288,18 +3257,14 @@ def commit_of_the_completed_group_row_loses_its_acknowledgement(row_name: str) -
 
     The row is completed when it is a success without the ``__sub_step`` of the group. Yields the failures raised.
     """
-    real_commit = WrappedSession.commit
-    raised: list[str] = []
 
-    def commit(session: WrappedSession) -> None:
+    def completes_the_row(session: WrappedSession) -> bool:
         row = session.scalar(select(ProcessStepTable).where(ProcessStepTable.name == row_name))
-        completes_the_row = row is not None and row.status == StepStatus.SUCCESS and "__sub_step" not in row.state
-        real_commit(session)
-        if not session.is_commit_disabled() and completes_the_row and not raised:
-            raised.append(row_name)
-            raise OperationalError("COMMIT", {}, ConnectionError("connection lost after committing"))
+        return row is not None and row.status == StepStatus.SUCCESS and "__sub_step" not in row.state
 
-    with patch.object(WrappedSession, "commit", commit):
+    with failing_commit(
+        completes_the_row, row_name, lose_acknowledgement=True, message="connection lost after committing"
+    ) as raised:
         yield raised
 
 

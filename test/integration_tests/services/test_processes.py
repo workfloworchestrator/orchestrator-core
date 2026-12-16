@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic_i18n import PydanticI18n
-from sqlalchemy import event, select
+from sqlalchemy import select
 
 from orchestrator.core.api.error_handling import ProblemDetailException
 from orchestrator.core.config.assignee import Assignee
@@ -77,6 +77,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflows.removed_workflow import removed_workflow
 from pydantic_forms.core.translations import translations
 from pydantic_forms.exceptions import FormValidationError
+from test.helpers import record_statements
 from test.integration_tests.conftest import wait_for_running_jobs_count
 from test.integration_tests.fixtures.workflows import initial_input_form, step1, step2
 
@@ -1453,17 +1454,9 @@ def test_the_processes_that_an_unpause_resumes_are_selected_with_one_query(simpl
         branch_kind=BranchKind.PARALLEL,
         branch_count=2,
     )
-    statements: list[str] = []
-
-    def record_statement(_connection, _cursor, statement, *_args) -> None:
-        statements.append(statement)
-
     # when
-    event.listen(db.session.get_bind(), "before_cursor_execute", record_statement)
-    try:
+    with record_statements() as statements:
         processes = _get_running_processes()
-    finally:
-        event.remove(db.session.get_bind(), "before_cursor_execute", record_statement)
 
     # then
     assert len(processes) == 3

@@ -115,10 +115,9 @@ def exec_parallel_branches(
     # __replace_last_state tells safe_logstep to update the fork row in-place rather than write a separate main-log
     # row alongside it.
     result_state = initial_state | {"__replace_last_state": True}
-    save_decision = partial(executor.decide_fork_save, process_id, fork_step_id)
+    fork_save_var.set(partial(executor.decide_fork_save, process_id, fork_step_id))
     if not branch_indices:
         # Every branch was inherited: the fork row is created as resolved, and the workflow continues in this run.
-        fork_save_var.set(save_decision)
         return Success(result_state)
 
     from orchestrator.core.services.workflows import get_workflow_by_name
@@ -126,5 +125,4 @@ def exec_parallel_branches(
     wf_table = get_workflow_by_name(pstat.workflow.name)
     is_task = wf_table.is_task if wf_table else False
     executor.dispatch_branches(process_id, fork_step_id, current_user, is_task, branch_indices)
-    fork_save_var.set(save_decision)
     return Waiting(result_state)

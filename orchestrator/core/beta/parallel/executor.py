@@ -58,6 +58,7 @@ from orchestrator.core.services.processes import (
     set_process_status,
 )
 from orchestrator.core.workflow import (
+    STOPPED_PROCESS_STATUSES,
     Abort,
     Complete,
     Failed,
@@ -88,8 +89,8 @@ logger = structlog.get_logger(__name__)
 #: How often a transaction is tried when the database refuses it with a serialization failure.
 _SERIALIZATION_ATTEMPTS = 5
 
-#: The result of the parallel step when the process was stopped before the parent saved it, per status of the process:
-#: aborted by a user, or completed.
+#: The result of the parallel step when the process was stopped before the parent saved it, per status in
+#: ``STOPPED_PROCESS_STATUSES``: aborted by a user, or completed.
 _STOPPED_PROCESS_RESULTS: dict[str, Callable[[State], Process]] = {
     ProcessStatus.ABORTED: Abort,
     ProcessStatus.COMPLETED: Complete,
@@ -179,9 +180,8 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
     branch stays at its last durable position, which is pending when no step row was written, and a redelivery
     continues from there.
 
-    Two workers can run the same unfinished branch at the same time. Every row is written only right after the row
-    its worker expects to be the latest, and the database keeps one row per position of a branch, so neither writes a
-    row behind or after a row of the other; the one whose write is refused goes on after the rows of the other.
+    Two workers can run the same unfinished branch at the same time. The one whose write is refused because the other
+    took the position goes on after the rows of the other, see :func:`make_branch_dblogstep`.
 
     Raises:
         ValueError: If the fork step is unknown, or has no Start row for the branch.
@@ -280,7 +280,7 @@ def _run_branch_steps(
 def _process_was_stopped(process_id: UUID) -> bool:
     """Return whether the process was aborted or has completed, from its status read again: its branches stop."""
     status = db.session.scalar(select(ProcessTable.last_status).where(ProcessTable.process_id == process_id))
-    return status in _STOPPED_PROCESS_RESULTS
+    return status in STOPPED_PROCESS_STATUSES
 
 
 def _exec_branch_step(
@@ -303,9 +303,7 @@ def _log_pause(fork_step_id: UUID, dblogstep: StepLogFuncInternal, paused: Proce
     The engine's lock was read by the step that did not run, in a transaction that ended before this one. An unpause
     that came in between finds no Paused row to resume, so the row is written under the lock of the fork row, which
     that unpause takes as well, and only when the lock of the engine is still set when it is read again: the unpause
-    cleared it before it took the fork lock. At `REPEATABLE READ` that read can come from a snapshot from before the
-    unpause, so the fork row is updated as well, without a change: an unpause that waited for the fork lock is refused
-    it with a serialization failure and reads the Paused row when it tries again.
+    cleared it before it took the fork lock. The fork row is also touched, see :func:`touch_fork_row`.
 
     Raises:
         BranchPositionChangedError: If the position of the row was taken by another worker.
@@ -334,7 +332,8 @@ def touch_fork_row(fork_step_id: UUID) -> None:
 
     A transaction that took its snapshot before this one commits is refused the row lock with a serialization failure,
     which makes it read again. A pause and an unpause both do this, so that neither acts on a read that the other made
-    stale.
+    stale: the lock of the engine that a pause reads again can come from a snapshot from before the unpause, and an
+    unpause that waited for the fork lock then reads the Paused row when it tries again.
     """
     db.session.execute(
         update(ProcessStepTable)
@@ -386,9 +385,8 @@ def _recover_branch(
     conflict, another worker wrote that row, and the group goes on from it instead of being failed over the row of the
     other worker. So is a position conflict with a Paused or a Resumed row, which an unpause wrote.
     A Paused row that could not be written is no failed step, as the step did not run: the branch stays at its last
-    durable position. Otherwise the attempted step is written as failed, at the position read here: when another worker
-    wrote a row there in the meantime, also one that the transaction of this read cannot see, the database refuses that
-    write (see :func:`make_branch_dblogstep`), and the rows decide again.
+    durable position. Otherwise the attempted step is written as failed, at the position read here. When another worker
+    took that position meanwhile, the write is refused and the rows decide again, see :func:`make_branch_dblogstep`.
 
     Returns:
         The position of the branch to go on from, which has ended when the failed row was written, or ``None`` when
@@ -405,8 +403,8 @@ def _recover_branch(
         log_branch_step_failure(
             new_dblogstep(position.order_id), step_, error, replaces_latest_row=position.step_group_in_progress
         )
-    except BranchPositionChangedError:
-        logger.info("Another worker wrote a row of the branch first", branch_index=branch_index, step_name=step_.name)
+    except BranchPositionChangedError as e:
+        _log_branch_write_error(branch_index, step_, e)
         return _recover_branch(fork_step_id, branch_index, branch, new_dblogstep, step_, index, error)
     except Exception:
         logger.exception("Failed to save the failure of a branch step", step_name=step_.name, branch_index=branch_index)
@@ -428,18 +426,16 @@ def _attempted_step_did_not_fail(position: BranchPosition, index: int, error: Ex
     )
 
 
-def _failed_branch(
-    fork_step: ProcessStepTable, progress: dict[int, tuple[BranchProgress, UUID]]
-) -> tuple[int, ProcessStepTable] | None:
+def _failed_branch(progress: dict[int, tuple[BranchProgress, UUID]]) -> tuple[int, ProcessStepTable] | None:
     """Return the index and the latest row of the failed branch with the lowest index, or ``None`` when none failed.
 
     The row is loaded here, and only for that branch: the classification of the branches loads no state.
     """
     return next(
         (
-            (branch_index, db.session.get_one(ProcessStepTable, progress[branch_index][1]))
-            for branch_index in range(fork_step.branch_count)
-            if progress[branch_index][0] is BranchProgress.FAILED
+            (branch_index, db.session.get_one(ProcessStepTable, step_id))
+            for branch_index, (branch_status, step_id) in progress.items()
+            if branch_status is BranchProgress.FAILED
         ),
         None,
     )
@@ -461,7 +457,7 @@ def _resolve_fork_step(fork_step: ProcessStepTable, progress: dict[int, tuple[Br
     Does not commit: the caller commits the fork update together with the count of finished branches, and records the
     group's outcome or resumes the parent workflow afterwards.
     """
-    failed_branch = _failed_branch(fork_step, progress)
+    failed_branch = _failed_branch(progress)
     if failed_branch is None:
         fork_step.status = StepStatus.SUCCESS
         return None
@@ -515,6 +511,8 @@ def lock_row(model: type[T], primary_key: UUID) -> T:
     join, the parent's save and the pause and unpause, but it leaves alone the ``FOR KEY SHARE`` lock that the foreign
     keys of a branch's rows take on the process row and on the fork row, in that order. A ``FOR UPDATE`` on the fork row
     and then on the process row would deadlock with a branch that sits between those two inserts.
+
+    Every transaction that locks both rows takes the fork row first and the process row after it.
     """
     return db.session.get_one(model, primary_key, with_for_update={"key_share": True}, populate_existing=True)
 
@@ -551,7 +549,7 @@ def _join_transaction(
 ) -> Callable[[], None] | None:
     """Run the transaction of :func:`_join`.
 
-    The fork row is locked first and the process row after it, which is the order of the parent's save.
+    The fork row is locked first and the process row after it, see :func:`lock_row`.
 
     Returns:
         What the join does after the commit: resume the parent, or tell the clients that the group failed. ``None``
@@ -560,11 +558,7 @@ def _join_transaction(
     with transactional(db, logger):
         fork_step = lock_row(ProcessStepTable, fork_step_id)
         progress = branch_progress(fork_step_id)
-        fork_step.branches_completed = sum(
-            progress[branch_index][0].is_finished
-            for branch_index in range(fork_step.branch_count)
-            if branch_index in progress
-        )
+        fork_step.branches_completed = sum(branch_status.is_finished for branch_status, _ in progress.values())
         logger.info(
             "Branch finished",
             completed=fork_step.branches_completed,
@@ -600,7 +594,7 @@ def decide_fork_save(process_id: UUID, fork_step_id: UUID) -> ForkSave:
 
     The result is ``Waiting``, or ``Success`` when the fork row was created resolved because every branch was inherited
     from an earlier fork. The parent calls this when it saves that result, before it writes anything, see
-    ``fork_save_var``. It locks the fork row, then reads the process row fresh under its lock: the order of the join.
+    ``fork_save_var``. It locks the fork row, then reads the process row fresh under its lock, see :func:`lock_row`.
     The decision is:
 
     - The process was stopped meanwhile (it was aborted, or it completed): nothing is written and the workflow does not
@@ -625,16 +619,16 @@ def _decide_fork_save(process_id: UUID, fork_step_id: UUID) -> ForkSave:
     """Take the decision of :func:`decide_fork_save` in a single attempt."""
     fork_step = lock_row(ProcessStepTable, fork_step_id)
     process = lock_row(ProcessTable, process_id)
-    if process.last_status in _STOPPED_PROCESS_RESULTS:
+    if process.last_status in STOPPED_PROCESS_STATUSES:
         logger.info("The process was stopped before the parent saved the group", process_status=process.last_status)
-        return ForkSave(fork_step, _STOPPED_PROCESS_RESULTS[process.last_status](fork_step.state), records_result=False)
+        return ForkSave(fork_step, _STOPPED_PROCESS_RESULTS[process.last_status](fork_step.state))
     if fork_step.status == StepStatus.WAITING:
         return ForkSave(fork_step)
 
     logger.info("A join resolved the group before the parent saved it", group_status=fork_step.status)
     if fork_step.status == StepStatus.SUCCESS:
         return ForkSave(fork_step, Success(fork_step.state))
-    failed_branch = _failed_branch(fork_step, branch_progress(fork_step_id))
+    failed_branch = _failed_branch(branch_progress(fork_step_id))
     failure = _failure_of_branch(*failed_branch) if failed_branch is not None else Failed(fork_step.state)
     return ForkSave(fork_step, failure)
 

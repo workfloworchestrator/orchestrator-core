@@ -20,7 +20,7 @@ from uuid import UUID
 
 import pytest
 from deepdiff import DeepDiff
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from orchestrator.core.db import ProcessStepTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
@@ -116,3 +116,19 @@ def get_main_log(process_id: UUID) -> list[ProcessStepTable]:
             .order_by(ProcessStepTable.completed_at)
         )
     )
+
+
+@contextmanager
+def record_statements() -> Iterator[list[str]]:
+    """Record the SQL statements that the engine executes during the block, and yield the list they are added to."""
+    statements: list[str] = []
+
+    def record_statement(_connection, _cursor, statement, *_args) -> None:
+        statements.append(statement)
+
+    engine = db.wrapped_database.engine
+    event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", record_statement)

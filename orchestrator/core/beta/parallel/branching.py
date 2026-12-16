@@ -34,6 +34,7 @@ from sqlalchemy.orm import contains_eager, joinedload
 from orchestrator.core.db import ProcessStepTable, db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.db.models import BRANCH_POSITION_CONSTRAINT_NAME, ProcessStepRelationTable
+from orchestrator.core.services.processes import pop_internal_state_keys
 from orchestrator.core.types import ErrorDict
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.utils.errors import error_state_to_dict
@@ -258,11 +259,8 @@ def make_branch_dblogstep(
     def branch_dblogstep(step_: Step, p: Process) -> Process:
         nonlocal latest_order_id_written
         state = p.unwrap()
-        step_name = state.pop("__step_name_override", step_.name)
-        importance = state.pop("__step_importance_override", None) or step_.importance
-        replaces_latest_row = state.pop("__replace_last_state", None)
-        for key in state.pop("__remove_keys", []):
-            state.pop(key, None)
+        step_name, importance_override, replaces_latest_row = pop_internal_state_keys(state, step_.name)
+        importance = importance_override or step_.importance
         if replaces_latest_row and (replaced := replace_latest_row(p, state, importance)) is not None:
             return replaced
 
@@ -402,7 +400,7 @@ def write_branch_start_rows(
     fork_step_id: UUID,
     initial_state: State,
     item_seeds: list[State] | None,
-    branch_indices: Iterable[int],
+    branch_indices: Sequence[int],
     current_user: str,
 ) -> None:
     """Write the Start row of every branch in ``branch_indices``, each with its relation row.
@@ -415,17 +413,12 @@ def write_branch_start_rows(
 
     Does not commit: the caller writes the fork row in the same transaction.
     """
-    branch_indices = list(branch_indices)
-
-    def item_seed_of(branch_index: int) -> State:
-        return item_seeds[branch_index] if item_seeds is not None else {}
-
     start_rows = [
         ProcessStepTable(
             process_id=process_id,
             name=branch_step_name(branch_index, "Start"),
             status=StepStatus.SUCCESS,
-            state=item_seed_of(branch_index),
+            state=item_seeds[branch_index] if item_seeds is not None else {},
             created_by=current_user,
         )
         for branch_index in branch_indices
@@ -710,8 +703,8 @@ def create_fork_step(
     Returns the fork step_id (not the ORM object) to avoid stale-object issues.
     """
     with db.database_scope():
-        prior_failed = db.session.scalars(
-            select(ProcessStepTable)
+        prior_failed_id = db.session.scalars(
+            select(ProcessStepTable.step_id)
             .where(
                 ProcessStepTable.process_id == process_id,
                 ProcessStepTable.name == name,
@@ -724,12 +717,12 @@ def create_fork_step(
 
         inherited_branches: set[int] = set()
         inherited_relations: list[ProcessStepRelationTable] = []
-        if prior_failed is not None:
+        if prior_failed_id is not None:
             # Re-inherit the steps of the branches that succeeded in the prior fork, as they were recorded there: the
             # latest step of each branch determines its result, and the earlier ones are its history. One query reads
             # the relations; each copy keeps its own order_id, which is part of the primary key, so the copy order
             # doesn't matter.
-            relations = _select_branch_relations(prior_failed.step_id)
+            relations = _select_branch_relations(prior_failed_id)
             inherited_branches = {
                 idx
                 for idx, history in _branch_histories(relations).items()
@@ -764,10 +757,6 @@ def create_fork_step(
             )
             for rel in inherited_relations
         )
-        if not pending_branches:
-            db.session.commit()
-            return fork_step.step_id
-
         write_branch_start_rows(
             process_id, fork_step.step_id, initial_state, item_seeds, pending_branches, current_user
         )

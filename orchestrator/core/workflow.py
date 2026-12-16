@@ -975,6 +975,9 @@ TERMINAL_PROCESS_STATUSES = frozenset(
     }
 )
 
+#: The statuses of a process that was stopped by a user or ran to its end: it was aborted, or it completed.
+STOPPED_PROCESS_STATUSES = frozenset({ProcessStatus.ABORTED, ProcessStatus.COMPLETED})
+
 
 @strawberry.enum(name="BranchKind", graphql_name_from="value")
 class BranchKind(strEnum):

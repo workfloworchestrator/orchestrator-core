@@ -44,7 +44,6 @@ from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.services.processes import (
     SYSTEM_USER,
-    abort_process,
     can_be_resumed,
     create_process,
     load_process,
@@ -79,6 +78,7 @@ from test.integration_tests.beta.parallel._worker_helpers import (
     _RecordingTask,
     _ResumeRecorder,
     _run_branch_inline,
+    abort_in_scope,
     create_process_with_state,
     end_process,
     get_branch_rows,
@@ -1094,8 +1094,7 @@ def test_an_abort_after_an_all_inherited_fork_was_created_is_not_undone():
     """
 
     def abort_process_now(pstat, _task, _dispatched) -> None:
-        with db.database_scope():
-            abort_process(db.session.get_one(ProcessTable, pstat.process_id), SYSTEM_USER)
+        abort_in_scope(pstat.process_id)
 
     with failed_map_group(["good"]) as (run, first_fork, _first_state, _state):
         # when
@@ -1310,11 +1309,6 @@ def test_step_group_inside_a_branch_logs_through_the_logger_of_its_branch_in_any
 # --- Tests: a process that ended while its branches were queued or running ---
 
 
-def _abort(process_id) -> None:
-    with db.database_scope():
-        abort_process(db.session.get_one(ProcessTable, process_id), SYSTEM_USER)
-
-
 @contextmanager
 def _sent_branches(*branches):
     """Run a parent with a parallel step over ``branches`` until it awaits them; yield its ids, fork row and tasks."""
@@ -1339,7 +1333,7 @@ def _sent_branches(*branches):
 @pytest.mark.parametrize(
     ("stop_process", "ended_as"),
     [
-        pytest.param(_abort, ProcessStatus.ABORTED, id="aborted"),
+        pytest.param(abort_in_scope, ProcessStatus.ABORTED, id="aborted"),
         pytest.param(partial(end_process, ended_as=ProcessStatus.COMPLETED), ProcessStatus.COMPLETED, id="completed"),
     ],
 )
@@ -1369,7 +1363,7 @@ def test_running_branch_stops_at_its_next_step_after_abort() -> None:
 
     @step("Aborts the process")
     def aborts_the_process() -> dict:
-        _abort(abort_target[0])
+        abort_in_scope(abort_target[0])
         return {"aborted_it": True}
 
     abort_target: list = []
@@ -1410,7 +1404,7 @@ def test_join_of_an_aborted_process_resolves_the_fork_and_continues_nothing(bran
         with patch("orchestrator.core.beta.parallel.executor._join"):
             for args in tasks:
                 _run_branch_inline(*args)
-        _abort(process_id)
+        abort_in_scope(process_id)
         db.session.expire_all()
         main_log = [row.name for row in get_main_log(process_id)]
 

@@ -54,7 +54,6 @@ class ResumedBranches(NamedTuple):
     """The branches that an unpause wrote a Resumed row for, in a fork of a process, and where to send them."""
 
     process_id: UUID
-    fork_step_id: UUID
     is_task: bool
     branch_indices: list[int]
 
@@ -91,23 +90,23 @@ def resume_paused_branches() -> int:
 def _resume_paused_branches_of(fork_step_id: UUID) -> int:
     """Send the paused branches of one fork, and return how many were sent."""
     resumed = retry_on_serialization_failure(partial(_write_resumed_rows, fork_step_id))
-    if resumed is None or not resumed.branch_indices:
+    if resumed is None:
         return 0
-    return _send(resumed)
+    return _send(fork_step_id, resumed)
 
 
 def _write_resumed_rows(fork_step_id: UUID) -> ResumedBranches | None:
     """Write the Resumed rows of the paused branches of a fork under its row lock, and commit them.
 
     Nothing is written before the lock of the fork row is taken, so that the transaction can be tried again after a
-    serialization failure. The process is locked after the fork row, which is the order of the join. Returns
-    ``None`` when there is nothing to send: the fork row is resolved meanwhile, its process has ended, or the fork is
-    not the latest row of the main log of its process any more, so that the process does not await it.
+    serialization failure. The process is locked after the fork row, see
+    :func:`orchestrator.core.beta.parallel.executor.lock_row`. Returns ``None`` when there is nothing to send: the fork
+    row is resolved meanwhile, its process has ended, or the fork is not the latest row of the main log of its process
+    any more, so that the process does not await it.
 
-    A transaction that waited for the lock at `REPEATABLE READ` is refused it when the branch that held it updated the
-    fork row, see :func:`orchestrator.core.beta.parallel.executor._log_pause`, and is tried again by the caller. This
-    transaction updates the fork row as well, so that a branch that read the lock of the engine before it, and waits
-    for the fork lock, is refused it in the same way and reads the lock again.
+    The fork row is touched for the pause of a branch to be refused, see
+    :func:`orchestrator.core.beta.parallel.executor.touch_fork_row`. A transaction that was refused the lock is tried
+    again by the caller.
     """
     with transactional(db, logger):
         fork_step = lock_row(ProcessStepTable, fork_step_id)
@@ -120,26 +119,24 @@ def _write_resumed_rows(fork_step_id: UUID) -> ResumedBranches | None:
             return None
         touch_fork_row(fork_step_id)
         branch_indices = write_branch_resumed_rows(process.process_id, fork_step_id, SYSTEM_USER)
-        return ResumedBranches(process.process_id, fork_step_id, process.is_task, branch_indices)
+        return ResumedBranches(process.process_id, process.is_task, branch_indices)
 
 
-def _send(resumed: ResumedBranches) -> int:
-    """Send the branches of ``resumed`` one by one, and return how many were sent.
+def _send(fork_step_id: UUID, resumed: ResumedBranches) -> int:
+    """Send the branches of ``resumed`` of a fork one by one, and return how many were sent.
 
     A branch that cannot be sent stops the sending, so the log tells which branch failed and which ones were not tried.
     """
-    sent = 0
-    for branch_index in resumed.branch_indices:
+    for sent, branch_index in enumerate(resumed.branch_indices):
         try:
-            dispatch_branches(resumed.process_id, resumed.fork_step_id, SYSTEM_USER, resumed.is_task, [branch_index])
+            dispatch_branches(resumed.process_id, fork_step_id, SYSTEM_USER, resumed.is_task, [branch_index])
         except Exception:
             logger.exception(
                 "Failed to send the resumed branches, they stay resumed",
                 process_id=str(resumed.process_id),
-                fork_step_id=str(resumed.fork_step_id),
+                fork_step_id=str(fork_step_id),
                 failed_branch=branch_index,
                 not_tried=resumed.branch_indices[sent + 1 :],
             )
-            break
-        sent += 1
-    return sent
+            return sent
+    return len(resumed.branch_indices)

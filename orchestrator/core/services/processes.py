@@ -343,13 +343,10 @@ def latest_main_log_step(process_id: UUID) -> ProcessStepTable | None:
 
 def is_latest_main_log_step(step: ProcessStepTable) -> bool:
     """Return whether ``step`` is the step that completed last in the main log of its process."""
-    latest_step = latest_main_log_step(step.process_id)
-    return latest_step is not None and latest_step.step_id == step.step_id
-
-
-def _step_to_update(process_id: UUID, fork_step: ProcessStepTable | None) -> ProcessStepTable | None:
-    """Return the row that a save replaces and compares with: ``fork_step`` when given, else the latest main log row."""
-    return fork_step if fork_step is not None else latest_main_log_step(process_id)
+    latest_step_id = db.session.scalar(
+        _latest_main_log_step_select(step.process_id).with_only_columns(ProcessStepTable.step_id)
+    )
+    return latest_step_id is not None and latest_step_id == step.step_id
 
 
 def _is_failed_step_group_row(step: Step, process_state: WFProcess, last_db_step: ProcessStepTable) -> bool:
@@ -358,15 +355,43 @@ def _is_failed_step_group_row(step: Step, process_state: WFProcess, last_db_step
     The group failed without a result of its own sub steps, so the database decides: its row is the latest row of the
     main log only if it is durable, and a row of another step, with the marker of another group or none, is not its row.
     """
+    if not process_state.isfailed() or step.sub_steps is None:
+        return False
     last_state = WFProcess.from_status(StepStatus(last_db_step.status), last_db_step.state)
-    return process_state.isfailed() and last_state is not None and is_step_group_in_progress(last_state, step)
+    return last_state is not None and is_step_group_in_progress(last_state, step)
 
 
-def _replaces_last_state(
-    asked_to_replace: bool, step: Step, process_state: WFProcess, last_db_step: ProcessStepTable
-) -> bool:
-    """Return whether a save replaces ``last_db_step``: it was asked to, or a failed step group has it as its row."""
-    return asked_to_replace or _is_failed_step_group_row(step, process_state, last_db_step)
+class InternalStateKeys(NamedTuple):
+    """The internal state keys that customise how a step is logged, see :func:`pop_internal_state_keys`."""
+
+    step_name: str
+    importance: str | None
+    replaces_last_state: bool
+
+
+def pop_internal_state_keys(state: State, default_step_name: str) -> InternalStateKeys:
+    """Remove the internal keys that customise how a step is logged from ``state``, and return their values.
+
+    The keys are used for this purpose only and are not stored: ``__step_name_override``,
+    ``__step_importance_override``, ``__replace_last_state`` and ``__remove_keys``, together with the keys that the
+    last one lists. A ``__remove_keys`` value that is not iterable is logged and removes no key.
+
+    Args:
+        state: The state of the step result. It is changed in place.
+        default_step_name: The name to return when the state does not override it.
+    """
+    step_name = state.pop("__step_name_override", default_step_name)
+    importance = state.pop("__step_importance_override", None)
+    replaces_last_state = bool(state.pop("__replace_last_state", None))
+    try:
+        keys_to_remove = state.get("__remove_keys", [])
+        for k in keys_to_remove:
+            state.pop(k, None)
+    except TypeError:
+        logger.error("Value for '__keys_to_remove' is not iterable.")
+    finally:
+        state.pop("__remove_keys", None)
+    return InternalStateKeys(step_name, importance, replaces_last_state)
 
 
 def _get_current_step_to_update(
@@ -390,26 +415,9 @@ def _get_current_step_to_update(
     # Exclude rows that are branch children of a parallel fork step. Otherwise the
     # last-completed query picks the last-finishing branch and ``__replace_last_state``
     # overwrites that branch's state with the parent workflow's state.
-    last_db_step = _step_to_update(p.process_id, fork_step)
+    last_db_step = fork_step if fork_step is not None else latest_main_log_step(p.process_id)
 
-    # Core internal: __step_name_override
-    step_name = step_state.pop("__step_name_override", step.name)
-
-    # Core internal: __step_importance_override
-    step_importance = step_state.pop("__step_importance_override", None)
-
-    # Core internal: __replace_last_state
-    asked_to_replace = bool(step_state.pop("__replace_last_state", None))
-
-    # Core internal: __remove_keys
-    try:
-        keys_to_remove = step_state.get("__remove_keys", [])
-        for k in keys_to_remove:
-            step_state.pop(k, None)
-    except TypeError:
-        logger.error("Value for '__keys_to_remove' is not iterable.")
-    finally:
-        step_state.pop("__remove_keys", None)
+    step_name, step_importance, asked_to_replace = pop_internal_state_keys(step_state, step.name)
 
     # We don't have __last_step_started in __remove_keys because the way __remove_keys is populated appears like it would overwrite
     # what's put there in the step decorator in certain cases (step groups and callback steps)
@@ -442,7 +450,7 @@ def _get_current_step_to_update(
             current_step = last_db_step
 
     # Replaced after the check above, so that the check compares the result with the row as it was before this save
-    if last_db_step is not None and _replaces_last_state(asked_to_replace, step, process_state, last_db_step):
+    if last_db_step is not None and (asked_to_replace or _is_failed_step_group_row(step, process_state, last_db_step)):
         current_step = last_db_step
         current_step.status = process_state.status
         current_step.state = step_state
@@ -480,8 +488,11 @@ class ForkSave(NamedTuple):
     fork_step: ProcessStepTable
     #: The result to log instead of the Waiting result, because the fork row was resolved before the save.
     result: WFProcess | None = None
-    #: Whether ``result`` is recorded on the process. It is not when the process ended meanwhile: nothing is written.
-    records_result: bool = True
+
+    @property
+    def records_result(self) -> bool:
+        """Whether ``result`` is recorded on the process: not for an Abort or a Complete, as the process ended."""
+        return self.result is not None and not (self.result.isabort() or self.result.iscomplete())
 
 
 #: Set by a step that fans out into branches, right before it returns its result: the function takes the decision

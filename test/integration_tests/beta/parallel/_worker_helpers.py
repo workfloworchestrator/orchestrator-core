@@ -28,15 +28,18 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload, selectinload
 
 from orchestrator.core.beta.parallel.executor import run_branch
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
+from orchestrator.core.db.database import WrappedSession
 from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.services import processes
 from orchestrator.core.services.executors.types import ExecutorFunction
 from orchestrator.core.services.processes import (
     SYSTEM_USER,
+    abort_process,
     can_be_resumed,
     create_process,
     fork_save_var,
@@ -116,6 +119,54 @@ def get_fork_step(process_id: UUID) -> ProcessStepTable:
         .options(selectinload(ProcessStepTable.child_step_relations).selectinload(ProcessStepRelationTable.child_step))
         .where(ProcessStepTable.process_id == process_id, ProcessStepTable.branch_count.isnot(None))
     ).one()
+
+
+def abort_in_scope(process_id: UUID) -> None:
+    """Abort a process in a database scope of its own, as the request of a user does."""
+    with db.database_scope():
+        abort_process(db.session.get_one(ProcessTable, process_id), SYSTEM_USER)
+
+
+@contextmanager
+def failing_commit(
+    fails: Callable[[WrappedSession], bool],
+    label: str,
+    *,
+    failures: int = 1,
+    lose_acknowledgement: bool = False,
+    message: str = "connection lost while committing",
+) -> Iterator[list[str]]:
+    """Make the commits of the session fail with a lost connection, as long as ``fails`` says so, ``failures`` times.
+
+    ``fails`` is called with the session before each commit, so it can read the rows the commit is about to write.
+    Only a commit that is not disabled can fail, as it is only that commit that writes. By default the commit does not
+    happen: the failure is raised before it. With ``lose_acknowledgement`` the commit succeeds first and the failure is
+    raised after it, as when the connection drops before the worker gets the acknowledgement.
+
+    Args:
+        fails: Whether the commit that is about to happen is one to fail.
+        label: What is recorded for each failure that was raised.
+        failures: The number of commits to fail.
+        lose_acknowledgement: Whether the failed commit is committed anyway.
+        message: The message of the connection error.
+
+    Yields:
+        The labels of the failures that were raised.
+    """
+    real_commit = WrappedSession.commit
+    raised: list[str] = []
+
+    def commit(session: WrappedSession) -> None:
+        should_fail = fails(session)
+        if not session.is_commit_disabled() and should_fail and len(raised) < failures:
+            raised.append(label)
+            if lose_acknowledgement:
+                real_commit(session)
+            raise OperationalError("COMMIT", {}, ConnectionError(message))
+        real_commit(session)
+
+    with patch.object(WrappedSession, "commit", commit):
+        yield raised
 
 
 def get_forks_of_group(process_id: UUID, name: str) -> list[ProcessStepTable]:

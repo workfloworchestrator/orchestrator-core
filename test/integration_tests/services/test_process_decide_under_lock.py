@@ -23,6 +23,7 @@ from orchestrator.core.services.processes import SYSTEM_USER, ForkSave, _db_log_
 from orchestrator.core.targets import Target
 from orchestrator.core.testing import store_workflow
 from orchestrator.core.workflow import (
+    Abort,
     BranchKind,
     BranchSpec,
     Failed,
@@ -118,7 +119,7 @@ def rows(process_stat: ProcessStat) -> list[ProcessStepTable]:
             id="replaced-by-failure",
         ),
         pytest.param(
-            lambda row: ForkSave(row, Failed({"error": "decided"}), records_result=False),
+            lambda row: ForkSave(row, Abort({"error": "decided"})),
             ProcessStatus.RUNNING,
             StepStatus.WAITING,
             FORK_STATE,

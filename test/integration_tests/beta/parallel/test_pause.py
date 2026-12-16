@@ -78,6 +78,7 @@ from test.integration_tests.beta.parallel._worker_helpers import (
     _run_branch_inline,
     end_process,
     get_branch_rows,
+    get_fork_step,
     resume_on_worker,
     run_dispatched_branches,
     run_on_worker,
@@ -166,12 +167,7 @@ def start(worker: Worker) -> Started:
     assert runwf(pstat, partial(safe_logstep)).iswaiting()
     tasks, worker.task.dispatched = worker.task.dispatched, []
     db.session.expire_all()
-    fork_step = db.session.scalars(
-        select(ProcessStepTable).where(
-            ProcessStepTable.process_id == pstat.process_id, ProcessStepTable.branch_count.isnot(None)
-        )
-    ).one()
-    return Started(pstat.process_id, fork_step.step_id, tasks)
+    return Started(pstat.process_id, get_fork_step(pstat.process_id).step_id, tasks)
 
 
 def run_tasks(*tasks: tuple) -> None:

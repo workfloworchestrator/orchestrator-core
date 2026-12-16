@@ -19,7 +19,7 @@ fan-out itself to :mod:`orchestrator.core.beta.parallel.engine`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Sequence
 
 import structlog
 
@@ -42,24 +42,6 @@ from pydantic_forms.types import State
 
 logger = structlog.get_logger(__name__)
 
-#: The plural name of each kind of step that a branch must not contain, for the error message.
-_UNSUPPORTED_STEP_KINDS = {
-    "inputstep": "inputsteps",
-    "retrystep": "retrysteps",
-    "callback_step": "callback steps",
-}
-
-
-def _unsupported_step_kind(s: Step) -> str | None:
-    """Return the kind of step that ``s`` is and that a branch must not contain, or None if it is supported."""
-    if s.form is not None and not _form_is_inherited(s):
-        return "inputstep"
-    if s.is_retry_step:
-        return "retrystep"
-    if s.is_callback_step:
-        return "callback_step"
-    return None
-
 
 def _form_is_inherited(s: Step) -> bool:
     """Return whether the form of ``s`` is the form of one of its sub steps, as it is for a step group.
@@ -70,7 +52,15 @@ def _form_is_inherited(s: Step) -> bool:
     return any(sub_step.form is s.form for sub_step in s.sub_steps or [])
 
 
-def _validate_branch_steps(name: str, branches: Iterable[StepList], *, is_template: bool = False) -> None:
+#: The kinds of step that a branch must not contain, as (test, kind, plural for the error message).
+_UNSUPPORTED_STEP_KINDS: tuple[tuple[Callable[[Step], bool], str, str], ...] = (
+    (lambda s: s.form is not None and not _form_is_inherited(s), "inputstep", "inputsteps"),
+    (lambda s: s.is_retry_step, "retrystep", "retrysteps"),
+    (lambda s: s.is_callback_step, "callback_step", "callback steps"),
+)
+
+
+def _validate_branch_steps(name: str, branches: Sequence[StepList], labels: Sequence[str]) -> None:
     """Raise ``ValueError`` if a branch contains a step type that branches do not support.
 
     Walks every step of every branch, including the sub steps of step groups in it.
@@ -78,18 +68,17 @@ def _validate_branch_steps(name: str, branches: Iterable[StepList], *, is_templa
     Args:
         name: Group name of the parallel step, for the error message.
         branches: The branches to check.
-        is_template: Whether ``branches`` holds the single template of a ``map_parallel``. The error then names
-            ``the template`` instead of a branch index.
+        labels: What the error calls each of ``branches``, in order, for example ``branch 0`` or ``the template``.
 
     Raises:
         ValueError: If a branch contains an inputstep, a retrystep or a callback step.
     """
-    for idx, branch in enumerate(branches):
-        where = "the template" if is_template else f"branch {idx}"
+    for where, branch in zip(labels, branches, strict=True):
         for s in _iter_steps(branch):
-            if (kind := _unsupported_step_kind(s)) is not None:
+            if found := next(((kind, plural) for is_kind, kind, plural in _UNSUPPORTED_STEP_KINDS if is_kind(s)), None):
+                kind, plural = found
                 raise ValueError(
-                    f"Parallel branches must not contain {_UNSUPPORTED_STEP_KINDS[kind]}. "
+                    f"Parallel branches must not contain {plural}. "
                     f"Found {kind} '{s.name}' in {where} of parallel group '{name}'."
                 )
 
@@ -103,7 +92,7 @@ def make_parallel_step(
     if len(branches) < 2:
         raise ValueError("parallel() requires at least 2 branches")
 
-    _validate_branch_steps(name, branches)
+    _validate_branch_steps(name, branches, [f"branch {idx}" for idx in range(len(branches))])
 
     branching = BranchSpec(name, BranchKind.PARALLEL, tuple(branches))
 
@@ -221,7 +210,7 @@ def map_parallel(
         ValueError: If ``state[items_key]`` is not iterable at runtime.
     """
     branch_steplist = begin >> branch
-    _validate_branch_steps(name, [branch_steplist], is_template=True)
+    _validate_branch_steps(name, [branch_steplist], ["the template"])
     branching = BranchSpec(name, BranchKind.MAP_PARALLEL, (branch_steplist,))
 
     def func(initial_state: State) -> Process:
