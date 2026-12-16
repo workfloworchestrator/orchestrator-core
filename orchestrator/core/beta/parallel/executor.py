@@ -568,15 +568,22 @@ def _join_transaction(
         if fork_step.branches_completed != fork_step.branch_count or fork_step.status != StepStatus.WAITING:
             return None
 
+        if not is_latest_main_log_step(fork_step):
+            # A parent that failed after it sent its branches was retried into a newer fork. This one is left as it is:
+            # resolving it would give the step two resolved rows, which recovery counts as two workflow steps.
+            logger.info(
+                "The process has gone past this group, its fork row is left as it is",
+                parallel_group=parallel_step.name,
+            )
+            return None
+
         failure = _resolve_fork_step(fork_step, progress)
         process = lock_row(ProcessTable, process_id)
-        is_awaited = is_latest_main_log_step(fork_step)
-        if process.last_status != ProcessStatus.AWAITING_BRANCHES or not is_awaited:
+        if process.last_status != ProcessStatus.AWAITING_BRANCHES:
             logger.info(
                 "The process does not await this group, it is left as it is",
                 parallel_group=parallel_step.name,
                 process_status=process.last_status,
-                is_latest_main_log_step=is_awaited,
             )
             return None
 

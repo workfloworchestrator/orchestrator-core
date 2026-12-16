@@ -1391,14 +1391,17 @@ def test_running_branch_stops_at_its_next_step_after_abort() -> None:
 
 
 @pytest.mark.parametrize(
-    ("branches", "fork_status"),
+    "branches",
     [
-        pytest.param((begin >> cel_branch_a, begin >> cel_branch_b), StepStatus.SUCCESS, id="success"),
-        pytest.param((begin >> cel_branch_a, begin >> cel_failing_branch), StepStatus.FAILED, id="failure"),
+        pytest.param((begin >> cel_branch_a, begin >> cel_branch_b), id="success"),
+        pytest.param((begin >> cel_branch_a, begin >> cel_failing_branch), id="failure"),
     ],
 )
-def test_join_of_an_aborted_process_resolves_the_fork_and_continues_nothing(branches, fork_status) -> None:
-    """The last branch that joins after the abort resolves the fork and leaves the process as it is, failure or not."""
+def test_join_of_an_aborted_process_continues_nothing_and_leaves_the_fork_waiting(branches) -> None:
+    """The last branch that joins after the abort counts its branches and leaves the fork and the process as they are.
+
+    The abort row follows the fork row, so the fork is no longer the latest row of the main log: it is not resolved.
+    """
     # given: both branches are done, with their joins held back, and the process was aborted afterwards
     with _sent_branches(*branches) as (process_id, fork_step, tasks, resumes):
         with patch("orchestrator.core.beta.parallel.executor._join"):
@@ -1415,7 +1418,7 @@ def test_join_of_an_aborted_process_resolves_the_fork_and_continues_nothing(bran
         # then
         db.session.expire_all()
         resolved = db.session.get_one(ProcessStepTable, fork_step.step_id)
-        assert (resolved.branches_completed, resolved.status) == (2, fork_status)
+        assert (resolved.branches_completed, resolved.status) == (2, StepStatus.WAITING)
         process = db.session.get_one(ProcessTable, process_id)
         assert (process.last_status, process.failed_reason) == (ProcessStatus.ABORTED, None)
         assert [row.name for row in get_main_log(process_id)] == main_log

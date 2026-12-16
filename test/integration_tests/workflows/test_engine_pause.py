@@ -36,6 +36,7 @@ from orchestrator.core.workflow import (
     ProcessStatus,
     StepList,
     begin,
+    conditional,
     done,
     focussteps,
     init,
@@ -202,6 +203,61 @@ def test_step_group_stops_at_its_next_sub_step_and_continues_there_after_the_unp
         assert not {"__step_group", "__sub_step"} & rows[1].state.keys()
         assert all(rows[1].state[name] for name in ("g1", "g2", "g3"))
         assert db.session.get_one(ProcessTable, pstat.process_id).last_status == ProcessStatus.COMPLETED
+
+
+def _conditional_group_workflow(executed: list[str], skipped_at_entry: bool):
+    """Return a workflow whose step group runs only while ``g1`` has not run, and whose ``g1`` pauses the engine."""
+
+    def sub_step(name: str):
+        @step(name)
+        def run() -> dict:
+            executed.append(name)
+            if name == "g1":
+                get_engine_settings_table().global_lock = True
+            return {name: True}
+
+        return run
+
+    @workflow()
+    def conditional_group_workflow() -> StepList:
+        group = step_group("Group", begin >> sub_step("g1") >> sub_step("g2"))
+        return init >> conditional(lambda s: not s.get("g1") and not skipped_at_entry)(group) >> done
+
+    return conditional_group_workflow
+
+
+@pytest.mark.parametrize(
+    "skipped_at_entry",
+    [
+        pytest.param(False, id="entered-continues-after-the-pause"),
+        pytest.param(True, id="false-at-first-entry-is-skipped"),
+    ],
+)
+def test_conditional_step_group_continues_after_a_pause_that_flipped_its_predicate(skipped_at_entry):
+    """The predicate decides the entry of a group once: a group that a pause stopped still runs its other sub-steps."""
+    executed: list[str] = []
+    wf = _conditional_group_workflow(executed, skipped_at_entry)
+    with WorkflowInstanceForTests(wf, wf.name):
+        pstat = create_process(wf.name, [{}])
+
+        first_run = runwf(pstat, partial(safe_logstep))
+        # a group that is skipped at its first entry completes the workflow, one that entered is stopped by its pause
+        assert first_run.iscomplete() == skipped_at_entry
+
+        if first_run.iscomplete():
+            assert executed == []
+            return
+        assert executed == ["g1"]
+        with mock.patch(
+            "orchestrator.core.services.processes.get_execution_context",
+            return_value={ExecutorFunction.RESUME: mock.Mock()},
+        ):
+            marshall_processes(get_engine_settings_table(), new_global_lock=False)
+        db.session.expire_all()
+        resumed = runwf(load_process(db.session.get_one(ProcessTable, pstat.process_id)), partial(safe_logstep))
+
+        assert resumed.iscomplete()
+        assert executed == ["g1", "g2"]
 
 
 @inputstep("Required input", assignee=Assignee.SYSTEM)

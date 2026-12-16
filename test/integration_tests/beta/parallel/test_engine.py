@@ -106,6 +106,7 @@ from pydantic_forms.core import FormPage
 from test.helpers import EXIT_WRAPPERS, get_main_log, record_statements, wrap_the_exit_of
 from test.integration_tests.beta.parallel._worker_helpers import (
     _RecordingTask,
+    _run_branch_inline,
     abort_in_scope,
     create_process_with_state,
     failing_commit,
@@ -2587,7 +2588,7 @@ def test_join_leaves_the_continuation_to_the_parent_unless_the_process_awaits_br
 
     The parent has not saved that it waits. The join then neither resumes the process nor records an outcome on it: it
     leaves the status of the process as it is. An aborted process is left alone as well, see
-    ``test_join_of_an_aborted_process_resolves_the_fork_and_continues_nothing``.
+    ``test_join_of_an_aborted_process_continues_nothing_and_leaves_the_fork_waiting``.
     """
     with _forked_process("worker_not_awaiting_wf") as (pstat, fork_step, resume_calls):
         # given
@@ -2633,14 +2634,67 @@ def test_join_of_a_fork_that_the_process_has_gone_past_does_not_continue_the_pro
         # when: the last branch of the earlier fork finishes
         _run_branch_of(pstat, earlier_fork, 1)
 
-        # then: the earlier fork is resolved, and nothing else changed
+        # then: the earlier fork is left waiting, as a second resolved fork would make recovery skip the next step
         earlier_fork = db.session.get_one(ProcessStepTable, earlier_fork.step_id)
-        assert earlier_fork.status == (StepStatus.FAILED if failing_group else StepStatus.SUCCESS)
+        assert (earlier_fork.status, earlier_fork.branches_completed) == (StepStatus.WAITING, 2)
         assert db.session.get_one(ProcessStepTable, later_fork.step_id).status == StepStatus.WAITING
         process = db.session.get_one(ProcessTable, pstat.process_id)
         assert process.last_status == ProcessStatus.AWAITING_BRANCHES
         assert process.failed_reason is None
         assert resume_calls.process_ids == []
+
+
+def test_the_step_after_a_retried_group_runs_once_although_the_superseded_fork_joined_late():
+    """The join of a superseded fork leaves it waiting, so recovery counts the group once and runs the next step.
+
+    The parent failed after it sent the branches of the first fork and was retried into a second one. The branches of
+    the first fork finish after that, and then those of the second: the step after the group runs exactly once.
+    """
+    ran: list[str] = []
+
+    @step("After the group")
+    def after_the_group() -> dict:
+        ran.append("after")
+        return {}
+
+    wf = workflow()(
+        lambda: (
+            init
+            >> parallel("Retried group", begin >> branch_a_step1, begin >> branch_b_step1)
+            >> after_the_group
+            >> done
+        )
+    )
+    task = _RecordingTask()
+    with (
+        _worker_branch_environment("worker_retried_group_wf", "Retried group", wf) as resume_calls,
+        patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
+        patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
+    ):
+        # given: the first fork is dispatched, and the parent is retried into a second fork
+        pstat = create_process("worker_retried_group_wf", [{}])
+        assert runwf(pstat, partial(safe_logstep)).iswaiting()
+        first_tasks, task.dispatched = task.dispatched, []
+        db.session.expire_all()
+        first_fork = get_fork_step(pstat.process_id)
+        second_fork = _make_fork_step(pstat.process_id, first_fork.name, 2, pstat.state.unwrap())
+
+        # when: the branches of the first fork finish, and then those of the second
+        for args in first_tasks:
+            _run_branch_inline(*args)
+        first_fork_after_join = db.session.get_one(ProcessStepTable, first_fork.step_id)
+        assert first_fork_after_join.status == StepStatus.WAITING
+        assert resume_calls.process_ids == []
+        _run_branch_of(pstat, second_fork, 0)
+        _run_branch_of(pstat, second_fork, 1)
+        assert resume_calls.process_ids == [pstat.process_id]
+        result = runwf(load_process(db.session.get_one(ProcessTable, pstat.process_id)), partial(safe_logstep))
+
+        # then
+        assert result.iscomplete()
+        assert ran == ["after"]
+        db.session.expire_all()
+        assert db.session.get_one(ProcessTable, pstat.process_id).last_status == ProcessStatus.COMPLETED
 
 
 @contextmanager

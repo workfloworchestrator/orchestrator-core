@@ -64,6 +64,7 @@ from orchestrator.core.workflow import (
     Success,
     Suspend,
     begin,
+    conditional,
     done,
     init,
     make_step_function,
@@ -431,6 +432,28 @@ def test_pause_inside_a_step_group_of_a_branch_continues_the_group_after_its_sub
         assert {"G1", "G2"} <= group_row.state.keys()
         assert not {"__step_group", "__sub_step"} & group_row.state.keys()
         assert done_row.state == group_row.state
+        assert worker.resumes.process_ids == [started.process_id]
+
+
+def test_pause_inside_a_conditional_step_group_of_a_branch_continues_the_group_although_its_predicate_flipped(
+    worker, executed
+):
+    """The predicate decides the entry of the group once: after the pause the group still runs its second sub-step."""
+    group = conditional(lambda state: not state.get("G1"))(
+        step_group(
+            "G",
+            begin >> recording_step(executed, "G1", pauses_engine=True) >> recording_step(executed, "G2"),
+        )
+    )
+    with parallel_workflow(executed, begin >> group, begin >> recording_step(executed, "B1")):
+        started = start(worker)
+        run_tasks(started.tasks[1], started.tasks[0])
+        assert executed == ["B1", "G1"]
+
+        run_tasks(*unpause_engine(worker))
+
+        assert executed == ["B1", "G1", "G2"]
+        assert branch_log(started.fork_step_id, 0) == [STARTED, ran("G"), PAUSED, RESUMED, DONE]
         assert worker.resumes.process_ids == [started.process_id]
 
 

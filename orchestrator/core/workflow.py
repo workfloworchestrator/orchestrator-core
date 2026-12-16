@@ -791,7 +791,9 @@ def conditional(p: Callable[[State], bool]) -> Callable[..., StepList]:
         def wrapped(step: Step) -> Callable[[State], Process]:
             @functools.wraps(step)
             def wrapper(state: State) -> Process:
-                return step(state) if p(state) else Skipped(state)
+                # A step group that a pause stopped in between continues, it is not entered again.
+                continues_group = step.sub_steps is not None and _marks_step_group_in_progress(state, step.name)
+                return step(state) if continues_group or p(state) else Skipped(state)
 
             return wrapper
 
