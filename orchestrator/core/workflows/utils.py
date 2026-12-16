@@ -261,7 +261,7 @@ def _generate_modify_form(workflow_target: str, workflow_name: str) -> InputForm
             # Check if there is no reason to prevent this workflow
             workflows = subscriptions.subscription_workflows(subscription)
             current_workflow = first_true(
-                workflows[workflow_target.lower()], None, lambda wf: wf["name"] == workflow_name
+                workflows[workflow_target.upper()], None, lambda wf: wf["name"] == workflow_name
             )
 
             if not current_workflow:

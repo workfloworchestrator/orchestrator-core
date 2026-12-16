@@ -101,8 +101,9 @@ async def _authorized_subscription_workflows(
 ) -> dict[str, list[dict[str, list[Any] | str]]]:
     subscription_workflows_dict = await run_in_threadpool(subscription_workflows, subscription)
 
+    # Canonical uppercase keys only: the deprecated lowercase keys alias these same lists.
     all_workflow_dicts = itertools.chain.from_iterable(
-        subscription_workflows_dict[target.lower()] for target in Target.values()
+        subscription_workflows_dict[target] for target in Target.values()
     )
     for workflow_dict in all_workflow_dicts:
         await _apply_auth_reason(workflow_dict, current_user)
@@ -197,6 +198,13 @@ async def subscription_workflows_by_id(
     current_user: OIDCUserModel | None = Depends(authenticate),
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, list[dict[str, list[Any] | str]]]:
+    """List the workflows that can be started for a subscription, grouped by workflow target.
+
+    Each target is returned twice: under its uppercase name (``CREATE``, ``MODIFY``,
+    ``TERMINATE``, ``SYSTEM``, ``VALIDATE``, ``RECONCILE``) and under a **deprecated**
+    lowercase alias (``create``, ``modify``, ...). Both keys hold the same workflows. The
+    lowercase aliases are removed in 6.0.0; clients should read the uppercase keys.
+    """
     subscription = await session.get(
         SubscriptionTable,
         subscription_id,

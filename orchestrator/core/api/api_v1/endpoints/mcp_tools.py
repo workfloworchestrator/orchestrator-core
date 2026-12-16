@@ -102,7 +102,11 @@ from orchestrator.core.schemas.mcp_tools import (
     WorkflowFormOptions,
     WorkflowFormPage,
 )
-from orchestrator.core.schemas.workflow import SubscriptionWorkflowListsSchema, WorkflowSchema
+from orchestrator.core.schemas.workflow import (
+    DEPRECATED_TARGET_FIELDS,
+    SubscriptionWorkflowListsSchema,
+    WorkflowSchema,
+)
 from orchestrator.core.search.aggregations import FieldAggregation
 from orchestrator.core.search.core.exceptions import QueryStateNotFoundError
 from orchestrator.core.search.core.types import EntityType, FilterOp
@@ -308,6 +312,9 @@ async def get_workflow_form_options_endpoint(
 @router.post(
     "/get_subscription_available_workflows",
     response_model=SubscriptionWorkflowListsSchema,
+    # Agents get the canonical uppercase targets only; the deprecated lowercase aliases would
+    # double the payload for no gain (removed in 6.0.0).
+    response_model_exclude=set(DEPRECATED_TARGET_FIELDS),
     tags=[AGENT_EXPOSED_TAG],
     operation_id="get_subscription_available_workflows",
     openapi_extra=READONLY_TOOL,
@@ -319,8 +326,8 @@ async def get_subscription_available_workflows_endpoint(
 
     Shows which workflows can be run on this subscription and why some may be
     blocked (e.g. subscription not in sync, wrong lifecycle state). Workflows
-    are grouped by target (create, modify, terminate, etc.); blocked entries
-    carry a ``reason`` field.
+    are grouped by target (CREATE, MODIFY, TERMINATE, etc.); blocked
+    entries carry a ``reason`` field.
     """
     try:
         subscription: SubscriptionTable = await get_subscription_async(
