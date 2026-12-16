@@ -7,10 +7,16 @@ name: PR labels
 # label snapshot from before the labeler runs, and labels added by
 # GITHUB_TOKEN don't trigger a re-run, so the check gets stuck failing.
 #
+# Triggered by `pull_request`, not `pull_request_target`: GitHub blocks
+# `pull_request_target` on public repositories unless an Actions policy allows
+# it, and neither job needs secrets or code from the PR. The trade-off is that
+# GITHUB_TOKEN is read-only on PRs from forks, so the `label` job is skipped
+# there and a maintainer adds the labels by hand.
+#
 # NOTE: to actually block merging, add the `require-release-label` job as a
 # required status check in the branch protection rules for 'main'.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -24,6 +30,9 @@ permissions:
 
 jobs:
   label:
+    # GITHUB_TOKEN cannot label a PR from a fork, so skip instead of failing.
+    # `require-release-label` still runs and reports which label is missing.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-slim
     steps:
       # `sync-labels: false` means the labeler only ADDS the labels it can derive

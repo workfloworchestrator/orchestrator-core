@@ -12,17 +12,18 @@
 # limitations under the License.
 import secrets
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from http import HTTPStatus
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import structlog
 from deepmerge.merger import Merger
 from deprecated import deprecated
+from more_itertools import last
 from pytz import utc
 from requests.adapters import MaxRetryError
 from sqlalchemy import delete, select
@@ -87,6 +88,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
 from orchestrator.core.workflows.removed_workflow import removed_workflow
+from orchestrator.core.workflows.utils import MODIFY_VALIDATED_KEYS, ensure_validated_keys_unchanged
 from pydantic_forms.core import post_form
 from pydantic_forms.exceptions import FormValidationError
 from pydantic_forms.types import State, UUIDstr
@@ -648,7 +650,9 @@ def create_process(
     )
 
     def _sid_in_initial_user_input(user_inputs: list[State] | None) -> UUIDstr | None:
-        return user_inputs[0].get("subscription_id") if user_inputs else None
+        # Prefer the validated state over the raw input: a later form page cannot have changed the former.
+        raw_sid = user_inputs[0].get("subscription_id") if user_inputs else None
+        return state.get("subscription_id", raw_sid) if raw_sid else None
 
     def _is_proper_workflow(workflow_name: str) -> bool:
         """Returns true if the workflow exists in the database and is NOT a task."""
@@ -759,8 +763,11 @@ def resume_process(
     if pstat.workflow == removed_workflow:
         raise ValueError(RESUME_WORKFLOW_REMOVED_ERROR_MSG)
 
+    state = pstat.state.unwrap()
     try:
-        user_input = post_form(pstat.log[0].form, pstat.state.unwrap(), user_inputs=user_inputs or [{}])
+        user_input = post_form(pstat.log[0].form, state, user_inputs=user_inputs or [{}])
+        # The state holds what the first form page validated: the suspended step form can repeat it, not change it.
+        ensure_validated_keys_unchanged(state, user_input, MODIFY_VALIDATED_KEYS)
     except FormValidationError:
         logger.exception("Validation errors", user_inputs=user_inputs)
         raise
@@ -952,16 +959,39 @@ async def update_awaiting_process_progress_async(
     return process.process_id
 
 
+class ProcessResumeSnapshot(NamedTuple):
+    """The part of a process' state that a resume authorization is valid for."""
+
+    status: ProcessStatus
+    last_step_id: UUID | None
+
+
+def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
+    """Return the state of `process` that the resume or retry authorization applies to.
+
+    The callback that guards a resume depends on the status and on the step the process is stuck on, so both are
+    recorded. A retry that failed again leaves a new step behind, so a changed step id is detected as well.
+    The steps of the process are loaded, so call this where a blocking database call is allowed.
+    """
+    last_step = last(process.steps, None)
+    return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
+
+
 async def _async_resume_processes(
     processes: Sequence[ProcessTable],
     user_name: str,
+    authorized: Mapping[UUID, ProcessResumeSnapshot],
     broadcast_func: Callable | None = None,
 ) -> bool:
     """Asynchronously resume multiple failed processes.
 
+    The resume runs in the background, some time after the caller authorized it. A process is only resumed while it
+    is still in the state the user was authorized for (same status, same last step); otherwise it is skipped.
+
     Args:
         processes: Processes from database
         user_name: User who requested resuming the processes
+        authorized: Per process id, the state the user was authorized to resume it from, see `resume_snapshot`
         broadcast_func: The broadcast functionality
 
     Returns:
@@ -978,7 +1008,15 @@ async def _async_resume_processes(
             for _proc in processes:
                 try:
                     process = _get_process(_proc.process_id)
-                    if process.last_status == ProcessStatus.RUNNING:
+                    if (snapshot := resume_snapshot(process)) != authorized.get(_proc.process_id):
+                        # Process has changed since the user was authorized to resume it
+                        logger.warning(
+                            "Cannot resume a process that changed after authorization",
+                            process_id=_proc.process_id,
+                            authorized=authorized.get(_proc.process_id),
+                            current=snapshot,
+                        )
+                    elif process.last_status == ProcessStatus.RUNNING:
                         # Process has been started by something else in the meantime
                         logger.info("Cannot resume a running process", process_id=_proc.process_id)
                     elif process.last_status == ProcessStatus.RESUMED:

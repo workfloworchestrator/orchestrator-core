@@ -22,7 +22,7 @@ from strawberry import UNSET
 from strawberry.federation.schema_directives import Key
 from strawberry.federation.types import FieldSet
 
-from oauth2_lib.strawberry import authenticated_field
+from oauth2_lib.strawberry import IsAuthenticatedForQuery, IsAuthorizedForQuery, authenticated_field
 from orchestrator.core.db import FixedInputTable, ProcessSubscriptionTable, ProductTable, SubscriptionTable, db
 from orchestrator.core.domain import SUBSCRIPTION_MODEL_REGISTRY
 from orchestrator.core.graphql.loaders.subscriptions import SubsLoaderType
@@ -94,7 +94,7 @@ class SubscriptionInterface:
     note: str | None
     version: int
 
-    @strawberry.field(
+    @authenticated_field(
         description=(
             "Product information. Scalar fields only - query the `products` root field with this "
             "`productId` for product blocks, fixed inputs and workflows."
@@ -106,7 +106,9 @@ class SubscriptionInterface:
         return ProductModelGraphql.from_pydantic(model.product)
 
     @strawberry.field(
-        name="_schema", description="Return all products block instances of a subscription as JSON Schema"
+        name="_schema",
+        description="Return all products block instances of a subscription as JSON Schema",
+        permission_classes=[IsAuthenticatedForQuery, IsAuthorizedForQuery],
     )  # type: ignore
     async def schema(self) -> dict:
         product_type_stmt = (
@@ -121,13 +123,13 @@ class SubscriptionInterface:
         subscription_base_model = subscription_model.__base_type__
         return subscription_base_model.model_json_schema() if subscription_base_model else {}
 
-    @strawberry.field(description="Return all products block instances of a subscription")  # type: ignore
+    @authenticated_field(description="Return all products block instances of a subscription")  # type: ignore
     async def product_block_instances(
         self, info: OrchestratorInfo, tags: list[str] | None = None, resource_types: list[str] | None = None
     ) -> list[ProductBlockInstance]:
         return await get_subscription_product_blocks(info, self.subscription_id, tags, resource_types)
 
-    @strawberry.field(description="Return fixed inputs")  # type: ignore
+    @authenticated_field(description="Return fixed inputs")  # type: ignore
     async def fixed_inputs(self) -> list[dict]:
         model = get_original_model(self, SubscriptionTable)
 
@@ -215,7 +217,7 @@ class SubscriptionInterface:
         subscription_search = search.within(subscription_ids) if search else None
         return await resolve_subscriptions(info, old_filters, sort_by, first, after, search=subscription_search)
 
-    @strawberry.field(description="Returns the date and time of the last validation workflow run for a subscription")  # type: ignore
+    @authenticated_field(description="Returns the date and time of the last validation workflow run for a subscription")  # type: ignore
     async def last_validated_at(self, info: OrchestratorInfo) -> datetime | None:
         return await info.context.core_last_validation_datetime_loader.load(self.subscription_id)
 
@@ -227,7 +229,7 @@ class SubscriptionInterface:
             shortcode=app_settings.DEFAULT_CUSTOMER_SHORTCODE,
         )
 
-    @strawberry.field(description="Returns customer descriptions of a subscription")  # type: ignore
+    @authenticated_field(description="Returns customer descriptions of a subscription")  # type: ignore
     def customer_descriptions(self) -> list[CustomerDescription]:
         db_model = self._original_model  # type: ignore
         if not isinstance(self._original_model, SubscriptionTable):  # type: ignore
@@ -242,6 +244,6 @@ class SubscriptionInterface:
         metadata_class = MetadataDict["metadata"]
         return metadata_class.model_json_schema() if metadata_class else static_metadata_schema
 
-    @strawberry.field(description="Returns metadata of a subscription")  # type: ignore
+    @authenticated_field(description="Returns metadata of a subscription")  # type: ignore
     def metadata(self) -> dict:
         return get_subscription_metadata(str(self.subscription_id)) or {}

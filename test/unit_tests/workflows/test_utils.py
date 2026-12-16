@@ -14,19 +14,27 @@
 """Tests for workflow decorator utilities: reconcile_workflow step composition, deprecation warnings, obsolete_step, and ensure_provisioning_status."""
 
 import warnings
+from uuid import UUID
 
 import pytest
 
 from orchestrator.core.workflow import StepList, Workflow, begin, done, step, workflow
 from orchestrator.core.workflows.utils import (
+    CREATE_VALIDATED_KEYS,
+    MODIFY_VALIDATED_KEYS,
+    changed_validated_keys,
     create_workflow,
     ensure_provisioning_status,
+    ensure_validated_keys_unchanged,
+    form_state_locked_error,
+    merge_form_state,
     modify_workflow,
     reconcile_workflow,
     task,
     terminate_workflow,
     validate_workflow,
 )
+from pydantic_forms.exceptions import FormValidationError
 
 
 @step("Extra Step")
@@ -178,3 +186,138 @@ def test_task_with_initial_input_form():
 
     assert isinstance(my_task, Workflow)
     assert my_task.initial_input_form is not None
+
+
+SUB_ID = "a1b2c3d4-0000-4000-8000-000000000001"
+OTHER_ID = "a1b2c3d4-0000-4000-8000-000000000002"
+MODIFY_BEGIN_STATE = {"subscription_id": SUB_ID, "product": OTHER_ID, "customer_id": "customer", "version": 3}
+
+
+@pytest.mark.parametrize(
+    "begin_state, user_input, keys, expected",
+    [
+        pytest.param(MODIFY_BEGIN_STATE, {}, MODIFY_VALIDATED_KEYS, MODIFY_BEGIN_STATE, id="no-input"),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": SUB_ID, "extra": 1},
+            MODIFY_VALIDATED_KEYS,
+            MODIFY_BEGIN_STATE | {"extra": 1},
+            id="same-string",
+        ),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": UUID(SUB_ID), "product": UUID(OTHER_ID)},
+            MODIFY_VALIDATED_KEYS,
+            MODIFY_BEGIN_STATE,
+            id="same-uuid-objects-keep-validated-value",
+        ),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": SUB_ID.upper()},
+            MODIFY_VALIDATED_KEYS,
+            MODIFY_BEGIN_STATE,
+            id="same-uppercase-keeps-validated-value",
+        ),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"customer_id": "other-customer", "version": 4},
+            MODIFY_VALIDATED_KEYS,
+            MODIFY_BEGIN_STATE | {"customer_id": "other-customer", "version": 4},
+            id="customer-id-can-change",
+        ),
+        pytest.param(
+            {"product": UUID(SUB_ID), "product_name": "Name"},
+            {"product": SUB_ID, "product_name": "Name", "note": "x"},
+            CREATE_VALIDATED_KEYS,
+            {"product": UUID(SUB_ID), "product_name": "Name", "note": "x"},
+            id="create-same",
+        ),
+    ],
+)
+def test_merge_form_state(begin_state, user_input, keys, expected):
+    assert merge_form_state(begin_state, user_input, keys) == expected
+
+
+@pytest.mark.parametrize(
+    "begin_state, user_input, keys, changed",
+    [
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": OTHER_ID},
+            MODIFY_VALIDATED_KEYS,
+            ["subscription_id"],
+            id="modify-sid",
+        ),
+        pytest.param(MODIFY_BEGIN_STATE, {"product": SUB_ID}, MODIFY_VALIDATED_KEYS, ["product"], id="modify-product"),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": OTHER_ID, "product": SUB_ID},
+            MODIFY_VALIDATED_KEYS,
+            ["subscription_id", "product"],
+            id="modify-both",
+        ),
+        pytest.param(
+            MODIFY_BEGIN_STATE, {"subscription_id": None}, MODIFY_VALIDATED_KEYS, ["subscription_id"], id="none-value"
+        ),
+        pytest.param(
+            {"product": UUID(SUB_ID), "product_name": "Name"},
+            {"product_name": "Other"},
+            CREATE_VALIDATED_KEYS,
+            ["product_name"],
+            id="create-product-name",
+        ),
+    ],
+)
+def test_merge_form_state_rejects_changed_validated_keys(begin_state, user_input, keys, changed):
+    with pytest.raises(FormValidationError) as error:
+        merge_form_state(begin_state, user_input, keys)
+
+    assert [e["ctx"]["key"] for e in error.value.errors] == changed
+    assert all(e["msg"].endswith("cannot be changed after the first page") for e in error.value.errors)
+
+
+@pytest.mark.parametrize(
+    "state, user_input, expected",
+    [
+        pytest.param(MODIFY_BEGIN_STATE, {}, [], id="no-input"),
+        pytest.param(MODIFY_BEGIN_STATE, {"subscription_id": SUB_ID.upper()}, [], id="repeat-uppercase"),
+        pytest.param(MODIFY_BEGIN_STATE, {"subscription_id": UUID(SUB_ID)}, [], id="repeat-uuid-object"),
+        pytest.param(MODIFY_BEGIN_STATE, {"customer_id": "x"}, [], id="other-key"),
+        pytest.param({"product": UUID(OTHER_ID)}, {"subscription_id": SUB_ID}, [], id="key-not-in-state"),
+        pytest.param(MODIFY_BEGIN_STATE, {"subscription_id": OTHER_ID}, ["subscription_id"], id="changed-sid"),
+        pytest.param(
+            MODIFY_BEGIN_STATE,
+            {"subscription_id": OTHER_ID, "product": SUB_ID},
+            ["subscription_id", "product"],
+            id="both",
+        ),
+        pytest.param(MODIFY_BEGIN_STATE, {"product": "not-a-uuid"}, ["product"], id="not-a-uuid"),
+    ],
+)
+def test_changed_validated_keys(state, user_input, expected):
+    assert changed_validated_keys(state, user_input, MODIFY_VALIDATED_KEYS) == expected
+
+
+def test_form_state_locked_error():
+    error = form_state_locked_error({"subscription_id": OTHER_ID, "product": SUB_ID}, ["subscription_id", "product"])
+
+    assert isinstance(error, FormValidationError)
+    assert [(e["type"], e["ctx"]["key"], e["input"]) for e in error.errors] == [
+        ("form_state_locked", "subscription_id", OTHER_ID),
+        ("form_state_locked", "product", SUB_ID),
+    ]
+    assert error.errors[0]["msg"] == "subscription_id cannot be changed after the first page"
+
+
+@pytest.mark.parametrize(
+    "user_input", [pytest.param({}, id="no-input"), pytest.param({"subscription_id": SUB_ID}, id="repeat")]
+)
+def test_ensure_validated_keys_unchanged_accepts(user_input):
+    assert ensure_validated_keys_unchanged(MODIFY_BEGIN_STATE, user_input, MODIFY_VALIDATED_KEYS) is None
+
+
+def test_ensure_validated_keys_unchanged_rejects():
+    with pytest.raises(FormValidationError) as error:
+        ensure_validated_keys_unchanged(MODIFY_BEGIN_STATE, {"product": SUB_ID}, MODIFY_VALIDATED_KEYS)
+
+    assert [e["ctx"]["key"] for e in error.value.errors] == ["product"]

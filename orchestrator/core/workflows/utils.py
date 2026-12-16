@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from inspect import isgeneratorfunction
 from typing import Annotated, Self, cast
 from uuid import UUID
@@ -19,6 +19,7 @@ from uuid import UUID
 import structlog
 from more_itertools import first_true
 from pydantic import Field, field_validator, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError, ValidationError
 from sqlalchemy import select
 
 from orchestrator.core.db import ProductTable, SubscriptionTable, db
@@ -50,10 +51,120 @@ from orchestrator.core.workflows.steps import (
     unsync_unchecked,
 )
 from pydantic_forms.core import FormPage
+from pydantic_forms.core.shared import validation_error
+from pydantic_forms.exceptions import FormValidationError
 from pydantic_forms.types import FormGenerator, InputForm, InputStepFunc, State, StateInputStepFunc
 from pydantic_forms.validators.components.choice import Choice
 
 logger = structlog.get_logger(__name__)
+
+# Keys of the first page of a create workflow form. Later pages can repeat but not change them.
+CREATE_VALIDATED_KEYS: tuple[str, ...] = ("product", "product_name")
+
+# Keys of the first page of a modify, terminate, validate or reconcile workflow form. Later pages can repeat but not
+# change them.
+MODIFY_VALIDATED_KEYS: tuple[str, ...] = ("subscription_id", "product")
+
+
+class _FormStateMerge(FormPage):
+    """Names the source of a form state that is rejected while merging the pages of a workflow form."""
+
+
+def _same_value(left: object, right: object) -> bool:
+    """Compare two form values, ignoring the difference between a UUID and its string form."""
+
+    def canonical(value: object) -> str:
+        try:
+            return str(UUID(str(value)))
+        except ValueError:
+            return str(value)
+
+    return canonical(left) == canonical(right)
+
+
+def changed_validated_keys(state: State, user_input: State, validated_keys: tuple[str, ...]) -> list[str]:
+    """Find the `validated_keys` that `user_input` sets to another value than the one in `state`.
+
+    Args:
+        state: The state that holds the validated values.
+        user_input: The values returned by a form page.
+        validated_keys: The keys of `state` that `user_input` must not change.
+
+    Returns:
+        The keys that are in both `state` and `user_input` with a different value. Repeating a value, or setting a key
+        that `state` does not have, is not a change.
+    """
+    return [
+        key
+        for key in validated_keys
+        if key in state and key in user_input and not _same_value(user_input[key], state[key])
+    ]
+
+
+def form_state_locked_error(user_input: State, keys: Sequence[str]) -> FormValidationError:
+    """Convert the keys that a form page tried to change into a form validation error.
+
+    Args:
+        user_input: The values returned by the form page.
+        keys: The keys of `user_input` that are not allowed to change.
+
+    Returns:
+        A `FormValidationError` with an error per key, which the API answers with a 400.
+    """
+    return validation_error(
+        _FormStateMerge,
+        ValidationError.from_exception_data(
+            _FormStateMerge.__name__,
+            [
+                InitErrorDetails(
+                    type=PydanticCustomError(
+                        "form_state_locked", "{key} cannot be changed after the first page", {"key": key}
+                    ),
+                    loc=(),
+                    input=user_input[key],
+                )
+                for key in keys
+            ],
+        ),
+    )
+
+
+def ensure_validated_keys_unchanged(state: State, user_input: State, validated_keys: tuple[str, ...]) -> None:
+    """Reject `user_input` when it changes one of the `validated_keys` of `state`.
+
+    Args:
+        state: The state that holds the validated values.
+        user_input: The values returned by a form page.
+        validated_keys: The keys of `state` that `user_input` must not change.
+
+    Raises:
+        FormValidationError: `user_input` changed one of the `validated_keys`.
+    """
+    if changed := changed_validated_keys(state, user_input, validated_keys):
+        logger.warning("Form page tried to change a value validated earlier", keys=changed)
+        raise form_state_locked_error(user_input, changed)
+
+
+def merge_form_state(begin_state: State, user_input: State, validated_keys: tuple[str, ...]) -> State:
+    """Merge the input of the later pages of a workflow form into the state validated on the first page.
+
+    The first page validates `validated_keys` (for example that the workflow is allowed for the subscription). Later
+    pages can repeat these values, which the frontend expects, but they cannot change them, as that would run the
+    workflow on something the first page did not validate. All other keys, such as `customer_id`, can be overridden.
+
+    Args:
+        begin_state: The state built from the first page.
+        user_input: The values returned by the later pages.
+        validated_keys: The keys of `begin_state` that `user_input` must not change.
+
+    Returns:
+        `begin_state` updated with `user_input`, where the `validated_keys` keep their value from `begin_state`.
+
+    Raises:
+        FormValidationError: A later page changed one of the `validated_keys`.
+    """
+    ensure_validated_keys_unchanged(begin_state, user_input, validated_keys)
+    return {**begin_state, **user_input, **{key: begin_state[key] for key in validated_keys}}
 
 
 def _generate_new_subscription_form(
@@ -116,7 +227,7 @@ def wrap_create_initial_input_form(initial_input_form: InputStepFunc | None) -> 
             user_input_model = yield cast(InputForm, form)
             user_input = user_input_model.model_dump()
 
-        return {**begin_state, **user_input}
+        return merge_form_state(begin_state, user_input, CREATE_VALIDATED_KEYS)
 
     return create_initial_input_form_generator
 
@@ -150,7 +261,7 @@ def _generate_modify_form(workflow_target: str, workflow_name: str) -> InputForm
             # Check if there is no reason to prevent this workflow
             workflows = subscriptions.subscription_workflows(subscription)
             current_workflow = first_true(
-                workflows[workflow_target.lower()], None, lambda wf: wf["name"] == workflow_name
+                workflows[workflow_target.upper()], None, lambda wf: wf["name"] == workflow_name
             )
 
             if not current_workflow:
@@ -208,7 +319,7 @@ def wrap_modify_initial_input_form(initial_input_form: InputStepFunc | None) -> 
             user_input_model = yield cast(InputForm, form)
             user_input = user_input_model.model_dump()
 
-        return {**begin_state, **user_input}
+        return merge_form_state(begin_state, user_input, MODIFY_VALIDATED_KEYS)
 
     return create_initial_input_form_generator
 

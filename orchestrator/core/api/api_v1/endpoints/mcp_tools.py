@@ -59,7 +59,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, raiseload
 from starlette.concurrency import run_in_threadpool
 
+from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.error_handling import raise_status
+from orchestrator.core.api.start_checks import get_workflow_authorized
 from orchestrator.core.db import (
     ProcessSubscriptionTable,
     ProcessTable,
@@ -100,7 +102,11 @@ from orchestrator.core.schemas.mcp_tools import (
     WorkflowFormOptions,
     WorkflowFormPage,
 )
-from orchestrator.core.schemas.workflow import SubscriptionWorkflowListsSchema, WorkflowSchema
+from orchestrator.core.schemas.workflow import (
+    DEPRECATED_TARGET_FIELDS,
+    SubscriptionWorkflowListsSchema,
+    WorkflowSchema,
+)
 from orchestrator.core.search.aggregations import FieldAggregation
 from orchestrator.core.search.core.exceptions import QueryStateNotFoundError
 from orchestrator.core.search.core.types import EntityType, FilterOp
@@ -117,6 +123,7 @@ from orchestrator.core.search.query.validation import (
     validate_order_by_fields,
     validate_temporal_grouping_field,
 )
+from orchestrator.core.security import authenticate
 from orchestrator.core.services.forms import (
     Fetch,
     judge_submitted,
@@ -132,7 +139,6 @@ from orchestrator.core.services.translations import form_field_labels, label_sch
 from orchestrator.core.services.workflows import get_workflows_async
 from orchestrator.core.utils.enrich_process import enrich_process
 from orchestrator.core.utils.errors import DBInternalError
-from orchestrator.core.workflows import get_workflow
 from pydantic_forms.core import Complete, FormFieldError, NextPage, Rejected, form_errors, page_schema
 from pydantic_forms.types import InputForm
 from pydantic_forms.utils.schema import DEPENDS_ON, OPTIONS_SOURCE
@@ -175,7 +181,11 @@ async def list_workflows_endpoint(
     operation_id="get_workflow_form",
     openapi_extra=READONLY_TOOL,
 )
-async def get_workflow_form_endpoint(params: GetWorkflowFormRequest, request: Request) -> WorkflowFormPage:
+async def get_workflow_form_endpoint(
+    params: GetWorkflowFormRequest,
+    request: Request,
+    user_model: OIDCUserModel | None = Depends(authenticate),
+) -> WorkflowFormPage:
     """Get a workflow's input form page by page, each page as a JSON Schema to fill.
 
     Forms are multi-page and a later page depends on the answers before it, so walk them: call with the
@@ -198,9 +208,7 @@ async def get_workflow_form_endpoint(params: GetWorkflowFormRequest, request: Re
     from core's form translations in ``language`` (default ``en-GB``); a field without one keeps the schema's
     own title.
     """
-    wf = get_workflow(params.workflow_key)
-    if not wf:
-        raise_status(HTTPStatus.NOT_FOUND, f"Workflow '{params.workflow_key}' does not exist")
+    wf = await get_workflow_authorized(params.workflow_key, user_model)
     user_inputs = params.page_inputs or []
     fetch = own_api(request)
 
@@ -261,7 +269,9 @@ async def _form_page(
     openapi_extra=READONLY_TOOL,
 )
 async def get_workflow_form_options_endpoint(
-    params: GetWorkflowFormOptionsRequest, request: Request
+    params: GetWorkflowFormOptionsRequest,
+    request: Request,
+    user_model: OIDCUserModel | None = Depends(authenticate),
 ) -> WorkflowFormOptions:
     """Find the options of a form field whose page schema carries ``optionsSource`` instead of a list.
 
@@ -272,9 +282,7 @@ async def get_workflow_form_options_endpoint(
     that fit the words in ``search``. Submit the ``value`` of an option; its ``label`` is what a person
     reads. Only a value among the field's options is accepted for it.
     """
-    wf = get_workflow(params.workflow_key)
-    if not wf:
-        raise_status(HTTPStatus.NOT_FOUND, f"Workflow '{params.workflow_key}' does not exist")
+    wf = await get_workflow_authorized(params.workflow_key, user_model)
     outcome = await walk(wf, params.workflow_key, params.page_inputs or [])
     if not isinstance(outcome, NextPage):
         raise_status(HTTPStatus.BAD_REQUEST, "page_inputs must be the accepted pages before the field's page")
@@ -304,6 +312,9 @@ async def get_workflow_form_options_endpoint(
 @router.post(
     "/get_subscription_available_workflows",
     response_model=SubscriptionWorkflowListsSchema,
+    # Agents get the canonical uppercase targets only; the deprecated lowercase aliases would
+    # double the payload for no gain (removed in 6.0.0).
+    response_model_exclude=set(DEPRECATED_TARGET_FIELDS),
     tags=[AGENT_EXPOSED_TAG],
     operation_id="get_subscription_available_workflows",
     openapi_extra=READONLY_TOOL,
@@ -315,8 +326,8 @@ async def get_subscription_available_workflows_endpoint(
 
     Shows which workflows can be run on this subscription and why some may be
     blocked (e.g. subscription not in sync, wrong lifecycle state). Workflows
-    are grouped by target (create, modify, terminate, etc.); blocked entries
-    carry a ``reason`` field.
+    are grouped by target (CREATE, MODIFY, TERMINATE, etc.); blocked
+    entries carry a ``reason`` field.
     """
     try:
         subscription: SubscriptionTable = await get_subscription_async(
