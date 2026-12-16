@@ -225,8 +225,15 @@ class ProcessStepTable(BaseModel):
     child_steps = association_proxy("child_step_relations", "child_step")
 
 
+BRANCH_POSITION_CONSTRAINT_NAME = "uq_process_step_relations_branch_position"
+
+
 class ProcessStepRelationTable(BaseModel):
     __tablename__ = "process_step_relations"
+    # One row per position in a branch: two workers that run the same branch cannot both write the row after it.
+    __table_args__ = (
+        UniqueConstraint("parent_step_id", "branch_index", "order_id", name=BRANCH_POSITION_CONSTRAINT_NAME),
+    )
 
     parent_step_id = mapped_column(
         UUIDType,
@@ -253,15 +260,6 @@ class ProcessStepRelationTable(BaseModel):
         foreign_keys=[child_step_id],
         lazy="raise",
     )
-
-
-process_step_relation_index = Index(
-    "process_step_relation_p_c_o_ix",
-    ProcessStepRelationTable.parent_step_id,
-    ProcessStepRelationTable.child_step_id,
-    ProcessStepRelationTable.order_id,
-    unique=True,
-)
 
 
 class ProcessSubscriptionTable(BaseModel):

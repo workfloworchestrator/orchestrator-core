@@ -39,7 +39,14 @@ def upgrade() -> None:
         "process_steps",
         sa.Column("branches_completed", sa.Integer(), nullable=False, server_default=sa.text("0")),
     )
-    op.create_check_constraint(CONSTRAINT_NAME, "process_steps", "(branch_kind IS NULL) = (branch_count IS NULL)")
+    # NOT VALID, so that no scan of process_steps is needed: both columns are new and NULL on every existing row,
+    # and the constraint still applies to every new row.
+    op.create_check_constraint(
+        CONSTRAINT_NAME,
+        "process_steps",
+        "(branch_kind IS NULL) = (branch_count IS NULL)",
+        postgresql_not_valid=True,
+    )
     op.create_table(
         "process_step_relations",
         sa.Column(
@@ -51,18 +58,14 @@ def upgrade() -> None:
         sa.Column("order_id", sa.Integer(), primary_key=True),
         sa.Column("branch_index", sa.Integer(), nullable=False),
         sa.Column("seed_state", postgresql.JSONB(), nullable=True),
-    )
-    op.create_index(
-        "process_step_relation_p_c_o_ix",
-        "process_step_relations",
-        ["parent_step_id", "child_step_id", "order_id"],
-        unique=True,
+        sa.UniqueConstraint(
+            "parent_step_id", "branch_index", "order_id", name="uq_process_step_relations_branch_position"
+        ),
     )
 
 
 def downgrade() -> None:
     op.drop_constraint(CONSTRAINT_NAME, "process_steps", type_="check")
-    op.drop_index("process_step_relation_p_c_o_ix", table_name="process_step_relations")
     op.drop_table("process_step_relations")
     op.drop_column("process_steps", "branches_completed")
     op.drop_column("process_steps", "branch_count")
