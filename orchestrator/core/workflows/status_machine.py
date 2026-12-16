@@ -12,17 +12,23 @@
 # limitations under the License.
 """Transition table of the process lifecycle, expressed as a python-statemachine `StateMachine`.
 
-States are the persisted `ProcessStatus` values. Events are either step results (`step_<StepStatus value>`), or user
+States are the persisted `ProcessStatus` values; the failure statuses are grouped in the compound state `failure`. Events are either step results (`step_<StepStatus value>`), or user
 and engine actions. The machine is a pure lookup table: it is instantiated from a stored `last_status` and never
 holds state of its own, so the database column stays the single source of truth.
 
+A failed task is refined into `API_UNAVAILABLE` or `INCONSISTENT_DATA` by guards on the `error_class` of the step.
 The table mirrors the behaviour that was previously implicit in `Process.overall_status` and the resume/abort guards.
 Step results are accepted from every status, exactly like `overall_status` which ignores the previous status.
 """
 
+from typing import Any
+
+from more_itertools import one
+from requests.adapters import MaxRetryError
 from statemachine import State, StateMachine
 from statemachine.exceptions import TransitionNotAllowed
 
+from orchestrator.core.utils.errors import ApiException, InconsistentDataError
 from orchestrator.core.workflow import ProcessStatus, StepStatus
 
 __all__ = [
@@ -34,6 +40,8 @@ __all__ = [
     "step_event",
 ]
 
+_API_UNAVAILABLE_ERRORS = frozenset({MaxRetryError.__name__, ApiException.__name__})
+
 
 class ProcessStatusMachine(StateMachine):
     """All allowed transitions between process statuses."""
@@ -44,15 +52,18 @@ class ProcessStatusMachine(StateMachine):
     waiting = State(value=ProcessStatus.WAITING)
     awaiting_callback = State(value=ProcessStatus.AWAITING_CALLBACK)
     aborted = State(value=ProcessStatus.ABORTED)
-    failed = State(value=ProcessStatus.FAILED)
-    api_unavailable = State(value=ProcessStatus.API_UNAVAILABLE)
-    inconsistent_data = State(value=ProcessStatus.INCONSISTENT_DATA)
     completed = State(value=ProcessStatus.COMPLETED)
     resumed = State(value=ProcessStatus.RESUMED)
 
-    _any = (created, running, suspended, waiting, awaiting_callback, aborted, failed, api_unavailable, inconsistent_data, completed, resumed)  # fmt: skip
-    _resumable = (suspended, waiting, awaiting_callback, failed, api_unavailable, inconsistent_data, resumed)
-    _cancellable = (created, running, suspended, waiting, awaiting_callback, failed, api_unavailable, inconsistent_data, resumed)  # fmt: skip
+    class failure(State.Compound):  # noqa: N801
+        """Every kind of failure; API_UNAVAILABLE and INCONSISTENT_DATA are subtypes of FAILED."""
+
+        failed = State(value=ProcessStatus.FAILED, initial=True)
+        api_unavailable = State(value=ProcessStatus.API_UNAVAILABLE)
+        inconsistent_data = State(value=ProcessStatus.INCONSISTENT_DATA)
+
+    _any = (created, running, suspended, waiting, awaiting_callback, aborted, failure, completed, resumed)
+    _cancellable = (created, running, suspended, waiting, awaiting_callback, failure, resumed)
 
     # Step results: the next status does not depend on the current one, like `Process.overall_status`.
     step_success = running.from_(*_any)
@@ -61,17 +72,28 @@ class ProcessStatusMachine(StateMachine):
     step_waiting = waiting.from_(*_any)
     step_awaiting_callback = awaiting_callback.from_(*_any)
     step_abort = aborted.from_(*_any)
-    step_failed = failed.from_(*_any)
     step_complete = completed.from_(*_any)
-
-    # Refinements of a failed task, see `_default_process_func`.
-    step_failed_api_unavailable = api_unavailable.from_(*_any)
-    step_failed_inconsistent_data = inconsistent_data.from_(*_any)
+    # A failed step is refined by the class of its error, see `_default_process_func`.
+    step_failed = (
+        failure.inconsistent_data.from_(*_any, cond="is_inconsistent_data")
+        | failure.api_unavailable.from_(*_any, cond="is_api_unavailable")
+        | failure.failed.from_(*_any)
+    )
 
     # User and engine actions.
-    resume = resumed.from_(*_resumable)  # see `can_be_resumed`
+    resume_workflow = resumed.from_(suspended, resumed)  # needs the resume authorization callback
+    retry_workflow = resumed.from_(waiting, failure, resumed)  # needs the retry authorization callback
+    resume = resumed.from_(suspended, waiting, awaiting_callback, failure, resumed)  # see `can_be_resumed`
     restart = resumed.from_(running)  # engine unlock, see `marshall_processes`
     cancel = aborted.from_(*_cancellable)  # see `_abort_error`
+
+    def is_inconsistent_data(self, error_class: str | None = None) -> bool:
+        """Guard: the failed step raised `InconsistentDataError`."""
+        return error_class == InconsistentDataError.__name__
+
+    def is_api_unavailable(self, error_class: str | None = None) -> bool:
+        """Guard: the failed step could not reach an API."""
+        return error_class in _API_UNAVAILABLE_ERRORS
 
 
 def step_event(status: StepStatus) -> str:
@@ -79,15 +101,20 @@ def step_event(status: StepStatus) -> str:
     return f"step_{status.value}"
 
 
-def next_status(current: ProcessStatus, event: str) -> ProcessStatus:
+def next_status(current: ProcessStatus, event: str, **event_kwargs: Any) -> ProcessStatus:
     """Return the status reached by firing `event` on `current`.
+
+    Args:
+        current: The stored status.
+        event: Event id, see `ProcessStatusMachine`.
+        event_kwargs: Passed on to the guards of the event, e.g. `error_class` for `step_failed`.
 
     Raises:
         TransitionNotAllowed: When `event` is not allowed in `current`.
     """
     machine = ProcessStatusMachine(start_value=current)
-    machine.send(event)
-    return ProcessStatus(machine.current_state_value)
+    machine.send(event, **event_kwargs)
+    return ProcessStatus(one(s.value for s in machine.configuration if not s.is_compound))
 
 
 def allowed_events(current: ProcessStatus) -> frozenset[str]:

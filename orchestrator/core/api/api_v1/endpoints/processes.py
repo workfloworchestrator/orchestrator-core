@@ -18,7 +18,7 @@ import zlib
 from collections.abc import AsyncGenerator, Callable
 from functools import partial
 from http import HTTPStatus
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 import structlog
@@ -183,25 +183,16 @@ async def resume_denial(process: ProcessTable, user_model: OIDCUserModel | None)
         None when allowed, otherwise the HTTP status and message to refuse the request with.
 
     """
-    match process.last_status:
-        case ProcessStatus.SUSPENDED:
-            actions: tuple[ResumeAction, ...] = ("resume_workflow",)
-        case ProcessStatus.RESUMED:
-            actions = ("resume_workflow", "retry_workflow")
-        case (
-            ProcessStatus.FAILED
-            | ProcessStatus.WAITING
-            | ProcessStatus.API_UNAVAILABLE
-            | ProcessStatus.INCONSISTENT_DATA
-        ):
-            actions = ("retry_workflow",)
-        case ProcessStatus.AWAITING_CALLBACK:
+    actions: tuple[ResumeAction, ...] = tuple(
+        action for action in get_args(ResumeAction) if can_transition(process.last_status, action)
+    )
+    if not actions:
+        if process.last_status == ProcessStatus.AWAITING_CALLBACK:
             return (
                 HTTPStatus.CONFLICT,
                 "A workflow awaiting a callback cannot be resumed, complete it through its callback route or abort it",
             )
-        case _:
-            return HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible"
+        return HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible"
 
     pstat = await run_in_threadpool(load_process, process)
     steps = get_steps_to_evaluate_for_rbac(pstat)
