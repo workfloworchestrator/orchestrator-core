@@ -25,7 +25,14 @@ from statemachine.exceptions import TransitionNotAllowed
 
 from orchestrator.core.workflow import ProcessStatus, StepStatus
 
-__all__ = ["ProcessStatusMachine", "TransitionNotAllowed", "allowed_events", "next_status", "step_event"]
+__all__ = [
+    "ProcessStatusMachine",
+    "TransitionNotAllowed",
+    "allowed_events",
+    "can_transition",
+    "next_status",
+    "step_event",
+]
 
 
 class ProcessStatusMachine(StateMachine):
@@ -86,3 +93,8 @@ def next_status(current: ProcessStatus, event: str) -> ProcessStatus:
 def allowed_events(current: ProcessStatus) -> frozenset[str]:
     """Return the ids of all events that are allowed in `current`."""
     return frozenset(e.id for e in ProcessStatusMachine(start_value=current).allowed_events)
+
+
+def can_transition(current: ProcessStatus, event: str) -> bool:
+    """Return whether `event` is allowed in `current`."""
+    return event in allowed_events(current)

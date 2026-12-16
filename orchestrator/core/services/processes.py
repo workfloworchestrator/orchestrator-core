@@ -94,6 +94,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
 from orchestrator.core.workflows.removed_workflow import removed_workflow
+from orchestrator.core.workflows.status_machine import can_transition
 from orchestrator.core.workflows.utils import MODIFY_VALIDATED_KEYS, ensure_validated_keys_unchanged
 from pydantic_forms.core import post_form
 from pydantic_forms.exceptions import FormValidationError
@@ -909,19 +910,12 @@ def restart_process(
     return start_func(pstat, user=user, broadcast_func=broadcast_func)
 
 
-RESUMABLE_STATUSES = (
-    ProcessStatus.SUSPENDED,  # Can be resumed
-    ProcessStatus.WAITING,  # Can be retried
-    ProcessStatus.AWAITING_CALLBACK,  # Can be resumed
-    ProcessStatus.FAILED,  # Can be retried
-    ProcessStatus.API_UNAVAILABLE,  # subtype of FAILED
-    ProcessStatus.INCONSISTENT_DATA,  # subtype of FAILED
-    ProcessStatus.RESUMED,  # re-resume stuck process
-)
+#: Statuses a process can be resumed or retried from, derived from the `resume` event of `ProcessStatusMachine`.
+RESUMABLE_STATUSES = tuple(status for status in ProcessStatus if can_transition(status, "resume"))
 
 
 def can_be_resumed(status: ProcessStatus) -> bool:
-    return status in RESUMABLE_STATUSES
+    return can_transition(status, "resume")
 
 
 def resume_process(
