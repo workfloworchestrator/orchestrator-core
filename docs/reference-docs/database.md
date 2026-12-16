@@ -66,6 +66,11 @@ Up to 120 of these remain open when idle. The 20 overflow connections close when
 and Celery worker processes and stay well below Postgres' `max_connections` (default 100). The defaults suit a single
 instance. With multiple processes, use a smaller pool per process, such as `10` persistent and `5` overflow connections.
 
+A Celery worker that runs a branch of a parallel step holds two connections of the synchronous pool for as long as the
+branch runs: the connection of its session, and one that holds the advisory lock of the branch. That lock is a
+session-level advisory lock, which belongs to a server connection. It does not work through a connection pooler that
+gives every transaction another server connection, such as PgBouncer in transaction pooling mode.
+
 For backwards compatibility, a pool key patched into `ENGINE_ARGUMENTS` to a value other than its built-in default
 overrides its setting. A patch equal to the default, such as `pool_size = 60`, is indistinguishable from the shipped
 configuration, so the corresponding setting still applies.

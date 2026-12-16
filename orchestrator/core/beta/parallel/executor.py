@@ -49,6 +49,7 @@ from orchestrator.core.beta.parallel.branching import (
     make_branch_dblogstep,
     reconstruct_branch,
 )
+from orchestrator.core.beta.parallel.lock import BranchLock, branch_lock
 from orchestrator.core.db import EngineSettingsTable, ProcessStepTable, ProcessTable, WorkflowTable, db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.services.processes import (
@@ -180,12 +181,39 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
     branch stays at its last durable position, which is pending when no step row was written, and a redelivery
     continues from there.
 
-    Two workers can run the same unfinished branch at the same time. The one whose write is refused because the other
-    took the position goes on after the rows of the other, see :func:`make_branch_dblogstep`.
+    One worker at a time runs a branch: the task takes the lock of the branch before it reads the position of the
+    branch, and holds it until the branch has ended or paused, see :func:`branch_lock`. A task that finds the lock
+    taken does nothing, as the worker that holds it runs the branch and joins. The lock of a worker that died is free
+    again, so a redelivery continues the branch. A worker that loses the connection of its lock stops before its next
+    step, without a row and without a join: another worker can have taken the branch. Only a step that is running at
+    that moment can run a second time in that other worker, and its write is then refused because the other took the
+    position, see :func:`make_branch_dblogstep`.
 
     Raises:
         ValueError: If the fork step is unknown, or has no Start row for the branch.
     """
+    with branch_lock(fork_step_id, branch_index) as lock:
+        if lock is None:
+            logger.info("Another worker runs the branch, this task does nothing", branch_index=branch_index)
+            return
+        can_join = _run_locked_branch(process_id, fork_step_id, branch_index, current_user, lock)
+    if can_join:
+        _join(process_id, fork_step_id, current_user)
+
+
+def _run_locked_branch(
+    process_id: UUID, fork_step_id: UUID, branch_index: int, current_user: str, lock: BranchLock
+) -> bool:
+    """Run a branch from its position, read under ``lock``, and return whether the branch can join.
+
+    The session of a worker outlives its tasks, and can still be in the transaction of an earlier one. That transaction
+    is ended first: at `REPEATABLE READ` it would read the position of the branch from before the lock was taken, and
+    the steps that another worker ran since then would run again.
+
+    Raises:
+        ValueError: If the fork step is unknown, or has no Start row for the branch.
+    """
+    db.session.rollback()
     parallel_step, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
     position = branch_position(fork_step_id, branch_index, branch)
     if _process_was_stopped(process_id):
@@ -194,11 +222,10 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
             branch_index=branch_index,
             parallel_group=parallel_step.name,
         )
-        return
+        return False
     if position.progress.is_stopped:
         logger.info("Branch has no step to run", branch_index=branch_index, parallel_group=parallel_step.name)
-        _join(process_id, fork_step_id, current_user)
-        return
+        return True
 
     # A step finds its process and its user in process_stat_var, in a branch as in the workflow itself. state and log
     # are placeholders, because the branch runs its own step list (and its own step log) rather than the workflow's.
@@ -211,8 +238,7 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
     )
     process_stat_var.set(pstat)
 
-    if _run_branch_steps(process_id, fork_step_id, branch_index, branch, position, current_user):
-        _join(process_id, fork_step_id, current_user)
+    return _run_branch_steps(process_id, fork_step_id, branch_index, branch, position, current_user, lock)
 
 
 def _run_branch_steps(
@@ -222,6 +248,7 @@ def _run_branch_steps(
     branch: StepList,
     position: BranchPosition,
     current_user: str,
+    lock: BranchLock,
 ) -> bool:
     """Run the steps of ``branch`` from ``position`` and end the branch with its Done row, or stop it with a Paused row.
 
@@ -233,11 +260,12 @@ def _run_branch_steps(
     Done row), or the conversion of a step's result before that result is logged. :func:`_recover_branch` then decides
     from the rows, and the branch goes on from the position it returns, with a step logger created there.
 
-    A branch of a process that was stopped is stopped before its next step, without a row.
+    A branch of a process that was stopped is stopped before its next step, without a row, and so is a branch whose
+    worker lost ``lock``, see :func:`_branch_must_stop`.
 
     Returns:
         Whether the branch has ended or paused and can join: ``False`` when the row that ends it could not be written,
-        which is logged, and when the process was stopped.
+        which is logged, when the process was stopped and when the lock was lost.
     """
     new_dblogstep = partial(make_branch_dblogstep, process_id, fork_step_id, branch_index, current_user)
     consolelogger = cond_bind(logger, position.state, "reporter", "created_by")
@@ -247,8 +275,7 @@ def _run_branch_steps(
     index, dblogstep = position.steps_done, new_dblogstep(position.order_id)
     with _step_groups_log_through(dblogstep):
         while _can_run_next_step(result):
-            if _process_was_stopped(process_id):
-                logger.info("The process was stopped, the branch stops", branch_index=branch_index)
+            if _branch_must_stop(process_id, branch_index, lock):
                 return False
             writes_done_row = index >= len(branch)
             step_ = done[0] if writes_done_row else branch[index]
@@ -275,6 +302,20 @@ def _run_branch_steps(
                 continue
             index += 1
     return True
+
+
+def _branch_must_stop(process_id: UUID, branch_index: int, lock: BranchLock) -> bool:
+    """Return whether a branch stops before its next step: its worker lost ``lock``, or the process was stopped.
+
+    A worker that lost the lock does not know whether another worker took the branch, so it runs nothing more.
+    """
+    if not lock.is_held():
+        logger.warning("The lock of the branch was lost, the branch stops in this worker", branch_index=branch_index)
+        return True
+    if _process_was_stopped(process_id):
+        logger.info("The process was stopped, the branch stops", branch_index=branch_index)
+        return True
+    return False
 
 
 def _process_was_stopped(process_id: UUID) -> bool:

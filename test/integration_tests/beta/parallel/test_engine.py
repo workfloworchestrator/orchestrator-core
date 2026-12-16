@@ -56,6 +56,7 @@ from orchestrator.core.beta.parallel.executor import (
     lock_row,
     run_branch,
 )
+from orchestrator.core.beta.parallel.lock import branch_lock, branch_lock_key
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.database import WrappedSession, transactional
@@ -1875,6 +1876,186 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
         assert rows[-1].status == StepStatus.COMPLETE
         assert db.session.get_one(ProcessStepTable, fork_step.step_id).branches_completed == 1
         assert resume_calls.process_ids == []
+
+
+# -- One worker at a time runs a branch --
+#
+# A branch task takes the advisory lock of its branch before it reads the position of the branch, so a task that is
+# delivered while another worker runs the branch runs no step. The lock is released with its connection.
+
+_LOCKED_STEPS = ("Locked first", "Locked second")
+
+# The session that holds the advisory lock of a branch, by the 64-bit key that the two halves of the lock id make up.
+_TERMINATE_LOCK_HOLDER = text(
+    """
+    SELECT count(pg_terminate_backend(pid))
+    FROM pg_locks
+    WHERE locktype = 'advisory'
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(:key, 0)
+    """
+)
+
+
+def _locked_branch_workflow(calls: list[str], during_the_first_step: Callable[[], None] = lambda: None):
+    """Return a workflow whose branch 0 has two steps that record their calls, and the first of those steps.
+
+    ``during_the_first_step`` is called while the first step runs, so while the worker holds the lock of the branch.
+    """
+
+    @step(_LOCKED_STEPS[0])
+    def locked_first():
+        calls.append("first")
+        during_the_first_step()
+        return {"first": True}
+
+    @step(_LOCKED_STEPS[1])
+    def locked_second(first):
+        calls.append("second")
+        return {"second": first}
+
+    wf = workflow()(
+        lambda: (
+            init >> parallel("Locked group", begin >> locked_first >> locked_second, begin >> branch_b_step1) >> done
+        )
+    )
+    return wf, locked_first
+
+
+def _locked_branch_names(*step_names: str) -> list[str]:
+    return [branch_step_name(0, name) for name in ("Start", *step_names)]
+
+
+def _branch_names(fork_step_id, branch_index: int = 0) -> list[str]:
+    return [row.name for row in get_branch_rows(fork_step_id, branch_index)]
+
+
+@pytest.mark.parametrize(
+    ("locked_branch", "expected_calls", "expected_rows", "expected_completed"),
+    [
+        pytest.param(0, [], _locked_branch_names(), 0, id="the lock of this branch is taken"),
+        pytest.param(
+            1, ["first", "second"], _locked_branch_names(*_LOCKED_STEPS, "Done"), 1, id="the lock of another branch"
+        ),
+    ],
+)
+def test_branch_task_runs_only_when_no_other_worker_holds_the_lock_of_its_branch(
+    locked_branch: int, expected_calls: list[str], expected_rows: list[str], expected_completed: int
+):
+    """A task that finds the lock of its branch taken runs no step, writes no row and does not join."""
+    calls: list[str] = []
+    wf, _ = _locked_branch_workflow(calls)
+    with _worker_branch_environment("worker_locked_wf", wf=wf) as resume_calls:
+        # given: another worker holds the lock of a branch
+        pstat = create_process("worker_locked_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+
+        # when
+        with branch_lock(fork_step.step_id, locked_branch) as lock:
+            assert lock is not None
+            _run_branch_of(pstat, fork_step, 0)
+
+        # then
+        assert calls == expected_calls
+        assert _branch_names(fork_step.step_id) == expected_rows
+        _assert_fork(fork_step, StepStatus.WAITING, expected_completed)
+        assert resume_calls.process_ids == []
+
+
+def test_branch_task_delivered_again_while_a_step_of_the_branch_runs_does_nothing():
+    """The worker holds the lock of its branch while a step runs: a second delivery then runs no step."""
+    calls: list[str] = []
+    ids: dict = {}
+
+    def deliver_again() -> None:
+        with db.database_scope():
+            run_branch(**ids, branch_index=0, current_user=SYSTEM_USER)
+
+    wf, _ = _locked_branch_workflow(calls, during_the_first_step=deliver_again)
+    with _worker_branch_environment("worker_delivered_twice_wf", wf=wf):
+        # given
+        pstat = create_process("worker_delivered_twice_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+        ids.update(process_id=pstat.process_id, fork_step_id=fork_step.step_id)
+
+        # when: the task is delivered a second time while the first step runs
+        with capture_logs() as logs:
+            _run_branch_of(pstat, fork_step, 0)
+
+        # then: every step ran once, in the worker that holds the lock
+        assert calls == ["first", "second"]
+        assert _branch_names(fork_step.step_id) == _locked_branch_names(*_LOCKED_STEPS, "Done")
+        assert [log["event"] for log in logs].count("Another worker runs the branch, this task does nothing") == 1
+        _assert_fork(fork_step, StepStatus.WAITING, 1)
+
+        # and: the lock is free again
+        with branch_lock(fork_step.step_id, 0) as lock:
+            assert lock is not None
+
+
+def test_branch_whose_worker_lost_its_lock_stops_before_the_next_step_and_a_redelivery_continues_it():
+    """A worker whose lock connection ended runs nothing more: another worker can have taken the branch."""
+    calls: list[str] = []
+    terminated: list[int] = []
+    ids: dict = {}
+
+    def end_the_connection_of_the_lock() -> None:
+        with db.database_scope():
+            key = branch_lock_key(ids["fork_step_id"], 0)
+            terminated.append(db.session.scalar(_TERMINATE_LOCK_HOLDER, {"key": key}))
+            db.session.commit()
+
+    wf, _ = _locked_branch_workflow(calls, during_the_first_step=end_the_connection_of_the_lock)
+    with _worker_branch_environment("worker_lost_lock_wf", wf=wf):
+        # given
+        pstat = create_process("worker_lost_lock_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+        ids.update(process_id=pstat.process_id, fork_step_id=fork_step.step_id)
+
+        # when: the database ends the connection that holds the lock while the first step runs
+        _run_branch_of(pstat, fork_step, 0)
+
+        # then: the step that was running has its row, and the branch stopped there without a join
+        assert terminated == [1]
+        assert calls == ["first"]
+        assert _branch_names(fork_step.step_id) == _locked_branch_names(_LOCKED_STEPS[0])
+        _assert_fork(fork_step, StepStatus.WAITING, 0)
+
+        # when: the task is delivered again
+        calls.clear()
+        terminated.clear()
+        _run_branch_of(pstat, fork_step, 0)
+
+        # then: the branch continues after the step that ran
+        assert calls == ["second"]
+        assert _branch_names(fork_step.step_id) == _locked_branch_names(*_LOCKED_STEPS, "Done")
+        _assert_fork(fork_step, StepStatus.WAITING, 1)
+
+
+def test_branch_reads_its_position_after_it_took_the_lock(isolation_level: str):  # noqa: ARG001
+    """A transaction that the session of the worker was in before the lock does not decide where the branch goes on.
+
+    The session of a worker outlives its tasks. At `REPEATABLE READ` a transaction from before the lock reads the rows
+    of the branch as they were then, without the step that another worker ran since.
+    """
+    calls: list[str] = []
+    wf, locked_first = _locked_branch_workflow(calls)
+    with _worker_branch_environment("worker_stale_position_wf", wf=wf):
+        # given: the session of this worker is in a transaction that read the branch before any step ran
+        pstat = create_process("worker_stale_position_wf", [{}])
+        state = pstat.state.unwrap()
+        process_id = pstat.process_id
+        fork_step_id = _make_fork_step(process_id, "Locked group", 2, state).step_id
+        assert branch_position(fork_step_id, 0, StepList()).order_id == 0
+        # and: another worker ran the first step and released the lock
+        write_rows_as_another_worker(process_id, fork_step_id, [(locked_first, state | {"first": True})])
+
+        # when
+        run_branch(process_id=process_id, fork_step_id=fork_step_id, branch_index=0, current_user=SYSTEM_USER)
+
+        # then: the first step does not run again
+        assert calls == ["second"]
+        assert _branch_names(fork_step_id) == _locked_branch_names(*_LOCKED_STEPS, "Done")
 
 
 def test_branch_with_a_skipped_last_step_is_done_and_is_not_run_again_on_retry():
