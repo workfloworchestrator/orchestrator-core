@@ -25,7 +25,6 @@ from deepmerge.merger import Merger
 from deprecated import deprecated
 from more_itertools import last
 from pytz import utc
-from requests.adapters import MaxRetryError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,8 +54,6 @@ from orchestrator.core.types import BroadcastFunc
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.utils.errors import (
-    ApiException,
-    InconsistentDataError,
     StartPredicateError,
     WorkflowNotAuthorizedError,
     WorkflowNotFoundError,
@@ -242,14 +239,8 @@ def _default_process_func(p: ProcessTable, process_state: WFProcess) -> ProcessT
     """Default behaviour for setting the `last_status` and Assignee of a process."""
     step_state: State = process_state.unwrap()
     if process_state.isfailed() and p.is_task:
-        # Check if we need a special failed status:
-        match step_state.get("class"):
-            case InconsistentDataError.__name__:
-                p.last_status = next_status(p.last_status, "step_failed_inconsistent_data")
-            case MaxRetryError.__name__ | ApiException.__name__:
-                p.last_status = next_status(p.last_status, "step_failed_api_unavailable")
-            case _:
-                p.last_status = next_status(p.last_status, step_event(StepStatus.FAILED))
+        # A failed task gets a special failed status, depending on the class of its error
+        p.last_status = next_status(p.last_status, step_event(StepStatus.FAILED), error_class=step_state.get("class"))
 
     return p
 
@@ -786,7 +777,7 @@ def callback_token_matches(token_from_state: object, token: object) -> bool:
         compared as UTF-8 bytes because ``secrets.compare_digest`` raises TypeError for non-ASCII ``str`` input.
     """
     match (token_from_state, token):
-        case (str() as expected, str() as supplied):
+        case (str(expected), str(supplied)):
             return secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
         case _:
             return False
