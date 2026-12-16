@@ -259,13 +259,9 @@ async def delete(process_id: UUID, session: AsyncSession = Depends(get_async_ses
     await broadcast_process_update_to_websocket_async(process.process_id)
 
 
-# A bulk resume cannot send form input, so only statuses that resume without it are allowed.
-BULK_RESUME_STATUSES = (
-    ProcessStatus.FAILED,
-    ProcessStatus.WAITING,
-    ProcessStatus.API_UNAVAILABLE,
-    ProcessStatus.INCONSISTENT_DATA,
-)
+#: A bulk resume cannot send form input, so only statuses that resume without it are allowed.
+#: Derived from the `bulk_resume` event of `ProcessStatusMachine`.
+BULK_RESUME_STATUSES = tuple(status for status in ProcessStatus if can_transition(status, "bulk_resume"))
 
 
 def _abort_error(process: ProcessTable) -> str | None:

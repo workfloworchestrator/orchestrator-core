@@ -84,6 +84,7 @@ class ProcessStatusMachine(StateMachine):
     resume_workflow = resumed.from_(suspended, resumed)  # needs the resume authorization callback
     retry_workflow = resumed.from_(waiting, failure, resumed)  # needs the retry authorization callback
     resume = resumed.from_(suspended, waiting, awaiting_callback, failure, resumed)  # see `can_be_resumed`
+    bulk_resume = resumed.from_(waiting, failure)  # retry_workflow, but not for a process that is already resumed
     restart = resumed.from_(running)  # engine unlock, see `marshall_processes`
     cancel = aborted.from_(*_cancellable)  # see `_abort_error`
 
