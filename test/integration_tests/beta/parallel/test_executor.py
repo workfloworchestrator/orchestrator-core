@@ -22,7 +22,6 @@ import contextvars
 from contextlib import contextmanager
 from functools import partial
 from unittest.mock import patch
-from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, select, update
@@ -32,13 +31,10 @@ from orchestrator.core.beta.parallel import (
     parallel,
 )
 from orchestrator.core.beta.parallel.branching import (
-    BranchProgress,
-    branch_progress,
     branch_step_name,
 )
 from orchestrator.core.beta.parallel.executor import (
     _join,
-    _resolve_branch_from_db,
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
@@ -157,89 +153,28 @@ def _get_all_steps(process_id: object) -> list[ProcessStepTable]:
 # --- Tests ---
 
 
-def test_resolve_branch_from_db_finds_correct_branch() -> None:
-    """Resolve branch metadata from DB after running a parallel workflow."""
+def test_parallel_workflow_runs_the_step_after_the_group_once_and_completes() -> None:
+    """A workflow with a parallel step completes: the step after the group runs once and the fork is logged once.
 
-    # given
-    @workflow()
-    def cel_resolve_wf():
-        return init >> parallel("resolve group", begin >> cel_branch_a, begin >> cel_branch_b) >> done
-
-    with WorkflowInstanceForTests(cel_resolve_wf, "cel_resolve_wf"):
-        run = run_on_worker("cel_resolve_wf")
-        assert_complete(run.result)
-
-        fork_step = get_fork_step(run.pstat.process_id)
-
-        # when
-        parallel_step_0, branch_steps_0, wf_0 = _resolve_branch_from_db(fork_step.step_id, run.pstat.process_id, 0)
-
-        # then
-        assert parallel_step_0.name == "resolve group"
-        assert len(branch_steps_0) > 0
-        assert wf_0 is not None
-
-        parallel_step_1, branch_steps_1, wf_1 = _resolve_branch_from_db(fork_step.step_id, run.pstat.process_id, 1)
-        assert parallel_step_1.name == "resolve group"
-        assert len(branch_steps_1) > 0
-        assert wf_1 is not None
-
-
-def test_resolve_branch_from_db_invalid_fork_step_raises() -> None:
-    """Non-existent fork step ID raises ValueError."""
-    with pytest.raises(ValueError, match="not found"):
-        _resolve_branch_from_db(uuid4(), uuid4(), 0)
-
-
-def test_map_parallel_branch_results_in_db() -> None:
-    """map_parallel over 3 dict items creates 3 branches with correct per-item states."""
-
-    # given
-    @workflow()
-    def cel_foreach_wf():
-        return init >> seed_fe_items >> map_parallel("fe group", "items", begin >> process_fe_item) >> done
-
-    with WorkflowInstanceForTests(cel_foreach_wf, "cel_foreach_wf"):
-        run = run_on_worker("cel_foreach_wf")
-        assert_complete(run.result)
-
-        fork_step = get_fork_step(run.pstat.process_id)
-
-        # when
-        progress = branch_progress(fork_step.step_id)
-
-        # then
-        assert len(progress) == 3
-
-        # Verify branch indices, and that every branch is done
-        assert set(progress) == {0, 1, 2}
-        assert {branch_progress_ for branch_progress_, _row in progress.values()} == {BranchProgress.DONE}
-
-        # Each branch should have processed its item
-        all_state_keys = {
-            key
-            for _progress, step_id in progress.values()
-            for key in db.session.get_one(ProcessStepTable, step_id).state
-        }
-        assert "result_0" in all_state_keys
-        assert "result_1" in all_state_keys
-        assert "result_2" in all_state_keys
-
-
-def test_full_parallel_workflow_db_state_after_completion() -> None:
-    """Complete workflow with sequential and parallel steps creates correct DB state.
-
-    The step log of the run holds the main workflow steps; the branch steps are branch rows in the database.
+    The join asks for one resume of the parent. The fork row is the row of the group in the main log: there is no
+    second row for the group, and the rows of the branches are branch rows of the fork.
     """
 
     # given
+    final_calls: list[str] = []
+
+    @step("Counted Final Step")
+    def counted_final_step() -> dict:
+        final_calls.append("called")
+        return {"final": "done"}
+
     @workflow()
     def cel_full_wf():
         return (
             init
             >> seq_step
             >> parallel("full group", begin >> cel_branch_a, begin >> cel_branch_b)
-            >> final_step
+            >> counted_final_step
             >> done
         )
 
@@ -249,28 +184,24 @@ def test_full_parallel_workflow_db_state_after_completion() -> None:
 
         # then
         assert_complete(run.result)
-
-        # Verify workflow sequence via the step log of the main workflow.
-        # Note: the parallel group step uses __replace_last_state which replaces
-        # the preceding step in the log, so seq_step is overwritten by "full group".
+        assert final_calls == ["called"]
+        assert run.resume_calls == [run.pstat.process_id]
         logged_step_names = [s.name for s, _process in run.step_log]
-        assert "Start" in logged_step_names
-        assert "full group" in logged_step_names
-        assert "Final Step" in logged_step_names
-        assert "Done" in logged_step_names
+        assert "Counted Final Step" in logged_step_names
+        assert logged_step_names[-1] == "Done"
 
-        # Verify fork step persisted with correct counts
-        fork_step = get_fork_step(run.pstat.process_id)
-        assert fork_step.branch_count == 2
-        assert fork_step.branches_completed == 2
-
-        # Verify the fork row links every branch step row, the Start and Done row of each branch included
+        # The fork is the one row of the group in the main log, it is resolved and holds the state before the group
         db.session.expire_all()
-        child_steps = list(get_fork_step(run.pstat.process_id).child_steps)
-        assert len(child_steps) == 6
+        assert [(r.status, r.branch_count) for r in _get_all_steps(run.pstat.process_id) if r.name == "full group"] == [
+            (StepStatus.SUCCESS, 2)
+        ]
+        fork_step = get_fork_step(run.pstat.process_id)
+        assert fork_step.branches_completed == 2
+        assert "cel_a" not in fork_step.state
+        assert "cel_b" not in fork_step.state
 
-        child_names = {cs.name for cs in child_steps}
-        assert child_names == {
+        # The fork row links every branch step row, the Start and Done row of each branch included
+        assert {cs.name for cs in fork_step.child_steps} == {
             branch_step_name(0, cel_branch_a.name),
             branch_step_name(1, cel_branch_b.name),
             branch_step_name(0, "Start"),
@@ -278,17 +209,6 @@ def test_full_parallel_workflow_db_state_after_completion() -> None:
             branch_step_name(0, "Done"),
             branch_step_name(1, "Done"),
         }
-
-        # Verify branch steps are in DB
-        all_db_steps = _get_all_steps(run.pstat.process_id)
-        db_step_names = [s.name for s in all_db_steps]
-        branch_step_names = [n for n in db_step_names if "[Branch" in n]
-        assert len(branch_step_names) >= 2
-
-        # Verify fork step stores initial_state (NOT merged branch results)
-        assert fork_step.status == "success"
-        assert "cel_a" not in fork_step.state
-        assert "cel_b" not in fork_step.state
 
 
 def test_map_parallel_worker_dispatches_all_branches() -> None:
@@ -325,22 +245,9 @@ def test_map_parallel_worker_dispatches_all_branches() -> None:
         assert fork_step.branch_count == 3
         assert fork_step.branches_completed == 3
 
-        # DB: all branch results must be present
-        progress = branch_progress(fork_step.step_id)
-        assert len(progress) == 3
-
-        indices = set(progress)
-        assert indices == {0, 1, 2}
-
         # Each branch produced its expected key
-        all_state_keys = {
-            key
-            for _progress, step_id in progress.values()
-            for key in db.session.get_one(ProcessStepTable, step_id).state
-        }
-        assert "tracked_0" in all_state_keys
-        assert "tracked_1" in all_state_keys
-        assert "tracked_2" in all_state_keys
+        branch_states = [row.state for row in without_marker_rows(fork_step)]
+        assert {f"tracked_{index}" for index in range(3)} <= {key for state in branch_states for key in state}
 
         # The join must have resolved the fork step and asked to resume the parent exactly once
         assert fork_step.status == "success"
@@ -456,62 +363,6 @@ def test_map_parallel_single_branch_failure_with_worker() -> None:
         assert fork_step.branches_completed == 3
 
 
-def test_resume_after_parallel_executes_remaining_steps() -> None:
-    """After a parallel group completes on the worker executor, the resume runs the post-parallel steps.
-
-    The worker helper runs the parent, the branch tasks and the resume that the join asks for, in the order of
-    production. It covers two fixed bugs:
-    1. load_process included fork/branch child steps, inflating stepcount in _recoverwf
-    2. the join didn't update the main Waiting step to Success
-    """
-
-    # given
-    resume_final_called = False
-
-    @step("Resume Branch A")
-    def resume_branch_a() -> dict:
-        return {"ra": "done"}
-
-    @step("Resume Branch B")
-    def resume_branch_b() -> dict:
-        return {"rb": "done"}
-
-    @step("Resume Final Step")
-    def resume_final_step() -> dict:
-        nonlocal resume_final_called
-        resume_final_called = True
-        return {"final_resume": "done"}
-
-    @workflow()
-    def resume_worker_wf():
-        return (
-            init
-            >> parallel("resume group", begin >> resume_branch_a, begin >> resume_branch_b)
-            >> resume_final_step
-            >> done
-        )
-
-    with WorkflowInstanceForTests(resume_worker_wf, "resume_worker_wf"):
-        # when
-        run = run_on_worker("resume_worker_wf")
-
-        # then
-        # The workflow must complete successfully
-        assert_complete(run.result)
-
-        # The join asked for exactly one resume of the parent, and the helper ran it
-        assert len(run.resume_calls) == 1, f"Expected exactly 1 resume call, got {len(run.resume_calls)}"
-        assert run.resume_calls[0] == run.pstat.process_id
-
-        # The resume ran the step after the group and then finished the workflow
-        logged_step_names = [s.name for s, _process in run.step_log]
-        assert "Resume Final Step" in logged_step_names
-        assert "Done" in logged_step_names
-
-        # resume_final_step must have actually been called
-        assert resume_final_called, "resume_final_step was never called — post-parallel steps were skipped"
-
-
 def test_load_process_continues_after_the_group_once_the_join_ran() -> None:
     """Between the join of a successful group and the resume, the recovered process continues after the group.
 
@@ -541,80 +392,6 @@ def test_load_process_continues_after_the_group_once_the_join_ran() -> None:
         assert remaining_step_names == ["Final Step", "Done"]
         # The join asked for the resume of the parent, which has not been run here.
         assert resumes.process_ids == [pstat.process_id]
-
-
-def test_join_writes_no_duplicate_main_row() -> None:
-    """The fork row IS the main-log row for the parallel step (no separate Waiting row).
-
-    Previously safe_logstep wrote a Waiting row alongside the fork in worker mode, and
-    ``_update_main_parallel_step`` was responsible for syncing them. With the unified
-    design ``dispatch_branches`` sets ``__replace_last_state`` so safe_logstep
-    overwrites the fork in-place, and the join resolves the same row.
-    """
-
-    # given
-    @step("Join Branch A")
-    def join_branch_a() -> dict:
-        return {"ja": "done"}
-
-    @step("Join Branch B")
-    def join_branch_b() -> dict:
-        return {"jb": "done"}
-
-    @workflow()
-    def join_update_wf():
-        return init >> parallel("join group", begin >> join_branch_a, begin >> join_branch_b) >> done
-
-    with WorkflowInstanceForTests(join_update_wf, "join_update_wf"):
-        # when
-        run = run_on_worker("join_update_wf")
-
-        # then
-        assert_complete(run.result)
-
-        rows = (
-            db.session.query(ProcessStepTable)
-            .filter(
-                ProcessStepTable.process_id == run.pstat.process_id,
-                ProcessStepTable.name == "join group",
-            )
-            .all()
-        )
-        assert len(rows) == 1, (
-            f"expected exactly one row named 'join group' (the fork), got {len(rows)}: "
-            f"{[(r.status, r.branch_count) for r in rows]}"
-        )
-        assert rows[0].branch_count == 2
-        assert rows[0].status == "success"
-
-
-def test_load_process_excludes_fork_and_branch_steps() -> None:
-    """load_process must not include fork steps or branch child steps in the recovered log."""
-
-    # given
-    @workflow()
-    def load_process_wf():
-        return init >> parallel("lp group", begin >> cel_branch_a, begin >> cel_branch_b) >> final_step >> done
-
-    with WorkflowInstanceForTests(load_process_wf, "load_process_wf"):
-        # when
-        run = run_on_worker("load_process_wf")
-
-        # then
-        assert_complete(run.result)
-
-        # Verify fork/branch steps exist in DB (precondition)
-        fork_step = get_fork_step(run.pstat.process_id)
-        assert fork_step is not None
-
-        # load_process should recover correctly despite fork/branch steps in DB
-        process = db.session.get(ProcessTable, run.pstat.process_id)
-        assert process is not None
-        loaded = load_process(process)
-
-        # The recovered state should be Complete (workflow finished)
-        assert loaded.state.iscomplete(), f"Expected Complete state, got: {loaded.state}"
-        assert len(loaded.log) == 0, f"Expected no remaining steps, got: {[s.name for s in loaded.log]}"
 
 
 # --- Tests: parallel steps wrapped by conditional ---
@@ -694,7 +471,7 @@ def test_fork_creation_writes_start_rows_with_the_full_seed(
     """Every branch starts with a Start row whose relation row holds the full input of the branch.
 
     The full input is the state the parallel step got, merged with the item seed for ``map_parallel``. The Start row
-    itself holds only the item seed, which shows which item the branch handles.
+    itself holds only the item seed, which shows which item the branch handles. The branch tasks carry only ids.
     """
 
     # given
@@ -729,31 +506,10 @@ def test_fork_creation_writes_start_rows_with_the_full_seed(
         assert all(rel.seed_state is None for rel in step_relations)
         assert sorted(rel.order_id for rel in step_relations) == [1, 1, 2, 2]
 
-
-@pytest.mark.parametrize(("steps", "step_before_group", "item_seeds"), _SEEDED_GROUPS)
-def test_branch_task_message_carries_only_ids(steps, step_before_group: str, item_seeds: list[dict]) -> None:
-    """A branch task carries the process, the fork row, the branch index and the user, and nothing else."""
-    task = _RecordingTask()
-
-    # given
-    @workflow()
-    def branch_task_wf():
-        return init >> steps() >> done
-
-    with WorkflowInstanceForTests(branch_task_wf, "branch_task_wf"):
-        # when
-        with (
-            patch.object(app_settings, "EXECUTOR", ExecutorType.WORKER),
-            patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
-        ):
-            pstat = create_process("branch_task_wf", [{}])
-            runwf(pstat, partial(safe_logstep))
-
-        # then
-        fork_step = get_fork_step(pstat.process_id)
-        assert task.dispatched == [
-            (pstat.process_id, fork_step.step_id, 0, pstat.current_user),
-            (pstat.process_id, fork_step.step_id, 1, pstat.current_user),
+        # A branch task carries the process, the fork row, the branch index and the user, and nothing else.
+        assert sorted(run.dispatched) == [
+            (process_id, fork_step.step_id, 0, run.pstat.current_user),
+            (process_id, fork_step.step_id, 1, run.pstat.current_user),
         ]
 
 

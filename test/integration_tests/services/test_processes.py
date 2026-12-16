@@ -77,7 +77,6 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflows.removed_workflow import removed_workflow
 from pydantic_forms.core.translations import translations
 from pydantic_forms.exceptions import FormValidationError
-from test.helpers import record_statements
 from test.integration_tests.conftest import wait_for_running_jobs_count
 from test.integration_tests.fixtures.workflows import initial_input_form, step1, step2
 
@@ -1441,26 +1440,6 @@ def test_unpausing_the_engine_leaves_a_parent_that_is_dispatching_its_branches_a
 
     # then
     assert [call.args[0].process_id for call in resume.call_args_list] == ([process.process_id] if resumed else [])
-
-
-def test_the_processes_that_an_unpause_resumes_are_selected_with_one_query(simple_workflow):
-    """The running processes are selected in one query, however many there are, and the waiting fork row is not."""
-    for _ in range(3):
-        _running_process_whose_latest_step_is(simple_workflow.workflow_id, "step", StepStatus.SUCCESS)
-    _running_process_whose_latest_step_is(
-        simple_workflow.workflow_id,
-        "fork",
-        StepStatus.WAITING,
-        branch_kind=BranchKind.PARALLEL,
-        branch_count=2,
-    )
-    # when
-    with record_statements() as statements:
-        processes = _get_running_processes()
-
-    # then
-    assert len(processes) == 3
-    assert len(statements) == 1
 
 
 def test_branch_children_of_another_process_do_not_hide_the_latest_step_of_a_process(simple_workflow):

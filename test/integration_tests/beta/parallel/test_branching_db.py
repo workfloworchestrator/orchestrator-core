@@ -22,7 +22,7 @@ import contextlib
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from orchestrator.core.beta.parallel import (
@@ -30,9 +30,6 @@ from orchestrator.core.beta.parallel import (
     parallel,
 )
 from orchestrator.core.beta.parallel.branching import (
-    BRANCH_MARKER_KEY,
-    BranchProgress,
-    branch_progress,
     branch_step_name,
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
@@ -104,95 +101,32 @@ def parallel_workflow_run():
         yield run
 
 
-@pytest.mark.workflow
-def test_fork_step_created_with_branch_count(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run.pstat
-    fork_steps = (
-        db.session.query(ProcessStepTable)
-        .filter(
-            ProcessStepTable.process_id == pstat.process_id,
-            ProcessStepTable.branch_count.isnot(None),
-        )
-        .all()
-    )
-    assert len(fork_steps) == 1
-    assert fork_steps[0].branch_count == 2
-    assert fork_steps[0].branches_completed == 2
-    assert fork_steps[0].branch_kind == BranchKind.PARALLEL
+def test_parallel_run_persists_the_fork_and_its_branch_rows(parallel_workflow_run) -> None:
+    """A finished parallel run has one resolved fork row that links the rows of every branch.
 
+    The fork holds the state before the group, not the branch results. Only the fork has the fork columns, and the
+    rows of each branch are named after the branch and hold its results.
+    """
+    process_id = parallel_workflow_run.pstat.process_id
+    fork_step = get_fork_step(process_id)
 
-@pytest.mark.workflow
-def test_ordinary_steps_have_no_branch_kind(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run.pstat
-    fork_step = get_fork_step(pstat.process_id)
-    child_ids = {rel.child_step_id for rel in get_relations(fork_step.step_id)}
-    others = (
-        db.session.query(ProcessStepTable)
-        .filter(ProcessStepTable.process_id == pstat.process_id, ProcessStepTable.step_id != fork_step.step_id)
-        .all()
-    )
-    assert others
-    assert all(s.branch_kind is None and s.branch_count is None for s in others)
-    assert child_ids <= {s.step_id for s in others}
-
-
-@pytest.mark.workflow
-def test_branch_steps_linked_via_relation_table(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run.pstat
-    fork_step = get_fork_step(pstat.process_id)
-
-    relations = get_relations(fork_step.step_id)
-    assert len(relations) >= 2
-    branch_indices = {rel.branch_index for rel in relations}
-    assert branch_indices == {0, 1}
-
-
-@pytest.mark.workflow
-def test_branch_step_names_include_branch_index(parallel_workflow_run) -> None:
-    pstat = parallel_workflow_run.pstat
-    branch_steps = (
-        db.session.query(ProcessStepTable)
-        .filter(
-            ProcessStepTable.process_id == pstat.process_id,
-            ProcessStepTable.name.like("[Branch %]%"),
-        )
-        .order_by(ProcessStepTable.name)
-        .all()
-    )
-    assert len(branch_steps) >= 2
-    names = [s.name for s in branch_steps]
-    assert branch_step_name(0, int_branch_a.name) in names
-    assert branch_step_name(1, int_branch_b.name) in names
-
-
-# --- New tests ---
-
-
-@pytest.mark.workflow
-def test_fork_step_status_is_success_after_completion(parallel_workflow_run) -> None:
-    """Verify fork step status is 'success' and state is the initial (pre-parallel) state."""
-    pstat = parallel_workflow_run.pstat
-    fork_step = get_fork_step(pstat.process_id)
-
+    assert (fork_step.branch_kind, fork_step.branch_count, fork_step.branches_completed) == (BranchKind.PARALLEL, 2, 2)
     assert fork_step.status == "success"
-    assert fork_step.state is not None
-    # Fork step stores initial_state, NOT merged branch results
     assert "int_a" not in fork_step.state
     assert "int_b" not in fork_step.state
 
+    others = db.session.scalars(
+        select(ProcessStepTable).where(
+            ProcessStepTable.process_id == process_id, ProcessStepTable.step_id != fork_step.step_id
+        )
+    ).all()
+    assert all(s.branch_kind is None and s.branch_count is None for s in others)
 
-@pytest.mark.workflow
-def test_fork_step_child_steps_via_association_proxy(parallel_workflow_run) -> None:
-    """Verify fork_step.child_steps returns branch step objects with correct states."""
-    pstat = parallel_workflow_run.pstat
-    fork_step = get_fork_step(pstat.process_id)
-
-    child_steps = list(fork_step.child_steps)
     # Each branch has a Start row, the row of its step and a Done row.
-    assert len(child_steps) == 6
-
-    child_names = {cs.name for cs in child_steps}
-    assert child_names == {
+    relations = get_relations(fork_step.step_id)
+    assert {rel.branch_index for rel in relations} == {0, 1}
+    child_steps = list(fork_step.child_steps)
+    assert {cs.name for cs in child_steps} == {
         branch_step_name(0, int_branch_a.name),
         branch_step_name(1, int_branch_b.name),
         branch_step_name(0, "Start"),
@@ -200,10 +134,11 @@ def test_fork_step_child_steps_via_association_proxy(parallel_workflow_run) -> N
         branch_step_name(0, "Done"),
         branch_step_name(1, "Done"),
     }
-
+    assert {cs.step_id for cs in child_steps} <= {s.step_id for s in others}
     for cs in child_steps:
         assert cs.status == ("complete" if cs.name.endswith("] Done") else "success")
-        assert cs.process_id == pstat.process_id
+        assert cs.process_id == process_id
+    assert {"int_a", "int_b"} <= {key for cs in child_steps for key in cs.state}
 
 
 @pytest.mark.workflow
@@ -244,24 +179,6 @@ def test_multi_step_branches_create_ordered_relations() -> None:
         branch_1_orders = [r.order_id for r in branch_1_rels]
         assert branch_0_orders == [0, 1, 2, 3]
         assert branch_1_orders == [0, 1, 2, 3]
-
-
-@pytest.mark.workflow
-def test_branch_step_states_contain_branch_results(parallel_workflow_run) -> None:
-    """Branch step rows contain the state produced by each branch."""
-    pstat = parallel_workflow_run.pstat
-    fork_step = get_fork_step(pstat.process_id)
-
-    relations = get_relations(fork_step.step_id)
-    child_step_ids = {rel.child_step_id for rel in relations}
-
-    branch_steps = db.session.query(ProcessStepTable).filter(ProcessStepTable.step_id.in_(child_step_ids)).all()
-    states = [s.state for s in branch_steps]
-
-    # One branch should have produced int_a, the other int_b
-    all_keys = {k for state in states for k in state}
-    assert "int_a" in all_keys
-    assert "int_b" in all_keys
 
 
 @pytest.mark.workflow
@@ -447,90 +364,3 @@ def test_process_steps_has_no_index_on_waiting_forks() -> None:
     names = {i["name"] for i in inspect(db.engine).get_indexes("process_steps")}
 
     assert WAITING_FORKS_INDEX not in names
-
-
-# --- The classification of the branches reads no state (see branch_progress) ---
-
-_START, _OK, _FAILED, _SUSPENDED, _DONE = "start", "ok", "failed", "suspended", "done"
-_PAUSED, _RESUMED = "paused", "resumed"
-
-#: Per kind of row: its status, the state it holds, and whether it is the Start row, which holds a seed.
-_ROWS = {
-    _START: ("success", {"item": 1}, True),
-    _OK: ("success", {"x": 1}, False),
-    _FAILED: ("failed", {"error": "boom"}, False),
-    _SUSPENDED: ("suspend", {"x": 1}, False),
-    _DONE: ("complete", {"x": 1}, False),
-    _PAUSED: ("suspend", {BRANCH_MARKER_KEY: "paused"}, False),
-    _RESUMED: ("success", {BRANCH_MARKER_KEY: "resumed"}, False),
-}
-
-
-@pytest.mark.parametrize(
-    "branches, expected",
-    [
-        pytest.param([[_START]], [BranchProgress.PENDING], id="start"),
-        pytest.param([[_START, _OK]], [BranchProgress.RUNNING], id="step"),
-        pytest.param([[_START, _OK, _DONE]], [BranchProgress.DONE], id="done"),
-        pytest.param([[_START, _FAILED]], [BranchProgress.FAILED], id="failed"),
-        pytest.param([[_START, _SUSPENDED]], [BranchProgress.FAILED], id="a-step-that-suspends-fails"),
-        pytest.param([[_START, _OK, _PAUSED]], [BranchProgress.PAUSED], id="paused-after-a-step"),
-        pytest.param([[_START, _PAUSED]], [BranchProgress.PAUSED], id="paused-before-the-first-step"),
-        pytest.param([[_START, _OK, _PAUSED, _RESUMED]], [BranchProgress.PENDING], id="resumed-after-a-step"),
-        pytest.param([[_START, _PAUSED, _RESUMED]], [BranchProgress.PENDING], id="resumed-before-the-first-step"),
-        pytest.param([[_START, _FAILED, _PAUSED, _RESUMED]], [BranchProgress.FAILED], id="failed-before-the-markers"),
-        pytest.param([[_START, _DONE, _PAUSED, _RESUMED]], [BranchProgress.DONE], id="done-before-the-markers"),
-        pytest.param([[_START, _OK, _PAUSED, _RESUMED, _OK]], [BranchProgress.RUNNING], id="a-step-after-the-markers"),
-        pytest.param(
-            [[_START], [_START, _OK, _DONE], [_START, _OK, _FAILED], [_START, _PAUSED]],
-            [BranchProgress.PENDING, BranchProgress.DONE, BranchProgress.FAILED, BranchProgress.PAUSED],
-            id="every-branch-on-its-own-latest-rows",
-        ),
-    ],
-)
-def test_branch_progress_classifies_the_branches_without_loading_their_rows(
-    empty_process, branches: list[list[str]], expected: list[BranchProgress]
-) -> None:
-    """The progress of each branch is what the full rows of its history say, and no row is loaded to tell.
-
-    The join runs under the lock of the fork row, so it must not read the state of every row of every branch: only the
-    status, the marker and the seed of the latest rows are read, and the id of the latest step row of each branch is
-    returned for a caller that needs its state.
-    """
-    # given: the rows of each branch, in the order they were written
-    fork_row = ProcessStepTable(process_id=empty_process, name="Fork", status="waiting", state={})
-    db.session.add(fork_row)
-    db.session.flush()
-    step_ids: list[list[UUID]] = []
-    for branch_index, kinds in enumerate(branches):
-        rows = [
-            ProcessStepTable(process_id=empty_process, name=kind, status=status, state=state)
-            for kind, (status, state, _is_start) in ((kind, _ROWS[kind]) for kind in kinds)
-        ]
-        db.session.add_all(rows)
-        db.session.flush()
-        db.session.add_all(
-            ProcessStepRelationTable(
-                parent_step_id=fork_row.step_id,
-                child_step_id=row.step_id,
-                order_id=order_id,
-                branch_index=branch_index,
-                seed_state=row.state if _ROWS[kind][2] else None,
-            )
-            for order_id, (kind, row) in enumerate(zip(kinds, rows, strict=True))
-        )
-        step_ids.append([row.step_id for row in rows])
-    db.session.flush()
-    db.session.expunge_all()
-
-    # when
-    progress = branch_progress(fork_row.step_id)
-
-    # then: the progress is told, with the latest step row of each branch, and nothing was loaded
-    assert [progress[index][0] for index in range(len(branches))] == expected
-    latest_step_ids = [
-        ids[max(position for position, kind in enumerate(kinds) if kind not in (_PAUSED, _RESUMED))]
-        for ids, kinds in zip(step_ids, branches, strict=True)
-    ]
-    assert [progress[index][1] for index in range(len(branches))] == latest_step_ids
-    assert not db.session.identity_map

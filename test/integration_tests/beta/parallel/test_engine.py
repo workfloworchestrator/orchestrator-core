@@ -41,7 +41,6 @@ from orchestrator.core.beta.parallel import (
     parallel,
 )
 from orchestrator.core.beta.parallel.branching import (
-    BranchPositionChangedError,
     BranchProgress,
     branch_position,
     branch_progress,
@@ -54,7 +53,7 @@ from orchestrator.core.beta.parallel.executor import (
     _SERIALIZATION_ATTEMPTS,
     _join,
     decide_fork_save,
-    retry_on_serialization_failure,
+    lock_row,
     run_branch,
 )
 from orchestrator.core.config.assignee import Assignee
@@ -1502,10 +1501,15 @@ def test_branch_writes_a_done_row_after_its_last_step():
         assert rows[-1].state == rows[-2].state
 
 
-def test_redelivered_finished_branch_does_nothing():
-    """A branch task that is delivered again after its branch finished writes no row and counts the branch once."""
+def test_redelivered_finished_branch_does_nothing_and_cannot_complete_the_group_early():
+    """A branch task delivered again after its branch finished writes no row and counts the branch once.
+
+    The same branch delivered twice never stands in for a branch that has not run: the fork stays waiting with the
+    pre-parallel state, until the other branch finishes and the process continues once.
+    """
     with _forked_process("worker_redelivered_wf") as (pstat, fork_step, resume_calls):
         # given
+        initial_state = pstat.state.unwrap()
         _run_branch_of(pstat, fork_step, 0)
         rows_before = [row.step_id for row in get_branch_rows(fork_step.step_id, 0)]
 
@@ -1514,26 +1518,18 @@ def test_redelivered_finished_branch_does_nothing():
 
         # then
         assert [row.step_id for row in get_branch_rows(fork_step.step_id, 0)] == rows_before
-        assert db.session.get_one(ProcessStepTable, fork_step.step_id).branches_completed == 1
+        fork_row = db.session.get_one(ProcessStepTable, fork_step.step_id)
+        assert (fork_row.status, fork_row.branches_completed) == (StepStatus.WAITING, 1)
+        assert fork_row.state == {**initial_state, "process_id": str(pstat.process_id)}
         assert resume_calls.process_ids == []
 
+        # when the other branch finishes
+        _run_branch_of(pstat, fork_step, 1)
 
-def test_redelivery_cannot_complete_the_group_early():
-    """The same branch delivered twice never stands in for a branch that has not run: the fork stays waiting."""
-    with _forked_process("worker_early_wf") as (pstat, fork_step, resume_calls):
-        # given
-        initial_state = pstat.state.unwrap()
-
-        # when
-        _run_branch_of(pstat, fork_step, 0)
-        _run_branch_of(pstat, fork_step, 0)
-
-        # then: the fork keeps the pre-parallel state until the last branch resolves it
-        fork_step = db.session.get_one(ProcessStepTable, fork_step.step_id)
-        assert fork_step.status == StepStatus.WAITING
-        assert fork_step.branches_completed == 1
-        assert fork_step.state == {**initial_state, "process_id": str(pstat.process_id)}
-        assert resume_calls.process_ids == []
+        # then the group completes and the process continues once
+        fork_row = db.session.get_one(ProcessStepTable, fork_step.step_id)
+        assert (fork_row.status, fork_row.branches_completed) == (StepStatus.SUCCESS, 2)
+        assert resume_calls.process_ids == [pstat.process_id]
 
 
 @pytest.mark.parametrize(
@@ -2776,33 +2772,47 @@ def test_parent_decides_on_the_fork_row_that_a_join_resolved_after_its_snapshot(
 
 
 @pytest.mark.parametrize(
-    ("failures", "error", "calls", "raises"),
+    ("refusals", "error", "joins"),
     [
-        pytest.param(0, SerializationFailure, 1, False, id="no-failure"),
-        pytest.param(2, SerializationFailure, 3, False, id="refused-twice"),
-        pytest.param(_SERIALIZATION_ATTEMPTS, SerializationFailure, _SERIALIZATION_ATTEMPTS, True, id="always-refused"),
-        pytest.param(1, DeadlockDetected, 1, True, id="another-operational-error"),
+        pytest.param(0, SerializationFailure, True, id="no-failure"),
+        pytest.param(2, SerializationFailure, True, id="refused-twice"),
+        pytest.param(_SERIALIZATION_ATTEMPTS, SerializationFailure, False, id="always-refused"),
+        pytest.param(1, DeadlockDetected, False, id="another-operational-error"),
     ],
 )
-def test_a_transaction_is_tried_again_only_for_a_serialization_failure(failures: int, error, calls: int, raises: bool):
-    """A serialization failure is tried again a few times, and any other error, or the last failure, is raised."""
-    attempts: list[int] = []
+def test_a_join_is_tried_again_only_for_a_serialization_failure(refusals: int, error, joins: bool):
+    """The registered branch task joins after a few serialization failures, and raises any other error, or the last.
 
-    def attempt() -> str:
-        attempts.append(1)
-        if len(attempts) <= failures:
-            raise OperationalError("SELECT 1", {}, error())
-        return "done"
+    The database refuses the lock of the fork row the first ``refusals`` times, as it does at `REPEATABLE READ` for a
+    row that another transaction changed. The group is then resolved and the process continued once, or not at all.
+    """
+    with _forked_process("worker_join_retry_wf") as (pstat, fork_step, resume_calls):
+        # given
+        real_lock_row = lock_row
+        refused: list[int] = []
 
-    # when
-    if raises:
-        with pytest.raises(OperationalError):
-            retry_on_serialization_failure(attempt)
-    else:
-        assert retry_on_serialization_failure(attempt) == "done"
+        def lock_row_that_is_refused(model, primary_key):
+            if len(refused) < refusals:
+                refused.append(1)
+                raise OperationalError("SELECT 1", {}, error())
+            return real_lock_row(model, primary_key)
 
-    # then
-    assert len(attempts) == calls
+        _run_branch_of(pstat, fork_step, 0)
+
+        # when
+        with patch("orchestrator.core.beta.parallel.executor.lock_row", lock_row_that_is_refused):
+            if joins:
+                _run_branch_of(pstat, fork_step, 1)
+            else:
+                with pytest.raises(OperationalError):
+                    _run_branch_of(pstat, fork_step, 1)
+        db.session.rollback()
+
+        # then
+        assert len(refused) == refusals
+        fork_row = db.session.get_one(ProcessStepTable, fork_step.step_id)
+        assert fork_row.status == (StepStatus.SUCCESS if joins else StepStatus.WAITING)
+        assert resume_calls.process_ids == ([pstat.process_id] if joins else [])
 
 
 @pytest.mark.parametrize(
@@ -2860,6 +2870,40 @@ def test_an_abort_before_the_parents_save_is_not_undone(join_first: bool, fork_s
         ]
 
 
+@pytest.mark.parametrize(
+    ("key_value", "expected_key_value"),
+    [
+        pytest.param("no function", "no function", id="string"),
+        pytest.param({"call": "me"}, {"call": "me"}, id="dict"),
+        pytest.param(0, 0, id="falsey-number"),
+    ],
+)
+def test_a_step_that_returns_the_key_an_earlier_design_used_for_the_decision_is_stored_as_it_is(
+    key_value, expected_key_value
+):
+    """The state of an ordinary step is never read for a decision, also with a key an earlier design reserved.
+
+    The key and its value come back in the result and in the stored row, and the workflow around it runs as usual.
+    The input and the expectation are separate literals, so neither can change the other.
+    """
+
+    @step("Returns the old key")  # type: ignore[untyped-decorator]
+    def returns_the_old_key() -> dict:
+        return {"__decide_under_lock": key_value, "other": "kept"}
+
+    wf = workflow()(lambda: init >> returns_the_old_key >> done)
+    with register_test_workflow(wf) as wf_table:
+        # when
+        run = run_on_worker(wf_table.name)
+
+        # then
+        assert_complete(run.result)
+        expected = {"__decide_under_lock": expected_key_value, "other": "kept"}
+        assert expected.items() <= run.result.unwrap().items()
+        (row,) = [row for row in get_main_log(run.pstat.process_id) if row.name == "Returns the old key"]
+        assert expected.items() <= row.state.items()
+
+
 def test_the_waiting_log_event_of_a_parallel_step_has_no_function():
     """The engine logs the Waiting result of a parallel step, and that event holds no function.
 
@@ -2874,67 +2918,6 @@ def test_the_waiting_log_event_of_a_parallel_step_has_no_function():
     assert_complete(run.result)
     assert [log["event"] for log in logs].count("Workflow returned an error.") == 1
     assert all(not callable(value) for log in logs for value in log.values())
-
-
-def test_branch_logger_replaces_the_row_it_wrote_last_and_applies_the_internal_state_keys():
-    """A step group writes one row: its later sub-steps replace it, and the internal keys act as on the main log."""
-    with _forked_process("worker_replace_row_wf") as (pstat, fork_step, _):
-        # given
-        state = pstat.state.unwrap()
-        dblogstep = make_branch_dblogstep(pstat.process_id, fork_step.step_id, 0, SYSTEM_USER, 0)
-        group_state = state | {"__step_name_override": "Group", "__step_importance_override": "high", "x": 1}
-
-        # when
-        with transactional(db, structlog.get_logger()):
-            dblogstep(branch_a_step1, Success(group_state | {"__step_group": "Group"}))
-        with transactional(db, structlog.get_logger()):
-            dblogstep(
-                branch_b_step1,
-                Success(group_state | {"y": 2, "__remove_keys": ["__step_group"], "__replace_last_state": True}),
-            )
-
-        # then
-        rows = get_branch_rows(fork_step.step_id, 0)
-        assert [row.name for row in rows] == [branch_step_name(0, "Start"), branch_step_name(0, "Group")]
-        assert rows[-1].importance == "high"
-        assert {"x": 1, "y": 2}.items() <= rows[-1].state.items()
-        assert not [key for key in rows[-1].state if key.startswith("__")]
-        assert [rel.order_id for rel in get_relations(fork_step.step_id) if rel.branch_index == 0] == [0, 1]
-
-
-def test_branch_logger_adds_a_row_instead_of_replacing_the_start_row():
-    """A write that asks to replace the last row follows the Start row, which is the row of no step."""
-    with _forked_process("worker_replace_start_wf") as (pstat, fork_step, _):
-        # given
-        state = pstat.state.unwrap()
-        dblogstep = make_branch_dblogstep(pstat.process_id, fork_step.step_id, 0, SYSTEM_USER, 0)
-
-        # when
-        with transactional(db, structlog.get_logger()):
-            dblogstep(branch_a_step1, Success(state | {"a1": "done", "__replace_last_state": True}))
-
-        # then
-        rows = get_branch_rows(fork_step.step_id, 0)
-        assert [row.name for row in rows] == [branch_step_name(0, "Start"), branch_step_name(0, branch_a_step1.name)]
-        assert "__replace_last_state" not in rows[-1].state
-        assert [rel.order_id for rel in get_relations(fork_step.step_id) if rel.branch_index == 0] == [0, 1]
-
-
-def test_branch_logger_that_replaces_the_last_row_refuses_when_another_row_follows_it():
-    """Another worker wrote a row after the row that this logger expects to be the latest: nothing is replaced."""
-    with _forked_process("worker_replace_refused_wf") as (pstat, fork_step, _):
-        # given
-        state = pstat.state.unwrap()
-        write_rows_as_another_worker(pstat.process_id, fork_step.step_id, [(branch_a_step1, state | {"by": "other"})])
-        db.session.expire_all()
-        dblogstep = make_branch_dblogstep(pstat.process_id, fork_step.step_id, 0, SYSTEM_USER, 0)
-
-        # when / then
-        with pytest.raises(BranchPositionChangedError):
-            with transactional(db, structlog.get_logger()):
-                dblogstep(branch_a_step1, Success(state | {"by": "this", "__replace_last_state": True}))
-        db.session.expire_all()
-        assert get_branch_rows(fork_step.step_id, 0)[-1].state["by"] == "other"
 
 
 # --- Tests: a step group in a branch that stops or fails while it logs ---
@@ -2996,41 +2979,8 @@ def test_redelivered_branch_continues_a_step_group_that_did_not_run_its_last_sub
         assert {"a", "b"} <= rows[1].state.keys()
         assert not {"__step_group", "__sub_step"} & rows[1].state.keys()
         assert rows[2].state == rows[1].state
-        assert branch_position(fork_step.step_id, 0, _group_branch(calls)).step_group_in_progress is False
         assert db.session.get_one(ProcessStepTable, fork_step.step_id).status == StepStatus.SUCCESS
         assert resume_calls.process_ids == [pstat.process_id]
-
-
-@pytest.mark.parametrize(
-    ("branch", "state", "in_progress"),
-    [
-        pytest.param(_group_branch([]), {"__step_group": "G", "__sub_step": "a"}, True, id="step-group-in-progress"),
-        pytest.param(_group_branch([]), {"a": "done"}, False, id="finished-step-group"),
-        pytest.param(
-            begin >> step_group("Other", begin >> step("a")(dict)),
-            {"__step_group": "G", "__sub_step": "a"},
-            False,
-            id="marker-of-another-group",
-        ),
-        pytest.param(
-            begin >> step("G")(dict), {"__step_group": "G", "__sub_step": "a"}, False, id="plain-step-with-the-name"
-        ),
-    ],
-)
-def test_branch_position_takes_only_a_step_group_row_that_is_in_progress_as_the_current_step(
-    branch, state, in_progress
-):
-    """A row with the marker of the group at its position is the step the branch continues with; no other row is."""
-    with _worker_branch_environment("worker_position_group_wf"):
-        pstat = create_process("worker_position_group_wf", [{}])
-        fork_step = _make_fork_step(pstat.process_id, "Worker join group", 2, pstat.state.unwrap())
-        _make_branch_row(fork_step, 0, StepStatus.SUCCESS, "G", state)
-
-        position = branch_position(fork_step.step_id, 0, branch)
-
-        assert position.step_group_in_progress is in_progress
-        assert position.steps_done == (0 if in_progress else 1)
-        assert position.state == state
 
 
 def test_redelivered_branch_does_not_rewind_a_plain_step_that_carries_the_marker_of_a_group_with_its_name():

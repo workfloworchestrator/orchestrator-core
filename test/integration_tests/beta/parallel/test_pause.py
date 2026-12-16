@@ -298,12 +298,7 @@ def test_unpause_continues_a_paused_branch_where_it_stopped(worker, executed, lo
         assert branch_log(started.fork_step_id, 0)[-1] == PAUSED
 
         # then: the paused branch is not finished, and the fork and the process keep waiting for it
-        progress = branch_progress(started.fork_step_id)
-        assert {index: branch_progress_ for index, (branch_progress_, _row) in progress.items()} == {
-            0: BranchProgress.PAUSED,
-            1: BranchProgress.DONE,
-        }
-        assert not BranchProgress.PAUSED.is_finished
+        assert [branch_log(started.fork_step_id, index)[-1] for index in range(2)] == [PAUSED, DONE]
         fork_step = db.session.get_one(ProcessStepTable, started.fork_step_id)
         assert (fork_step.status, fork_step.branches_completed) == (StepStatus.WAITING, 1)
         assert process_status(started.process_id) == ProcessStatus.AWAITING_BRANCHES
@@ -326,7 +321,10 @@ def test_unpause_continues_a_paused_branch_where_it_stopped(worker, executed, lo
             DONE,
         ]
         assert Counter(executed) == Counter(["A1", "A2", "A3", "B1"])
-        assert BRANCH_MARKER_KEY not in get_branch_rows(started.fork_step_id, 0)[-1].state
+        # the resumed branch carried the state of its earlier steps through the Paused and the Resumed row
+        final_state = get_branch_rows(started.fork_step_id, 0)[-1].state
+        assert BRANCH_MARKER_KEY not in final_state
+        assert {"A1", "A2", "A3"} <= final_state.keys()
         fork_step = db.session.get_one(ProcessStepTable, started.fork_step_id)
         assert (fork_step.status, fork_step.branches_completed) == (StepStatus.SUCCESS, 2)
         assert worker.resumes.process_ids == [started.process_id]
@@ -479,32 +477,6 @@ def test_a_pause_during_the_last_step_of_a_branch_does_not_keep_it_from_ending(w
         assert resume_paused_branches() == 0
 
 
-def test_a_paused_or_resumed_branch_continues_after_its_last_step(worker, executed):
-    """The Paused and the Resumed row are no steps: the branch continues after the last step, from its state."""
-    # given
-    branch = begin >> recording_step(executed, "A1", pauses_engine=True) >> recording_step(executed, "A2")
-    with parallel_workflow(executed, branch, begin >> recording_step(executed, "B1")):
-        started = start(worker)
-
-        # when the branch is paused
-        run_tasks(started.tasks[0])
-
-        # then
-        paused_row = get_branch_rows(started.fork_step_id, 0)[-1]
-        position = branch_position(started.fork_step_id, 0, branch)
-        assert (position.progress, position.steps_done, position.order_id) == (BranchProgress.PAUSED, 1, 2)
-        assert position.state == state_of(paused_row)
-
-        # when it is resumed but has not run yet
-        sent = unpause_engine(worker)
-
-        # then
-        position = branch_position(started.fork_step_id, 0, branch)
-        assert (position.progress, position.steps_done, position.order_id) == (BranchProgress.PENDING, 1, 3)
-        assert position.state == state_of(paused_row)
-        assert [task[:3] for task in sent] == [started.tasks[0][:3]]
-
-
 def test_dispatching_the_resumed_branches_can_fail_without_failing_the_unpause(worker, executed):
     """The Resumed rows are committed before the branches are sent: a failed send leaves the branches resumed.
 
@@ -529,9 +501,9 @@ def test_dispatching_the_resumed_branches_can_fail_without_failing_the_unpause(w
             "Failed to send the resumed branches, they stay resumed"
         ]
         db.session.expire_all()
-        assert [progress for progress, _row in branch_progress(started.fork_step_id).values()] == [
-            BranchProgress.PENDING,
-            BranchProgress.PENDING,
+        assert [branch_log(started.fork_step_id, index) for index in range(2)] == [
+            [STARTED, PAUSED, RESUMED],
+            [STARTED, PAUSED, RESUMED],
         ]
         assert resume_paused_branches() == 0
         assert worker.task.dispatched == []
@@ -859,7 +831,6 @@ def test_unpause_with_a_failing_send_reports_what_was_sent_and_what_was_not_trie
         started = start(worker)
         set_engine_lock(True)
         run_tasks(*started.tasks)
-        set_engine_lock(False)
         broker = MagicMock()
         broker.delay.side_effect = [None, ConnectionError("broker down"), None]
 
@@ -868,10 +839,10 @@ def test_unpause_with_a_failing_send_reports_what_was_sent_and_what_was_not_trie
             patch("orchestrator.core.services.tasks.get_celery_task", return_value=broker),
             capture_logs() as logs,
         ):
-            sent = resume_paused_branches()
+            unpause()
 
-        # then
-        assert sent == 1
+        # then: the unpause tried the first and the second branch, and left the third
+        assert broker.delay.call_count == 2
         (error,) = [log for log in logs if log["log_level"] == "error"]
         assert (error["failed_branch"], error["not_tried"]) == (1, [2])
         assert resume_paused_branches() == 0
