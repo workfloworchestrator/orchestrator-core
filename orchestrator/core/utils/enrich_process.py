@@ -62,6 +62,12 @@ def enrich_step_details(
     """Serialize a process step, with callback secrets redacted from its state and state delta.
 
     The delta is computed from the redacted states, so the token can never surface through it.
+
+    Args:
+        step: The process step, with its branch steps loaded when they are included.
+        previous_step: The last finished step before it; the delta is the full state when it is not given.
+        callback_tokens: The callback tokens of the whole process, which are also redacted from the branch steps.
+        include_child_steps: Whether to include the branch steps of a fork step.
     """
     state = redact_callback_secrets(step.state, callback_tokens)
     state_delta = (
@@ -87,7 +93,9 @@ def enrich_step_details(
         "branches_completed": step.branches_completed,
     }
     if include_child_steps and step.branch_kind is not None:
-        result["child_steps"] = [enrich_step_details(child, None) for child in step.child_steps]
+        result["child_steps"] = [
+            enrich_step_details(child, None, callback_tokens, include_child_steps) for child in step.child_steps
+        ]
     return result
 
 

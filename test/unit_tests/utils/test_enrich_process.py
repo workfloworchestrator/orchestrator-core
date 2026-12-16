@@ -11,23 +11,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from orchestrator.core.utils.callback_secrets import REDACTED
 from orchestrator.core.utils.enrich_process import enrich_step_details
 from orchestrator.core.workflow import BranchKind
 
 
-def _step(branch_kind: str | None, branch_count: int | None = None, children: list | None = None) -> SimpleNamespace:
+def _step(
+    branch_kind: str | None,
+    branch_count: int | None = None,
+    children: list | None = None,
+    state: dict | None = None,
+) -> SimpleNamespace:
     return SimpleNamespace(
         name="step",
         completed_at=SimpleNamespace(timestamp=lambda: 1.0),
         started_at=SimpleNamespace(timestamp=lambda: 0.0),
         importance="default",
         status="success",
-        state={},
+        state=state or {},
         created_by=None,
         step_id=uuid4(),
         branch_count=branch_count,
@@ -60,3 +67,16 @@ def test_enrich_step_details_ignores_branch_count_without_branch_kind():
 
     assert result["branch_kind"] is None
     assert "child_steps" not in result
+
+
+def test_enrich_step_details_redacts_callback_tokens_in_child_steps():
+    token = "s3cr3t-T0ken_value-1234567890abcdefghijklmnop"  # noqa: S105
+    branch = _step(None, state={"vendor_url": f"https://vendor.example/hook?token={token}", "keep": "other"})
+    fork = _step(BranchKind.PARALLEL, branch_count=1, children=[branch])
+
+    result = enrich_step_details(fork, None, callback_tokens=frozenset({token}))
+
+    child_steps = result["child_steps"]
+    assert child_steps[0]["state"] == {"vendor_url": f"https://vendor.example/hook?token={REDACTED}", "keep": "other"}
+    assert child_steps[0]["state_delta"] == child_steps[0]["state"]
+    assert token not in json.dumps(child_steps, default=str)
