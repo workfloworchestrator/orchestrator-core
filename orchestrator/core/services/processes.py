@@ -79,6 +79,7 @@ from orchestrator.core.workflow import (
     RunPredicatePass,
     Step,
     StepList,
+    StepStatus,
     Success,
     Workflow,
     abort_wf,
@@ -88,7 +89,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
 from orchestrator.core.workflows.removed_workflow import removed_workflow
-from orchestrator.core.workflows.status_machine import can_transition
+from orchestrator.core.workflows.status_machine import can_transition, next_status, step_event
 from orchestrator.core.workflows.utils import MODIFY_VALIDATED_KEYS, ensure_validated_keys_unchanged
 from pydantic_forms.core import post_form
 from pydantic_forms.exceptions import FormValidationError
@@ -244,11 +245,11 @@ def _default_process_func(p: ProcessTable, process_state: WFProcess) -> ProcessT
         # Check if we need a special failed status:
         match step_state.get("class"):
             case InconsistentDataError.__name__:
-                p.last_status = ProcessStatus.INCONSISTENT_DATA
+                p.last_status = next_status(p.last_status, "step_failed_inconsistent_data")
             case MaxRetryError.__name__ | ApiException.__name__:
-                p.last_status = ProcessStatus.API_UNAVAILABLE
+                p.last_status = next_status(p.last_status, "step_failed_api_unavailable")
             case _:
-                p.last_status = ProcessStatus.FAILED
+                p.last_status = next_status(p.last_status, step_event(StepStatus.FAILED))
 
     return p
 
@@ -266,7 +267,7 @@ def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> P
         raise ValueError(f"Failed to write step to process: process with PID {process_id} not found") from e
 
     p.last_step = step.name
-    p.last_status = process_state.overall_status
+    p.last_status = next_status(p.last_status, step_event(process_state.status))
     p.assignee = step.assignee
 
     step_state: State = process_state.unwrap()
@@ -1149,7 +1150,7 @@ def marshall_processes(engine_settings: EngineSettingsTable, new_global_lock: bo
 
             # Resume all the running processes
             for process in _get_running_processes():
-                set_process_status(process, ProcessStatus.RESUMED)
+                set_process_status(process, next_status(process.last_status, "restart"))
                 resume_process(process, user=SYSTEM_USER)
 
         elif not engine_settings.global_lock and new_global_lock:
