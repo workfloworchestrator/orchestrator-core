@@ -942,6 +942,8 @@ def test_a_step_group_that_fails_after_the_resume_fails_the_branch(worker, execu
         fork_step = db.session.get_one(ProcessStepTable, started.fork_step_id)
         assert (fork_step.status, fork_step.branches_completed) == (StepStatus.FAILED, 2)
         assert worker.resumes.process_ids == []
+        # and: the branch has ended, so it is not sent again although the Resumed row is its latest row
+        assert worker.task.dispatched == []
 
 
 def test_a_branch_redelivered_after_a_sub_step_that_ran_after_the_resume_continues_from_that_sub_step(

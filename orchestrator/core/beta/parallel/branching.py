@@ -192,11 +192,6 @@ def _latest_branch_relation(
     return db.session.execute(stmt).scalar_one()
 
 
-def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
-    """Return whether the latest row of a branch is a Resumed row: an unpause sent the branch, and no step ran since."""
-    return _marker_of(_latest_branch_relation(fork_step_id, branch_index)) == _RESUMED_MARKER
-
-
 def _latest_step_relation(latest_relation: ProcessStepRelationTable) -> ProcessStepRelationTable:
     """Return the relation of the row that a step of the branch wrote last, given the latest relation of the branch.
 
@@ -520,6 +515,16 @@ def _progress_of(history: Sequence[ProcessStepRelationTable]) -> BranchProgress:
     """Return how far a branch has got, from its relation rows latest first, see :func:`_progress`."""
     latest_step = _step_relations(history)[0]
     return _progress(_is_start_row(latest_step), latest_step.child_step.status, _marker_of(history[0]))
+
+
+def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
+    """Return whether a branch waits for the task that an unpause sent: its latest row is a Resumed row and it may run.
+
+    A step group that goes on after a Resumed row updates its own row, so the Resumed row stays the latest row of a
+    branch that failed in that group. That branch has ended and waits for no task.
+    """
+    relations = _select_branch_relations(fork_step_id, branch_index)
+    return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
 
 
 class _ProgressRow(NamedTuple):
