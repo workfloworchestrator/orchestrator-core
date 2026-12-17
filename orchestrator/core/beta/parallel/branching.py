@@ -192,6 +192,11 @@ def _latest_branch_relation(
     return db.session.execute(stmt).scalar_one()
 
 
+def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
+    """Return whether the latest row of a branch is a Resumed row: an unpause sent the branch, and no step ran since."""
+    return _marker_of(_latest_branch_relation(fork_step_id, branch_index)) == _RESUMED_MARKER
+
+
 def _latest_step_relation(latest_relation: ProcessStepRelationTable) -> ProcessStepRelationTable:
     """Return the relation of the row that a step of the branch wrote last, given the latest relation of the branch.
 

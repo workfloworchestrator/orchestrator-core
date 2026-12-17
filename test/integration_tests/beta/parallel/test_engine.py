@@ -56,7 +56,7 @@ from orchestrator.core.beta.parallel.executor import (
     lock_row,
     run_branch,
 )
-from orchestrator.core.beta.parallel.lock import branch_lock, branch_lock_key
+from orchestrator.core.beta.parallel.lock import branch_lock
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.database import WrappedSession, transactional
@@ -109,6 +109,7 @@ from test.integration_tests.beta.parallel._worker_helpers import (
     _run_branch_inline,
     abort_in_scope,
     create_process_with_state,
+    end_the_connection_of_the_branch_lock,
     failing_commit,
     get_branch_rows,
     get_fork_step,
@@ -1884,23 +1885,16 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
 # delivered while another worker runs the branch runs no step. The lock is released with its connection.
 
 _LOCKED_STEPS = ("Locked first", "Locked second")
-
-# The session that holds the advisory lock of a branch, by the 64-bit key that the two halves of the lock id make up.
-_TERMINATE_LOCK_HOLDER = text(
-    """
-    SELECT count(pg_terminate_backend(pid))
-    FROM pg_locks
-    WHERE locktype = 'advisory'
-      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-      AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(:key, 0)
-    """
-)
+_LOCKED_STEP_GROUP = "Locked steps"
 
 
-def _locked_branch_workflow(calls: list[str], during_the_first_step: Callable[[], None] = lambda: None):
+def _locked_branch_workflow(
+    calls: list[str], during_the_first_step: Callable[[], None] = lambda: None, in_a_step_group: bool = False
+):
     """Return a workflow whose branch 0 has two steps that record their calls, and the first of those steps.
 
     ``during_the_first_step`` is called while the first step runs, so while the worker holds the lock of the branch.
+    With ``in_a_step_group`` the two steps are the sub-steps of one step group.
     """
 
     @step(_LOCKED_STEPS[0])
@@ -1914,11 +1908,9 @@ def _locked_branch_workflow(calls: list[str], during_the_first_step: Callable[[]
         calls.append("second")
         return {"second": first}
 
-    wf = workflow()(
-        lambda: (
-            init >> parallel("Locked group", begin >> locked_first >> locked_second, begin >> branch_b_step1) >> done
-        )
-    )
+    steps = begin >> locked_first >> locked_second
+    branch = begin >> step_group(_LOCKED_STEP_GROUP, steps) if in_a_step_group else steps
+    wf = workflow()(lambda: init >> parallel("Locked group", branch, begin >> branch_b_step1) >> done)
     return wf, locked_first
 
 
@@ -1993,43 +1985,67 @@ def test_branch_task_delivered_again_while_a_step_of_the_branch_runs_does_nothin
             assert lock is not None
 
 
-def test_branch_whose_worker_lost_its_lock_stops_before_the_next_step_and_a_redelivery_continues_it():
-    """A worker whose lock connection ended runs nothing more: another worker can have taken the branch."""
+@pytest.mark.parametrize(
+    ("in_a_step_group", "rows_when_the_lock_was_lost", "rows_when_the_branch_ended"),
+    [
+        pytest.param(
+            False,
+            _locked_branch_names(_LOCKED_STEPS[0]),
+            _locked_branch_names(*_LOCKED_STEPS, "Done"),
+            id="before the next step",
+        ),
+        pytest.param(
+            True,
+            _locked_branch_names(_LOCKED_STEP_GROUP),
+            _locked_branch_names(_LOCKED_STEP_GROUP, "Done"),
+            id="before the next sub-step of a step group",
+        ),
+    ],
+)
+def test_branch_whose_worker_lost_its_lock_stops_and_is_sent_again(
+    in_a_step_group: bool, rows_when_the_lock_was_lost: list[str], rows_when_the_branch_ended: list[str]
+):
+    """A worker whose lock connection ended runs nothing more, and sends the branch for it to go on under a new lock."""
     calls: list[str] = []
-    terminated: list[int] = []
+    ended: list[int] = []
     ids: dict = {}
+    task = _RecordingTask()
 
-    def end_the_connection_of_the_lock() -> None:
-        with db.database_scope():
-            key = branch_lock_key(ids["fork_step_id"], 0)
-            terminated.append(db.session.scalar(_TERMINATE_LOCK_HOLDER, {"key": key}))
-            db.session.commit()
-
-    wf, _ = _locked_branch_workflow(calls, during_the_first_step=end_the_connection_of_the_lock)
-    with _worker_branch_environment("worker_lost_lock_wf", wf=wf):
+    wf, _ = _locked_branch_workflow(
+        calls,
+        during_the_first_step=lambda: ended.append(end_the_connection_of_the_branch_lock(ids["fork_step_id"], 0)),
+        in_a_step_group=in_a_step_group,
+    )
+    with (
+        _worker_branch_environment("worker_lost_lock_wf", wf=wf),
+        patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
+    ):
         # given
         pstat = create_process("worker_lost_lock_wf", [{}])
         fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
-        ids.update(process_id=pstat.process_id, fork_step_id=fork_step.step_id)
+        ids.update(fork_step_id=fork_step.step_id)
 
         # when: the database ends the connection that holds the lock while the first step runs
         _run_branch_of(pstat, fork_step, 0)
 
         # then: the step that was running has its row, and the branch stopped there without a join
-        assert terminated == [1]
+        assert ended == [1]
         assert calls == ["first"]
-        assert _branch_names(fork_step.step_id) == _locked_branch_names(_LOCKED_STEPS[0])
+        assert _branch_names(fork_step.step_id) == rows_when_the_lock_was_lost
         _assert_fork(fork_step, StepStatus.WAITING, 0)
+        # and: the worker sent the branch again
+        assert task.dispatched == [(pstat.process_id, fork_step.step_id, 0, SYSTEM_USER)]
 
-        # when: the task is delivered again
+        # when: that task runs
         calls.clear()
-        terminated.clear()
-        _run_branch_of(pstat, fork_step, 0)
+        _run_branch_inline(*task.dispatched.pop())
+        db.session.expire_all()
 
-        # then: the branch continues after the step that ran
+        # then: the branch continues after the step that ran, and is not sent again
         assert calls == ["second"]
-        assert _branch_names(fork_step.step_id) == _locked_branch_names(*_LOCKED_STEPS, "Done")
+        assert _branch_names(fork_step.step_id) == rows_when_the_branch_ended
         _assert_fork(fork_step, StepStatus.WAITING, 1)
+        assert task.dispatched == []
 
 
 def test_branch_reads_its_position_after_it_took_the_lock(isolation_level: str):  # noqa: ARG001

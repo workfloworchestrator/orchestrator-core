@@ -77,6 +77,7 @@ from test.integration_tests.beta.parallel._worker_helpers import (
     _RecordingTask,
     _ResumeRecorder,
     _run_branch_inline,
+    before_the_branch_lock_is_released,
     end_process,
     get_branch_rows,
     get_fork_step,
@@ -331,6 +332,39 @@ def test_unpause_continues_a_paused_branch_where_it_stopped(worker, executed, lo
         assert_complete(resume_on_worker(started.process_id).result)
         assert Counter(executed) == Counter(["A1", "A2", "A3", "B1", "After the group"])
         assert process_status(started.process_id) == ProcessStatus.COMPLETED
+
+
+def test_a_branch_that_an_unpause_sent_while_its_worker_still_held_the_lock_is_sent_again(worker, executed):
+    """The task of the unpause finds the lock taken and does nothing, so the worker that paused sends the branch."""
+    dropped: list[tuple] = []
+
+    def unpause_and_deliver() -> None:
+        dropped.extend(unpause_engine(worker))
+        run_tasks(*dropped)
+
+    with parallel_workflow(executed, begin >> recording_step(executed, "A1"), begin >> recording_step(executed, "B1")):
+        # given: the engine is paused
+        started = start(worker)
+        set_engine_lock(True)
+
+        # when: the unpause sends branch 0 after its Paused row was committed, before its worker released the lock
+        with before_the_branch_lock_is_released(unpause_and_deliver):
+            run_tasks(started.tasks[0])
+
+        # then: the task of the unpause ran nothing, and the worker that paused the branch sent it again
+        assert dropped == [(started.process_id, started.fork_step_id, 0, SYSTEM_USER)]
+        assert executed == []
+        assert branch_log(started.fork_step_id, 0) == [STARTED, PAUSED, RESUMED]
+        sent_again, worker.task.dispatched = worker.task.dispatched, []
+        assert sent_again == [started.tasks[0]]
+
+        # when: that task runs
+        run_tasks(*sent_again)
+
+        # then: the branch ran its step, and is not sent again
+        assert executed == ["A1"]
+        assert branch_log(started.fork_step_id, 0) == [STARTED, PAUSED, RESUMED, ran("A1"), DONE]
+        assert worker.task.dispatched == []
 
 
 def test_double_unpause_resends_each_paused_branch_once(worker, executed):
