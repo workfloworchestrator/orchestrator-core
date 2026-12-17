@@ -27,11 +27,12 @@ from typing import Any, NamedTuple
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload, selectinload
 
 from orchestrator.core.beta.parallel.executor import run_branch
+from orchestrator.core.beta.parallel.lock import BranchLock, branch_lock_key
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.database import WrappedSession
 from orchestrator.core.db.models import ProcessStepRelationTable
@@ -64,6 +65,41 @@ class _RecordingTask:
 
     def delay(self, *args: Any) -> None:
         self.dispatched.append(args)
+
+
+# The session that holds the advisory lock of a branch, by the 64-bit key that the two halves of the lock id make up.
+_TERMINATE_LOCK_HOLDER = text(
+    """
+    SELECT count(pg_terminate_backend(pid))
+    FROM pg_locks
+    WHERE locktype = 'advisory'
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(:key, 0)
+    """
+)
+
+
+def end_the_connection_of_the_branch_lock(fork_step_id: UUID, branch_index: int) -> int:
+    """Let the database end the connection that holds the lock of a branch, and return how many connections ended."""
+    with db.database_scope():
+        ended = db.session.scalar(_TERMINATE_LOCK_HOLDER, {"key": branch_lock_key(fork_step_id, branch_index)})
+        db.session.commit()
+    return ended
+
+
+@contextmanager
+def before_the_branch_lock_is_released(action: Callable[[], None]) -> Iterator[None]:
+    """Call ``action`` once, when the first worker is about to release the lock of its branch, which it still holds."""
+    release = BranchLock.release
+    pending = [action]
+
+    def act_then_release(lock: BranchLock) -> None:
+        while pending:
+            pending.pop()()
+        release(lock)
+
+    with patch.object(BranchLock, "release", act_then_release):
+        yield
 
 
 class _ResumeRecorder:

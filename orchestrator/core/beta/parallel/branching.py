@@ -517,6 +517,16 @@ def _progress_of(history: Sequence[ProcessStepRelationTable]) -> BranchProgress:
     return _progress(_is_start_row(latest_step), latest_step.child_step.status, _marker_of(history[0]))
 
 
+def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
+    """Return whether a branch waits for the task that an unpause sent: its latest row is a Resumed row and it may run.
+
+    A step group that goes on after a Resumed row updates its own row, so the Resumed row stays the latest row of a
+    branch that failed in that group. That branch has ended and waits for no task.
+    """
+    relations = _select_branch_relations(fork_step_id, branch_index)
+    return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
+
+
 class _ProgressRow(NamedTuple):
     """What the classification of a branch needs of one of its rows: no state, and no seed."""
 
