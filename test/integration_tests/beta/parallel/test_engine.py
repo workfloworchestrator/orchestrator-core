@@ -2048,6 +2048,37 @@ def test_branch_whose_worker_lost_its_lock_stops_and_is_sent_again(
         assert task.dispatched == []
 
 
+def test_branch_whose_worker_lost_its_lock_and_cannot_send_leaves_the_branch_without_a_task():
+    """A send that fails after the lock was lost raises out of the task, and leaves the branch at its last row."""
+    calls: list[str] = []
+    ids: dict = {}
+    task = MagicMock()
+    task.delay.side_effect = OperationalError("SELECT 1", {}, Exception("connection lost"))
+
+    wf, _ = _locked_branch_workflow(
+        calls, during_the_first_step=lambda: end_the_connection_of_the_branch_lock(ids["fork_step_id"], 0)
+    )
+    with (
+        _worker_branch_environment("worker_lost_lock_no_send_wf", wf=wf),
+        patch("orchestrator.core.services.tasks.get_celery_task", return_value=task),
+    ):
+        # given
+        pstat = create_process("worker_lost_lock_no_send_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+        ids.update(fork_step_id=fork_step.step_id)
+
+        # when: the lock is lost during the first step, and the send of the branch fails
+        with pytest.raises(OperationalError):
+            _run_branch_of(pstat, fork_step, 0)
+        db.session.rollback()
+
+        # then: the branch has the row of the step that ran, and no join happened
+        assert task.delay.call_count == 1
+        assert calls == ["first"]
+        assert _branch_names(fork_step.step_id) == _locked_branch_names(_LOCKED_STEPS[0])
+        _assert_fork(fork_step, StepStatus.WAITING, 0)
+
+
 def test_branch_reads_its_position_after_it_took_the_lock(isolation_level: str):  # noqa: ARG001
     """A transaction that the session of the worker was in before the lock does not decide where the branch goes on.
 

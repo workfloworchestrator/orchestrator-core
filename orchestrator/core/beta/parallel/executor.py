@@ -207,8 +207,10 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
     :func:`make_branch_dblogstep`.
 
     An unpause can send the branch while the worker that paused it still holds the lock, and that task then does
-    nothing. So a task that joined sends the branch again when it finds a Resumed row as the latest row of the branch
-    after it released the lock, see :func:`_send_again`.
+    nothing. So a task that stopped sends the branch again when it finds a Resumed row as the latest row of the branch
+    after it released the lock, see :func:`_send_again`. That check does not depend on the join: the task sends the
+    branch also when the join raises. A task that runs at the same time as the join is safe, because the join counts
+    each branch once under the lock of the fork row.
 
     Raises:
         ValueError: If the fork step is unknown, or has no Start row for the branch.
@@ -218,12 +220,19 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
             logger.info("Another worker runs the branch, this task does nothing", branch_index=branch_index)
             return
         run = _run_locked_branch(process_id, fork_step_id, branch_index, current_user, lock)
+    resumed = False
     if run is _BranchRun.STOPPED:
-        _join(process_id, fork_step_id, current_user)
-    # The Resumed row is read after the lock was released and the join committed, so in a new transaction: a task
-    # that an unpause sent before that found the lock taken, and its Resumed row is committed before it is sent.
-    if run is _BranchRun.LOCK_LOST or (run is _BranchRun.STOPPED and is_branch_resumed(fork_step_id, branch_index)):
-        _send_again(process_id, fork_step_id, branch_index, current_user)
+        # The Resumed row is read after the lock was released, so in a new transaction: a task that an unpause sent
+        # before that found the lock taken, and its Resumed row is committed before it is sent. The check comes before
+        # the join, so a join that raises does not skip the send.
+        db.session.rollback()
+        resumed = is_branch_resumed(fork_step_id, branch_index)
+    try:
+        if run is _BranchRun.STOPPED:
+            _join(process_id, fork_step_id, current_user)
+    finally:
+        if run is _BranchRun.LOCK_LOST or resumed:
+            _send_again(process_id, fork_step_id, branch_index, current_user)
 
 
 def _run_locked_branch(
@@ -373,7 +382,12 @@ def _send_again(process_id: UUID, fork_step_id: UUID, branch_index: int, current
     without this the branch has no task left: when its worker lost the lock, and when an unpause sent the branch while
     the worker that paused it still held the lock. A task that is sent for a branch that runs already, or has ended,
     runs no step.
+
+    This starts a new transaction, because the session can be in a failed transaction after the connection trouble that
+    ended the lock. A send that still fails leaves the branch without a task, as in
+    :func:`orchestrator.core.beta.parallel.pause.resume_paused_branches`.
     """
+    db.session.rollback()
     is_task = db.session.scalar(select(ProcessTable.is_task).where(ProcessTable.process_id == process_id))
     logger.info("The branch is sent again", branch_index=branch_index)
     dispatch_branches(process_id, fork_step_id, current_user, bool(is_task), [branch_index])

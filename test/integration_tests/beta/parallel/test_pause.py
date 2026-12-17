@@ -334,8 +334,14 @@ def test_unpause_continues_a_paused_branch_where_it_stopped(worker, executed, lo
         assert process_status(started.process_id) == ProcessStatus.COMPLETED
 
 
-def test_a_branch_that_an_unpause_sent_while_its_worker_still_held_the_lock_is_sent_again(worker, executed):
-    """The task of the unpause finds the lock taken and does nothing, so the worker that paused sends the branch."""
+@pytest.mark.parametrize("join_raises", [False, True], ids=["join-succeeds", "join-raises"])
+def test_a_branch_that_an_unpause_sent_while_its_worker_still_held_the_lock_is_sent_again(
+    worker, executed, join_raises
+):
+    """The task of the unpause finds the lock taken and does nothing, so the worker that paused sends the branch.
+
+    The send does not depend on the join: a join that raises does not skip it, and the error still surfaces.
+    """
     dropped: list[tuple] = []
 
     def unpause_and_deliver() -> None:
@@ -349,7 +355,14 @@ def test_a_branch_that_an_unpause_sent_while_its_worker_still_held_the_lock_is_s
 
         # when: the unpause sends branch 0 after its Paused row was committed, before its worker released the lock
         with before_the_branch_lock_is_released(unpause_and_deliver):
-            run_tasks(started.tasks[0])
+            if join_raises:
+                with (
+                    patch.object(executor, "_join", side_effect=RuntimeError("join failed")),
+                    pytest.raises(RuntimeError, match="join failed"),
+                ):
+                    run_tasks(started.tasks[0])
+            else:
+                run_tasks(started.tasks[0])
 
         # then: the task of the unpause ran nothing, and the worker that paused the branch sent it again
         assert dropped == [(started.process_id, started.fork_step_id, 0, SYSTEM_USER)]
