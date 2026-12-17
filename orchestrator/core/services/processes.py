@@ -262,22 +262,17 @@ def _default_process_func(p: ProcessTable, process_state: WFProcess) -> ProcessT
 PROCESS_STEP_HANDLER: ProcessHandlerFunc = _default_process_func
 
 
-def _update_process(
-    process_id: UUID,
-    step: Step,
-    process_state: WFProcess,
-    *,
-    awaits_branches: bool = False,
-) -> ProcessTable:
+def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> ProcessTable:
     """Update the status, the last step and the failure details of a process with the result of ``step``.
+
+    The Waiting result of a step that fans out into branches makes the process await its branches, a status that
+    accepts no resume. Only the parent saves that result; the join records the outcome of the group, which is never
+    Waiting, with :func:`record_step_outcome`.
 
     Args:
         process_id: Process to update.
         step: The step the result belongs to.
         process_state: The result of the step.
-        awaits_branches: Whether the process now waits on the branches of a parallel step. That status accepts no
-            resume. Only the parent sets it, when it saves the Waiting result of a parallel step; the join records
-            the outcome of the group with :func:`record_step_outcome` and leaves the status to the result.
     """
     try:
         p = db.session.get_one(ProcessTable, process_id)
@@ -285,6 +280,7 @@ def _update_process(
         raise ValueError(f"Failed to write step to process: process with PID {process_id} not found") from e
 
     p.last_step = step.name
+    awaits_branches = process_state.iswaiting() and step.branching is not None
     p.last_status = ProcessStatus.AWAITING_BRANCHES if awaits_branches else process_state.overall_status
     p.assignee = step.assignee
 
@@ -521,6 +517,22 @@ def _take_fork_save(step: Step, process_state: WFProcess) -> ForkSave | None:
     return fork_save
 
 
+def _log_resolved_fork(
+    stat: ProcessStat, step: Step, result: WFProcess, records_result: bool, broadcast_func: BroadcastFunc | None
+) -> WFProcess:
+    """Log ``result``, of a fork row that was resolved before the parent saved its step, and return it.
+
+    No step row is written: the fork row is resolved already. The result is recorded on the process when
+    ``records_result``, which is not so when the process ended (see :attr:`ForkSave.records_result`).
+    """
+    if records_result:
+        p = _update_process(stat.process_id, step, result)
+        db.session.add(p)
+        if broadcast_func:
+            broadcast_func(p.process_id)
+    return result
+
+
 def _db_log_step(
     stat: ProcessStat,
     step: Step,
@@ -543,19 +555,9 @@ def _db_log_step(
     """
     fork_save = _take_fork_save(step, process_state)
     if fork_save is not None and fork_save.result is not None:
-        if fork_save.records_result:
-            p = _update_process(stat.process_id, step, fork_save.result)
-            db.session.add(p)
-            if broadcast_func:
-                broadcast_func(p.process_id)
-        return fork_save.result
+        return _log_resolved_fork(stat, step, fork_save.result, fork_save.records_result, broadcast_func)
 
-    p = _update_process(
-        stat.process_id,
-        step,
-        process_state,
-        awaits_branches=process_state.iswaiting() and step.branching is not None,
-    )
+    p = _update_process(stat.process_id, step, process_state)
     current_step = _get_current_step_to_update(
         stat, p, step, process_state, fork_step=fork_save.fork_step if fork_save else None
     )

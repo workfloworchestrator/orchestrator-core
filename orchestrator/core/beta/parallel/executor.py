@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from enum import StrEnum
 from functools import partial
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 from uuid import UUID
 
 import structlog
@@ -112,6 +112,17 @@ class _BranchRun(StrEnum):
     UNFINISHED = "unfinished"
     #: The worker lost the lock of the branch: it ran nothing more, and the task sends the branch again.
     LOCK_LOST = "lock_lost"
+
+
+class _BranchCursor(NamedTuple):
+    """Where the step loop of a branch is."""
+
+    #: The result to use for the next step.
+    result: Process
+    #: The position of the next step in the step list of the branch. For the Done row, it is ``len(branch)``.
+    step_index: int
+    #: The logger of the next step. It writes the row of that step after the latest row of the branch.
+    dblogstep: StepLogFuncInternal
 
 
 def _resolve_parallel_step_from_db(fork_step_id: UUID, process_id: UUID) -> tuple[Step, Workflow]:
@@ -307,37 +318,55 @@ def _run_branch_steps(
     consolelogger = cond_bind(logger, position.state, "reporter", "created_by")
     # A copy of the state, here and where the branch goes on from a recovered position: it is the dict of a row that the
     # session holds, which a step that changes its input in place must not change.
-    result: Process = Success(deepcopy(position.state))
-    index, dblogstep = position.steps_done, new_dblogstep(position.order_id)
-    with _step_groups_log_through(_stop_group_without_lock(dblogstep, lock)):
-        while _can_run_next_step(result):
+    cursor = _BranchCursor(Success(deepcopy(position.state)), position.steps_done, new_dblogstep(position.order_id))
+    with _step_groups_log_through(_stop_group_without_lock(cursor.dblogstep, lock)):
+        while _can_run_next_step(cursor.result):
             if (stopped := _stopped_before_step(process_id, branch_index, lock)) is not None:
                 return stopped
-            writes_done_row = index >= len(branch)
-            step_ = done[0] if writes_done_row else branch[index]
-            try:
-                result = (
-                    log_branch_done(dblogstep, result)
-                    if writes_done_row
-                    else _exec_branch_step(fork_step_id, result, step_, dblogstep, consolelogger, lock)
-                )
-            except Exception as e:
-                _log_branch_write_error(branch_index, step_, e)
-                recovered = _recover_branch(fork_step_id, branch_index, branch, new_dblogstep, step_, index, e)
-                if recovered is None:
-                    logger.error("The branch stays unfinished", branch_index=branch_index, step_name=step_.name)
-                    return _BranchRun.UNFINISHED
-                if recovered.progress.is_stopped:
-                    return _BranchRun.STOPPED
-                result, index, dblogstep = (
-                    Success(deepcopy(recovered.state)),
-                    recovered.steps_done,
-                    new_dblogstep(recovered.order_id),
-                )
-                step_log_fn_var.set(_stop_group_without_lock(dblogstep, lock))
-                continue
-            index += 1
+            next_ = _run_branch_step(fork_step_id, branch_index, branch, cursor, new_dblogstep, consolelogger, lock)
+            if isinstance(next_, _BranchRun):
+                return next_
+            cursor = next_
     return _run_that_stopped(lock)
+
+
+def _run_branch_step(
+    fork_step_id: UUID,
+    branch_index: int,
+    branch: StepList,
+    cursor: _BranchCursor,
+    new_dblogstep: Callable[[int], StepLogFuncInternal],
+    consolelogger: BoundLogger,
+    lock: BranchLock,
+) -> _BranchCursor | _BranchRun:
+    """Run the step at ``cursor``, or write the Done row after the last step, and return where the branch goes on.
+
+    What escapes the step is not a failure of the step, see :func:`_run_branch_steps`: :func:`_recover_branch` then
+    decides from the rows. The branch goes on from the position it returns, with a step logger created there.
+
+    Returns:
+        The cursor of the next step, or how the run ended when the branch does not go on after a recovery.
+    """
+    writes_done_row = cursor.step_index >= len(branch)
+    step_ = done[0] if writes_done_row else branch[cursor.step_index]
+    try:
+        result = (
+            log_branch_done(cursor.dblogstep, cursor.result)
+            if writes_done_row
+            else _exec_branch_step(fork_step_id, cursor.result, step_, cursor.dblogstep, consolelogger, lock)
+        )
+    except Exception as e:
+        _log_branch_write_error(branch_index, step_, e)
+        recovered = _recover_branch(fork_step_id, branch_index, branch, new_dblogstep, step_, cursor.step_index, e)
+        if recovered is None:
+            logger.error("The branch stays unfinished", branch_index=branch_index, step_name=step_.name)
+            return _BranchRun.UNFINISHED
+        if recovered.progress.is_stopped:
+            return _BranchRun.STOPPED
+        dblogstep = new_dblogstep(recovered.order_id)
+        step_log_fn_var.set(_stop_group_without_lock(dblogstep, lock))
+        return _BranchCursor(Success(deepcopy(recovered.state)), recovered.steps_done, dblogstep)
+    return cursor._replace(result=result, step_index=cursor.step_index + 1)
 
 
 def _run_that_stopped(lock: BranchLock) -> _BranchRun:
