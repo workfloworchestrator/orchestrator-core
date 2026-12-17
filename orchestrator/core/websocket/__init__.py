@@ -24,7 +24,7 @@ from orchestrator.core.db import ProcessTable, db
 from orchestrator.core.settings import AppSettings, app_settings
 from orchestrator.core.websocket.broadcast_relay import WebSocketBroadcastRelay
 from orchestrator.core.websocket.websocket_manager import WebSocketManager
-from orchestrator.core.workflow import ProcessStatus
+from orchestrator.core.workflow import TERMINAL_PROCESS_STATUSES, ProcessStatus
 from pydantic_forms.types import UUIDstr
 
 logger = get_logger(__name__)
@@ -37,17 +37,6 @@ class WS_CHANNELS:
     ALL_PROCESSES = "processes"
     ENGINE_SETTINGS = "engine-settings"
     EVENTS = "events"
-
-
-_TERMINAL_PROCESS_STATUSES = frozenset(
-    {
-        ProcessStatus.COMPLETED,
-        ProcessStatus.FAILED,
-        ProcessStatus.INCONSISTENT_DATA,
-        ProcessStatus.API_UNAVAILABLE,
-        ProcessStatus.ABORTED,
-    }
-)
 
 
 async def empty_fn(*args: tuple, **kwargs: dict[str, Any]) -> None:
@@ -99,7 +88,12 @@ def init_websocket_manager(settings: AppSettings) -> WebSocketManager:
 
 
 def is_process_active(p: dict) -> bool:
-    return p["status"] in [ProcessStatus.RUNNING, ProcessStatus.SUSPENDED, ProcessStatus.WAITING]
+    return p["status"] in [
+        ProcessStatus.RUNNING,
+        ProcessStatus.SUSPENDED,
+        ProcessStatus.WAITING,
+        ProcessStatus.AWAITING_BRANCHES,
+    ]
 
 
 async def _broadcast_event(name: str, value: Any) -> None:
@@ -183,7 +177,7 @@ async def broadcast_process_update_to_websocket_async(
 
     subscription_ids = set()
 
-    if process is not None and process.last_status in _TERMINAL_PROCESS_STATUSES:
+    if process is not None and process.last_status in TERMINAL_PROCESS_STATUSES:
         subscription_ids = {ps.subscription_id for ps in process.process_subscriptions}
 
     tasks = [invalidate_subscription_cache_by_id(subscription_id) for subscription_id in subscription_ids]

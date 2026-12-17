@@ -15,7 +15,8 @@
 
 The single resume endpoint, bulk resume and resume-all share one decision per process status: SUSPENDED and RESUMED are
 guarded by the resume callback, FAILED, WAITING, API_UNAVAILABLE and INCONSISTENT_DATA by the retry callback, and
-AWAITING_CALLBACK can only be completed through its callback route.
+AWAITING_CALLBACK can only be completed through its callback route. Nothing resumes a process that awaits its
+parallel branches (AWAITING_BRANCHES).
 """
 
 from collections.abc import Iterator
@@ -74,7 +75,13 @@ POLICIES = [
 # Statuses that no callback can make resumable
 UNRESUMABLE_STATUSES = [
     pytest.param(status, id=status.lower())
-    for status in (ProcessStatus.CREATED, ProcessStatus.RUNNING, ProcessStatus.COMPLETED, ProcessStatus.ABORTED)
+    for status in (
+        ProcessStatus.CREATED,
+        ProcessStatus.RUNNING,
+        ProcessStatus.COMPLETED,
+        ProcessStatus.ABORTED,
+        ProcessStatus.AWAITING_BRANCHES,
+    )
 ]
 
 
@@ -278,9 +285,10 @@ def test_bulk_resume_evaluates_the_retry_callback(
         pytest.param(
             ProcessStatus.AWAITING_CALLBACK, StepStatus.AWAITING_CALLBACK, {CALLBACK_TOKEN_KEY: "token"}, id="awaiting"
         ),
+        pytest.param(ProcessStatus.AWAITING_BRANCHES, StepStatus.SUCCESS, {}, id="awaiting_branches"),
     ],
 )
-def test_bulk_resume_refuses_statuses_that_need_input_or_a_callback(
+def test_bulk_resume_refuses_statuses_it_cannot_resume(
     test_client, guarded_workflow, executed, status, step_status, step_state
 ):
     process_id = _make_process(guarded_workflow, status, step_status, step_state)
@@ -339,16 +347,25 @@ def test_resume_all_skips_a_process_whose_authorization_cannot_be_evaluated(
     assert _last_status(process_id) == ProcessStatus.FAILED
 
 
-def test_resume_all_does_not_resume_awaiting_callback(test_client, open_workflow, executed):
-    process_id = _make_process(
-        open_workflow, ProcessStatus.AWAITING_CALLBACK, StepStatus.AWAITING_CALLBACK, {CALLBACK_TOKEN_KEY: "token"}
-    )
+@pytest.mark.parametrize(
+    "status, step_status, step_state",
+    [
+        pytest.param(
+            ProcessStatus.AWAITING_CALLBACK, StepStatus.AWAITING_CALLBACK, {CALLBACK_TOKEN_KEY: "token"}, id="callback"
+        ),
+        pytest.param(ProcessStatus.AWAITING_BRANCHES, StepStatus.SUCCESS, {}, id="branches"),
+    ],
+)
+def test_resume_all_leaves_a_process_alone_that_nothing_may_resume(
+    test_client, open_workflow, executed, status, step_status, step_state
+):
+    process_id = _make_process(open_workflow, status, step_status, step_state)
 
     response = test_client.put("/api/processes/resume-all")
 
     assert response.json() == {"count": 0, "skipped": 0}
     assert executed == []
-    assert _last_status(process_id) == ProcessStatus.AWAITING_CALLBACK
+    assert _last_status(process_id) == status
 
 
 def _resume_all(test_client, process_id):

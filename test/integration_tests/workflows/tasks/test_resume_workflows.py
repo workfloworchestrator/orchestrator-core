@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from orchestrator.core.config.assignee import Assignee
 from orchestrator.core.db import ProcessStepTable, ProcessTable, WorkflowTable, db
+from orchestrator.core.services.executors.types import ExecutorFunction
 from orchestrator.core.targets import Target
 from orchestrator.core.testing import assert_complete, assert_state, extract_state, run_workflow
 from orchestrator.core.workflow import ProcessStatus
@@ -53,14 +54,14 @@ def waiting_process():
     return process
 
 
-@pytest.fixture
-def stuck_created_note_process():
+def _note_process_without_steps(status: ProcessStatus) -> ProcessTable:
     workflow = db.session.scalar(select(WorkflowTable).where(WorkflowTable.name == "modify_note"))
 
+    assert workflow is not None
     process = ProcessTable(
         process_id=uuid4(),
         workflow_id=workflow.workflow_id,
-        last_status=ProcessStatus.CREATED,
+        last_status=status,
         assignee=Assignee.SYSTEM,
         last_step="",
         created_by="Fredje",
@@ -68,6 +69,11 @@ def stuck_created_note_process():
     db.session.add(process)
     db.session.commit()
     return process
+
+
+@pytest.fixture
+def stuck_created_note_process():
+    return _note_process_without_steps(ProcessStatus.CREATED)
 
 
 @pytest.fixture
@@ -91,6 +97,32 @@ def stuck_resumed_note_workflow():
     db.session.add_all([process, success_step])
     db.session.commit()
     return process
+
+
+@pytest.fixture
+def awaiting_branches_note_process():
+    """A process waiting for its parallel branches: the task must not resume or restart it."""
+    return _note_process_without_steps(ProcessStatus.AWAITING_BRANCHES)
+
+
+@mock.patch("orchestrator.core.services.processes.resume_process")
+@mock.patch("orchestrator.core.services.processes.restart_process")
+def test_resume_workflow_leaves_an_awaiting_branches_process_alone(
+    mock_restart_process, mock_resume_process, awaiting_branches_note_process
+):
+    result, _, _ = run_workflow("task_resume_workflows", {})
+    assert_complete(result)
+
+    state = extract_state(result)
+    picked_up = state["waiting_process_ids"] + state["created_state_process_ids"] + state["resumed_state_process_ids"]
+    assert str(awaiting_branches_note_process.process_id) not in picked_up
+    mock_resume_process.assert_not_called()
+    mock_restart_process.assert_not_called()
+    db.session.expire_all()
+    assert (
+        db.session.get(ProcessTable, awaiting_branches_note_process.process_id).last_status
+        == ProcessStatus.AWAITING_BRANCHES
+    )
 
 
 @pytest.mark.workflow
@@ -119,6 +151,25 @@ def test_resume_workflow(
 
     assert mock_resume_process.call_count == 2
     assert mock_restart_process.call_count == 1
+
+
+@pytest.mark.workflow
+@mock.patch("orchestrator.core.services.processes.get_execution_context")
+def test_resume_workflow_loads_process_without_mocking_resume_process(
+    mock_execution_context, stuck_resumed_note_workflow
+):
+    """Only the executor is mocked, so `resume_process` and `load_process` run for real on a freshly loaded process."""
+    resume_func = mock.Mock()
+    mock_execution_context.return_value = {ExecutorFunction.RESUME: resume_func}
+    process_id = str(stuck_resumed_note_workflow.process_id)
+    db.session.expunge_all()
+
+    result, _, _ = run_workflow("task_resume_workflows", {})
+    assert_complete(result)
+
+    res = extract_state(result)
+    assert res["resumed_process_ids"] == [process_id]
+    resume_func.assert_called_once()
 
 
 @mock.patch("orchestrator.core.services.processes.resume_process")

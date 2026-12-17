@@ -132,6 +132,7 @@ def test_init_websocket_manager_creates_and_updates(MockWSM):
         pytest.param(ProcessStatus.RUNNING, True, id="running"),
         pytest.param(ProcessStatus.SUSPENDED, True, id="suspended"),
         pytest.param(ProcessStatus.WAITING, True, id="waiting"),
+        pytest.param(ProcessStatus.AWAITING_BRANCHES, True, id="awaiting-branches"),
         pytest.param(ProcessStatus.COMPLETED, False, id="completed"),
         pytest.param(ProcessStatus.FAILED, False, id="failed"),
         pytest.param(ProcessStatus.ABORTED, False, id="aborted"),

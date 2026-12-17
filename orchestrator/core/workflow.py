@@ -19,7 +19,7 @@ import functools
 import inspect
 import secrets
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from itertools import dropwhile
 from typing import (
@@ -37,6 +37,7 @@ from uuid import UUID
 import strawberry
 import structlog
 from deprecated import deprecated
+from more_itertools import duplicates_everseen, unique_everseen
 from structlog.contextvars import bound_contextvars
 from structlog.stdlib import BoundLogger
 
@@ -72,11 +73,19 @@ StepLogFuncInternal = Callable[["Step", "Process"], "Process"]
 StepToProcessFunc = Callable[[State], "Process"]
 
 step_log_fn_var: contextvars.ContextVar[StepLogFuncInternal] = contextvars.ContextVar("log_step_fn")
+process_stat_var: contextvars.ContextVar["ProcessStat"] = contextvars.ContextVar("process_stat")
 
 DEFAULT_CALLBACK_ROUTE_KEY = "callback_route"
 CALLBACK_TOKEN_KEY = "__callback_token"  # noqa: S105
 DEFAULT_CALLBACK_PROGRESS_KEY = "callback_progress"  # noqa: S105
 CALLBACK_TIMEOUT_KEY = "__callback_timeout"
+# In-memory marker on a Process: the step it was offered to did not run because the workflow engine is paused.
+# Only `_exec_step` sets it, on the process it returns for a step that it did not execute because the engine's global
+# lock was set. A step group whose sub-steps stopped on a pause hands it on in its own result, which `_exec_step`
+# returns without logging it, so that the step loop around the group stops too (see `is_paused`), and a lens moves it
+# around its setter. It is never written to a step row, and `runwf` strips it: a paused process is returned, and
+# stored, as it was before the step that found the engine paused.
+ENGINE_PAUSED_KEY = "__engine_paused"
 
 
 class StepImportance(strEnum):
@@ -95,6 +104,10 @@ class Step(Protocol):
     assignee: Assignee | None
     resume_auth_callback: Authorizer | None = None
     retry_auth_callback: Authorizer | None = None
+    branching: BranchSpec | None = None
+    sub_steps: StepList | None = None
+    is_callback_step: bool = False
+    is_retry_step: bool = False
 
     def __call__(self, state: State) -> Process: ...
 
@@ -153,7 +166,17 @@ def make_step_function(
     resume_auth_callback: Authorizer | None = None,
     retry_auth_callback: Authorizer | None = None,
     importance: StepImportance = StepImportance.DEFAULT,
+    *,
+    branching: BranchSpec | None = None,
+    sub_steps: StepList | None = None,
+    is_callback_step: bool = False,
+    is_retry_step: bool = False,
 ) -> Step:
+    """Turn ``f`` into a :class:`Step`, setting every :class:`Step` attribute.
+
+    Every attribute is set, including those that default to ``None``: a ``Step`` annotation on the ``Step`` Protocol
+    only exists for type checkers, so a step that skips an attribute would break code that reads it.
+    """
     step_func = cast(Step, f)
 
     step_func.name = name
@@ -162,6 +185,10 @@ def make_step_function(
     step_func.resume_auth_callback = resume_auth_callback
     step_func.retry_auth_callback = retry_auth_callback
     step_func.importance = importance
+    step_func.branching = branching
+    step_func.sub_steps = sub_steps
+    step_func.is_callback_step = is_callback_step
+    step_func.is_retry_step = is_retry_step
     return step_func
 
 
@@ -205,11 +232,9 @@ class StepList(list[Step]):
     def __rshift__(self, other: StepList | Step) -> StepList:
         if isinstance(other, Step):
             return StepList([*self, other])
-
         if isinstance(other, StepList):
             return StepList([*self, *other])
-
-        if hasattr(other, "__name__"):  # type: ignore
+        if hasattr(other, "__name__"):  # type:ignore[unreachable]
             raise ValueError(
                 f"Expected @step decorated function or type Step or StepList, got {type(other)} with name {other.__name__} instead."
             )
@@ -250,6 +275,124 @@ def default_user_inputs() -> list[State]:
     return [{}]
 
 
+def _child_step_lists(s: Step) -> Iterator[StepList]:
+    """Yield the nested step lists of a step: its branches and its sub steps, if any."""
+    if (branching := s.branching) is not None:
+        yield from branching.branches
+    if (sub_steps := s.sub_steps) is not None:
+        yield sub_steps
+
+
+def _iter_steps(steps: StepList) -> Iterator[Step]:
+    """Yield every step in ``steps``, depth-first, including steps nested in branches and step groups."""
+    for s in steps:
+        yield s
+        for child in _child_step_lists(s):
+            yield from _iter_steps(child)
+
+
+def _iter_parallel_group_names(steps: StepList) -> Iterator[str]:
+    """Yield the group name of every branching step in ``steps``, in tree order."""
+    for s in _iter_steps(steps):
+        if (branching := s.branching) is not None:
+            yield branching.name
+
+
+def _validate_unique_parallel_group_names(steps: StepList) -> None:
+    """Raise ``ValueError`` when two branching steps in the tree share a group name.
+
+    Supports the beta parallel steps (``parallel`` and ``map_parallel``). A group name identifies a branching step
+    when a worker rebuilds a branch from it (:func:`_find_step_by_group_name`), so a definition that reuses a name
+    cannot reliably look up its branch.
+
+    This is a definition-time check only. A group name would not be unique per fork row at runtime if a parallel
+    step could be nested in a ``map_parallel`` template, which creates one fork row per item; such nesting is
+    rejected by :func:`_validate_no_nested_branching`.
+    """
+    if duplicates := list(unique_everseen(duplicates_everseen(_iter_parallel_group_names(steps)))):
+        raise ValueError(
+            f"Duplicate parallel group name(s) {duplicates!r}. Parallel group names must be unique within a "
+            "workflow, as they are used to look up the parallel step when a branch is retried or resumed."
+        )
+
+
+def _nested_parallel_step_error(step: Step, outer: str) -> ValueError:
+    """Return the error for the parallel step ``step``, which is nested in ``outer``.
+
+    Args:
+        step: The nested parallel step.
+        outer: The enclosing step, in quotes, or a description of another enclosure such as ``a lens``.
+    """
+    return ValueError(f"Parallel step '{step.name}' is nested in {outer}; nested parallel steps are not supported")
+
+
+def _validate_no_nested_branching(steps: StepList) -> None:
+    """Raise ``ValueError`` when a parallel step is nested in a branch or a step group.
+
+    A branching step owns its branches and a step group its ``sub_steps``: :func:`_child_step_lists` yields both.
+    Walking each of those lists finds a parallel step wherever it is below an enclosing step, for example in a step
+    group in a branch, or as the action of a ``callback_step``, which is a step group too. The enclosing step found
+    first is the outermost one, and the error names it.
+
+    A parallel step that ``conditional`` wraps is still a step of the list it was placed in, so it is allowed. A lens
+    (:func:`steplens`, and so :func:`focussteps`) rejects a parallel step itself, when it wraps it.
+    """
+    for outer in _iter_steps(steps):
+        for child_list in _child_step_lists(outer):
+            nested = next((s for s in _iter_steps(child_list) if s.branching is not None), None)
+            if nested is not None:
+                raise _nested_parallel_step_error(nested, f"'{outer.name}'")
+
+
+def _find_step_by_group_name(steps: StepList, group_name: str) -> Step | None:
+    """Return the first step in ``steps`` whose ``branching`` has group name ``group_name``, or None.
+
+    Walks the step tree depth-first over each step's ``branching`` and ``sub_steps``. Group names are unique within a
+    workflow, validated when the workflow is built by :func:`_validate_unique_parallel_group_names`, so there is
+    exactly one match. Without that check this first-match lookup could find a different branching step with the same
+    name.
+    """
+    return next(
+        (s for s in _iter_steps(steps) if s.branching is not None and s.branching.name == group_name),
+        None,
+    )
+
+
+def _assert_parallel_step_is_visible(steps: StepList, branching: BranchSpec) -> None:
+    """Check that the step tree walk can see the branching step that is about to run.
+
+    The uniqueness check in :func:`_validate_unique_parallel_group_names` only covers steps the walk reaches. A
+    branching step that a wrapper hides (inside a user wrapper that does not copy the step's attributes, or hiding
+    its sub steps) is not checked, and a worker cannot look it up by name. Failing here turns that into an error on
+    the step's first run, instead of a worker rebuilding the wrong branch or failing obscurely.
+
+    The comparison is on ``branching``, by identity, not on the step: ``conditional`` and ``steplens`` return a
+    wrapper around the step, so the step object that runs is not the one in the workflow's step list. Value equality
+    would also pass for two different ``parallel()`` calls with the same branches.
+
+    Args:
+        steps: The workflow's step list, as passed to :func:`make_workflow`.
+        branching: The :class:`BranchSpec` of the branching step that is running.
+
+    Raises:
+        ValueError: If no step in ``steps`` carries ``branching.name``, or if the one that does has another
+            :class:`BranchSpec`.
+    """
+    found = _find_step_by_group_name(steps, branching.name)
+    if found is None:
+        raise ValueError(
+            f"Parallel group '{branching.name}' is not visible in the workflow's step tree, so a worker cannot look "
+            "it up and duplicate group names inside it go undetected. A parallel step inside a custom step wrapper "
+            "that doesn't copy the step's attributes is not supported."
+        )
+
+    if found.branching is not branching:
+        raise ValueError(
+            f"Parallel group name '{branching.name}' is reused by a parallel step with different branches. Group "
+            "names must be unique within a workflow."
+        )
+
+
 def make_workflow(
     f: Callable,
     description: str,
@@ -279,6 +422,9 @@ def make_workflow(
 
     wf.initial_input_form = _handle_simple_input_form_generator(initial_input_form)
     wf.target = target
+    # Supports the beta parallel steps (parallel, map_parallel), so it runs for every workflow make_workflow builds.
+    _validate_unique_parallel_group_names(steps)
+    _validate_no_nested_branching(steps)
     wf.steps = steps
     wf.run_predicate = run_predicate
 
@@ -355,6 +501,7 @@ def retrystep(
             name,
             importance=importance,
             retry_auth_callback=retry_auth_callback,
+            is_retry_step=True,
         )
 
     return decorator
@@ -414,11 +561,11 @@ def _extend_step_group_steps(name: str, steps: StepList) -> StepList:
     def add_sub_group_info_to_state() -> State:
         return {"__step_name_override": name, "__step_group": name}
 
-    def remove_sub_group_info_from_state() -> State:
-        return {"__remove_keys": ["__step_group", "__sub_step"]}
+    def remove_sub_group_info_from_state(state: State) -> Process:
+        return Success({key: value for key, value in state.items() if key not in ("__step_group", "__sub_step")})
 
     enter_step = begin >> step(f"{name} - Enter")(add_sub_group_info_to_state)
-    exit_step = step(f"{name} - Exit")(remove_sub_group_info_from_state)
+    exit_step = _purestep(f"{name} - Exit")(remove_sub_group_info_from_state)
 
     return enter_step >> steps >> exit_step
 
@@ -437,6 +584,7 @@ def step_group(
     The state of the group will be the last state of the sub-steps. So if one of the steps goes to FAILED,
     the group goes to failed. If a step goes to SUSPEND, the group is in SUSPEND. If a step goes to SUCCESS however,
     the group is still RUNNING. It will be in SUCCESS only of all the sub-steps are in SUCCESS.
+    When the workflow engine is paused, the group stops at its next sub-step and continues there once it is unpaused.
 
     Args:
         name: The name of the step
@@ -446,33 +594,69 @@ def step_group(
         importance: Importance of the group. The sub steps all log into the group's single process step row, so
             this, not the sub steps' own importance, is what clients see.
     """
+    return _step_group(name, steps, extract_form, retry_auth_callback, importance)
 
+
+def _step_group_logger(
+    name: str,
+    importance: StepImportance,
+    step_list: StepList,
+    continues_group: bool,
+    step_log_fn: StepLogFuncInternal,
+) -> StepLogFuncInternal:
+    """Return the logger of the sub steps of step group ``name``, which writes them all to the row of the group."""
+
+    def dblogstep(step_: Step, p: Process) -> Process:
+        # The last sub step is not written: the write of the group's own result completes the row. An error of that
+        # write, a lost acknowledgement included, is then handled as for any step, instead of failing the group. It
+        # is recognised by its name, which a wrapper of the sub step keeps.
+        if step_.name == f"{name} - Exit":
+            return p
+        p = p.map(
+            lambda s: (
+                s | {"__sub_step": step_.name, "__step_name_override": name, "__step_importance_override": importance}
+            )
+        )
+        # If this is not the first step to be executed, replace previous state
+        if step_list[0] != step_ or continues_group:
+            p = p.map(lambda s: s | {"__replace_last_state": True})
+        return step_log_fn(step_, p)
+
+    return dblogstep
+
+
+def _step_group(
+    name: str,
+    steps: StepList,
+    extract_form: bool = True,
+    retry_auth_callback: Authorizer | None = None,
+    importance: StepImportance = StepImportance.DEFAULT,
+    *,
+    is_callback_step: bool = False,
+) -> Step:
+    """Build a step group, optionally marked as the step that :func:`callback_step` returns.
+
+    :func:`step_group` is the public entry point; it keeps its signature free of internal flags.
+    """
     steps = _extend_step_group_steps(name, steps)
 
     def func(initial_state: State) -> Process:
-        step_log_fn = step_log_fn_var.get()
-
-        # If sub_step information is present in the state. Resume from the next sub step
-        if "__sub_step" in initial_state:
+        # If the state names this group and its last sub step, resume from the next sub step. A later step can carry the
+        # marker of an earlier group forward in its state: that is not a checkpoint of this group.
+        continues_group = _marks_step_group_in_progress(initial_state, name)
+        if continues_group:
             step_list = StepList(dropwhile(lambda s: s.name != initial_state.get("__sub_step"), steps))[1:]
         else:
             step_list = steps
 
-        def dblogstep(step_: Step, p: Process) -> Process:
-            p = p.map(
-                lambda s: (
-                    s
-                    | {"__sub_step": step_.name, "__step_name_override": name, "__step_importance_override": importance}
-                )
-            )
-            # If this is not the first step to be executed, replace previous state
-            if step_list[0] != step_ or "__sub_step" in initial_state:
-                p = p.map(lambda s: s | {"__replace_last_state": True})
-            return step_log_fn(step_, p)
-
+        dblogstep = _step_group_logger(name, importance, step_list, continues_group, step_log_fn_var.get())
         step_group_start_time = nowtz().timestamp()
         process: Process = Success(initial_state)
         process = _exec_steps(step_list, process, dblogstep)
+        # The row of the group stays as its last sub-step logged it, with that sub-step as its `__sub_step`, so that a
+        # resumed run continues in the group. The group's own result is not logged, see `_exec_step`.
+        if is_paused(process):
+            return process
         # Add instruction to replace state of last sub step before returning process _exec_steps higher in the call tree
         return process.map(
             lambda s: s | {"__replace_last_state": True, "__last_step_started_at": step_group_start_time}
@@ -480,7 +664,41 @@ def step_group(
 
     # Make sure we return a form is a sub step has a form
     form = next((sub_step.form for sub_step in steps if sub_step.form), None) if extract_form else None
-    return make_step_function(func, name, form, retry_auth_callback=retry_auth_callback, importance=importance)
+    return make_step_function(
+        func,
+        name,
+        form,
+        retry_auth_callback=retry_auth_callback,
+        importance=importance,
+        sub_steps=steps,
+        is_callback_step=is_callback_step,
+    )
+
+
+def _rewrap_step(step: Step, f: Callable[[Step], Callable[[State], Process]]) -> Step:
+    """Wrap ``step`` in a new step function returned by ``f``, copying every :class:`Step` attribute.
+
+    ``make_step_function`` sets the attributes it is given and resets the rest, so passing only a subset would drop
+    them. ``branching`` and ``sub_steps`` in particular have to survive: they are how the tree walk and a worker find
+    this step and its child steps.
+
+    Args:
+        step: The step to wrap.
+        f: Given ``step``, returns the function that becomes the wrapper's ``__call__``.
+    """
+    return make_step_function(
+        f(step),
+        step.name,
+        step.form,
+        step.assignee,
+        resume_auth_callback=step.resume_auth_callback,
+        retry_auth_callback=step.retry_auth_callback,
+        importance=step.importance,
+        branching=step.branching,
+        sub_steps=step.sub_steps,
+        is_callback_step=step.is_callback_step,
+        is_retry_step=step.is_retry_step,
+    )
 
 
 def _create_endpoint_step(key: str = DEFAULT_CALLBACK_ROUTE_KEY) -> StepFunc:
@@ -542,10 +760,11 @@ def callback_step(
     create_endpoint_step = step(f"{name} - Create endpoint")(_create_endpoint_step(key=callback_route_key))
     await_step = _awaitstep(f"{name} - Await callback", result_key=result_key, timeout=timeout)
     cleanup_step = step(f"{name} - Cleanup callback step")(lambda: {"__remove_keys": [CALLBACK_TOKEN_KEY]})
-    return step_group(
+    return _step_group(
         name=name,
         steps=begin >> create_endpoint_step >> action_step >> await_step >> validate_step >> cleanup_step,
         importance=importance,
+        is_callback_step=True,
     )
 
 
@@ -579,35 +798,52 @@ def conditional(p: Callable[[State], bool]) -> Callable[..., StepList]:
         else:
             steps = steps_or_func
 
-        def wrap(step: Step) -> Step:
+        def wrapped(step: Step) -> Callable[[State], Process]:
             @functools.wraps(step)
             def wrapper(state: State) -> Process:
-                return step(state) if p(state) else Skipped(state)
+                # A step group that a pause stopped in between continues, it is not entered again.
+                continues_group = step.sub_steps is not None and _marks_step_group_in_progress(state, step.name)
+                return step(state) if continues_group or p(state) else Skipped(state)
 
-            return make_step_function(wrapper, step.name, step.form, step.assignee, importance=step.importance)
+            return wrapper
 
-        return steps.map(wrap)
+        return steps.map(lambda step: _rewrap_step(step, wrapped))
 
     return _conditional
 
 
 def steplens(get: Callable[[State], State], set: Callable[[State], Callable[[State], State]]) -> Callable[[Step], Step]:
-    """Update a step list to zoom its input state using get and update its output state using set."""
+    """Update a step list to zoom its input state using get and update its output state using set.
 
-    def wrap(step: Step) -> Step:
+    Raises:
+        ValueError: If the step is a parallel step (``parallel`` or ``map_parallel``). A lens around one is not
+            supported; :func:`focussteps` goes through here as well.
+    """
+
+    def wrapped(step: Step) -> Callable[[State], Process]:
         @functools.wraps(step)
         def wrapper(state: State) -> Process:
             sub_state = get(state)
 
             result: Process = step(sub_state)
 
+            # The setter must not nest the pause marker of a step group under the lens' key (see `ENGINE_PAUSED_KEY`),
+            # where no step loop would find it: take it off, apply the setter, put it back.
+            paused = is_paused(result)
+            result = _without_engine_paused(result) if paused else result
             if result.isfailed() or result.iswaiting():
                 return result
-            return result.map(set(state))
+            result = result.map(set(state))
+            return _with_engine_paused(result) if paused else result
 
-        return make_step_function(wrapper, step.name, step.form, step.assignee, importance=step.importance)
+        return wrapper
 
-    return wrap
+    def zoom(step: Step) -> Step:
+        if step.branching is not None:
+            raise _nested_parallel_step_error(step, "a lens")
+        return _rewrap_step(step, wrapped)
+
+    return zoom
 
 
 def focussteps(key: str) -> Callable[[Step | StepList], StepList]:
@@ -729,12 +965,67 @@ class ProcessStatus(strEnum):
     SUSPENDED = "suspended"
     WAITING = "waiting"
     AWAITING_CALLBACK = "awaiting_callback"
+    # The branches of a parallel step are running. No resume path picks up a process in this status: it continues
+    # when they have finished, unless it is aborted.
+    AWAITING_BRANCHES = "awaiting_branches"
     ABORTED = "aborted"
     FAILED = "failed"
     API_UNAVAILABLE = "api_unavailable"
     INCONSISTENT_DATA = "inconsistent_data"
     COMPLETED = "completed"
     RESUMED = "resumed"
+
+
+#: The statuses of a process that is finished: nothing resumes or continues it any more.
+TERMINAL_PROCESS_STATUSES = frozenset(
+    {
+        ProcessStatus.COMPLETED,
+        ProcessStatus.FAILED,
+        ProcessStatus.INCONSISTENT_DATA,
+        ProcessStatus.API_UNAVAILABLE,
+        ProcessStatus.ABORTED,
+    }
+)
+
+#: The statuses of a process that was stopped by a user or ran to its end: it was aborted, or it completed.
+STOPPED_PROCESS_STATUSES = frozenset({ProcessStatus.ABORTED, ProcessStatus.COMPLETED})
+
+
+@strawberry.enum(name="BranchKind", graphql_name_from="value")
+class BranchKind(strEnum):
+    """Kind of step that fans out into child steps; stored in ``ProcessStepTable.branch_kind``."""
+
+    PARALLEL = "parallel"
+    MAP_PARALLEL = "map_parallel"
+
+
+@dataclass(frozen=True)
+class BranchSpec:
+    """The structure of a step that fans out into child steps, exposed as :attr:`Step.branching`.
+
+    It holds only the structure, not how the branches run: execution options such as the ``map_parallel`` items key
+    live in the step function that the DSL builds.
+
+    Args:
+        name: Group name of the branching step, used to look the step up when a branch is retried or resumed.
+        kind: The kind of fan-out.
+        branches: The step lists that run per branch. Template kinds (``MAP_PARALLEL``, and later ``LOOP``) hold the
+            single template they run for every item.
+    """
+
+    name: str
+    kind: BranchKind
+    branches: tuple[StepList, ...]
+
+    def reconstruct_branch(self, branch_index: int) -> StepList:
+        """Return the step list to run for ``branch_index``.
+
+        Raises:
+            IndexError: If ``branch_index`` is out of range, which only a non-template kind can be.
+        """
+        if self.kind == BranchKind.MAP_PARALLEL:
+            return self.branches[0]
+        return self.branches[branch_index]
 
 
 class StepStatus(strEnum):
@@ -1612,52 +1903,154 @@ def capture_workflow_failure(err: Any) -> None:
             pass
 
 
+def is_paused(process: Process) -> bool:
+    """Test whether a step loop stopped because the workflow engine is paused: the process carries `ENGINE_PAUSED_KEY`.
+
+    >>> is_paused(Success({}))
+    False
+
+    >>> is_paused(Success({ENGINE_PAUSED_KEY: True}))
+    True
+
+    >>> is_paused(Failed(ValueError("not a dict state")))
+    False
+    """
+    state = process.unwrap()
+    return isinstance(state, dict) and bool(state.get(ENGINE_PAUSED_KEY))
+
+
+def _marks_step_group_in_progress(state: State, group_name: str) -> bool:
+    """Test whether ``state`` is that of the step group ``group_name`` between its first and its last sub-step.
+
+    The first sub-step of a group adds ``__step_group`` to the state, and each one sets ``__sub_step``. The last
+    sub-step removes both. The key must name ``group_name``: a later step can carry the marker of another group on.
+
+    >>> _marks_step_group_in_progress({"__step_group": "Group", "__sub_step": "Group - Enter"}, "Group")
+    True
+
+    >>> _marks_step_group_in_progress({"__step_group": "Other group", "__sub_step": "Other group - Enter"}, "Group")
+    False
+
+    >>> _marks_step_group_in_progress({"__sub_step": "Group - Enter"}, "Group")
+    False
+    """
+    return state.get("__step_group") == group_name and "__sub_step" in state
+
+
+def is_step_group_in_progress(process: Process, step_: Step) -> bool:
+    """Test whether ``process``, the row of ``step_``, is that of a step group whose last sub-step did not run yet.
+
+    A group that a pause stopped in between continues after its ``__sub_step`` when it runs again. A group that
+    failed, suspended or awaits a callback is not in progress: a retry or a resume handles those. ``step_`` must be a
+    step group and the marker in the row must name it, so a row of a plain step, or of another group, that carries the
+    marker is not taken for the group.
+
+    >>> group = step_group("Group", begin >> step("Group - sub step")(dict))
+    >>> in_progress = {"__step_group": "Group", "__sub_step": "Group - Enter"}
+
+    >>> is_step_group_in_progress(Success(in_progress), group)
+    True
+
+    >>> is_step_group_in_progress(Skipped(in_progress), group)
+    True
+
+    >>> is_step_group_in_progress(Success({"a": 1}), group)
+    False
+
+    >>> is_step_group_in_progress(Suspend(in_progress), group)
+    False
+
+    >>> is_step_group_in_progress(Success(in_progress), step("Group")(dict))
+    False
+    """
+    return (
+        (process.issuccess() or process.isskipped())
+        and step_.sub_steps is not None
+        and _marks_step_group_in_progress(process.unwrap(), step_.name)
+    )
+
+
+def _can_run_next_step(process: Process) -> bool:
+    """Test whether a step loop runs the step after ``process``: it succeeded or was skipped, and is not paused.
+
+    >>> _can_run_next_step(Skipped({}))
+    True
+
+    >>> _can_run_next_step(Success({ENGINE_PAUSED_KEY: True}))
+    False
+
+    >>> _can_run_next_step(Complete({}))
+    False
+    """
+    return not is_paused(process) and (process.issuccess() or process.isskipped())
+
+
+def _with_engine_paused(process: Process) -> Process:
+    """Return ``process`` with the pause marker that :func:`is_paused` tests for."""
+    return process.map(lambda s: s | {ENGINE_PAUSED_KEY: True})
+
+
+def _without_engine_paused(process: Process) -> Process:
+    """Return ``process`` without the pause marker that :func:`is_paused` tests for."""
+    return process.map(lambda s: {key: value for key, value in s.items() if key != ENGINE_PAUSED_KEY})
+
+
+def _exec_step(
+    process: Process,
+    step_: Step,
+    dblogstep: StepLogFuncInternal,
+    consolelogger: BoundLogger,
+) -> Process:
+    """Execute a single workflow step, returning the resulting Process."""
+    consolelogger = consolelogger.bind(step_name=step_.name)
+    mutationlogger = log_mutations(process.unwrap())
+
+    try:
+        with transactional(db, logger):
+            engine_status = get_engine_settings_table()
+            if engine_status.global_lock:
+                consolelogger.info(
+                    "Not executing Step as the workflow engine is Paused. Process will remain in state 'running'"
+                )
+                return _with_engine_paused(process)
+
+        process = process.map(lambda s: s | {"__last_step_started_at": nowtz().timestamp()})
+        step_result_process = process.execute_step(step_)
+    except Exception as e:
+        consolelogger.error("An exception occurred while executing the workflow step.", exc_info=e)
+        step_result_process = Failed(e)
+
+    # A step group whose sub-steps stopped on a pause returns the pause marker (see `ENGINE_PAUSED_KEY`). Its sub-steps
+    # logged their rows, so logging the group would complete its row, and so the group: return it as it is.
+    if is_paused(step_result_process):
+        return step_result_process
+
+    # Convert ErrorState to ErrorDict when Failed or Waiting before writing to the database
+    # as bare exceptions are not JSON serializable
+    result_to_log = step_result_process.on_failed(error_state_to_dict).on_waiting(error_state_to_dict)
+    result_to_log.on_success(mutationlogger).on_failed(log_workflow_failure).on_waiting(log_workflow_failure)
+
+    # Capture the original exception that caused the workflow to fail
+    step_result_process.on_failed(capture_workflow_failure)
+
+    with transactional(db, logger):
+        process = dblogstep(step_, result_to_log)
+    consolelogger.debug("Workflow step executed.", process_status=process.status)
+    return process
+
+
 def _exec_steps(steps: StepList, starting_process: Process, dblogstep: StepLogFuncInternal) -> Process:
-    """Execute the workflow steps one by one until a Process state other than Success or Skipped is reached."""
+    """Execute the workflow steps one by one until a Process state other than Success or Skipped is reached.
+
+    The loop also stops on the first step that was not executed because the workflow engine is paused, see
+    :func:`is_paused`. No later step is offered to the engine, even when the engine's lock is released meanwhile.
+    """
     consolelogger = cond_bind(logger, starting_process.unwrap(), "reporter", "created_by")
     process = starting_process
-    for step in steps:
-        # Check if we need to continue with the process
-        if not (process.issuccess() or process.isskipped()):
+    for step_ in steps:
+        if not _can_run_next_step(process):
             break
-
-        consolelogger = consolelogger.bind(step_name=step.name)
-
-        # Debug logging of step information
-        mutationlogger = log_mutations(process.unwrap())
-
-        # Execute step
-        try:
-            with transactional(db, logger):
-                engine_status = get_engine_settings_table()
-                if engine_status.global_lock:
-                    # Exiting from thread workflow engine is Paused or Pausing
-                    consolelogger.info(
-                        "Not executing Step as the workflow engine is Paused. Process will remain in state 'running'"
-                    )
-                    return process
-
-            process = process.map(lambda s: s | {"__last_step_started_at": nowtz().timestamp()})
-            step_result_process = process.execute_step(step)
-        except Exception as e:
-            consolelogger.error("An exception occurred while executing the workflow step.", exc_info=e)
-            step_result_process = Failed(e)
-
-        # write the new process state after the step execution to the database
-        # Convert ErrorState to ErrorDict when Failed or Waiting before writing to the database
-        # as bare exceptions are not JSON serializable
-        result_to_log = step_result_process.on_failed(error_state_to_dict).on_waiting(error_state_to_dict)
-        result_to_log.on_success(mutationlogger).on_failed(log_workflow_failure).on_waiting(log_workflow_failure)
-
-        # Capture the original exception that caused the workflow to fail
-        step_result_process.on_failed(capture_workflow_failure)
-
-        with transactional(db, logger):
-            process = dblogstep(step, result_to_log)
-        # If database logging failed, the workflow should fail. When it was successful just continue with the
-        # result of the executed step.
-        consolelogger.debug("Workflow step executed.", process_status=process.status)
-
+        process = _exec_step(process, step_, dblogstep, consolelogger)
     return process
 
 
@@ -1686,7 +2079,11 @@ def runwf(pstat: ProcessStat, logstep: StepLogFunc) -> Process:
     # This enables recursive step execution of sub steps with the same StepLogFunc.
     # Should probably be refactored at some point as contextvars is a kind of global state.
     step_log_fn_var.set(_logstep)
+    process_stat_var.set(pstat)
     executed_steps = _exec_steps(steps, next_state, _logstep)
+    # Strip the pause marker, see `ENGINE_PAUSED_KEY`
+    if is_paused(executed_steps):
+        executed_steps = _without_engine_paused(executed_steps)
     if executed_steps.overall_status == ProcessStatus.FAILED:
         invalidate_status_counts()
     return executed_steps
