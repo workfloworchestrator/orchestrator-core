@@ -34,13 +34,13 @@ authorizers = get_authorizers()
 logger = structlog.get_logger(__name__)
 
 
-@step("Clean up completed tasks older than TASK_LOG_RETENTION_DAYS")
+@step("Clean up completed and aborted tasks older than TASK_LOG_RETENTION_DAYS")
 def remove_tasks() -> State:
     cutoff = nowtz() - timedelta(days=app_settings.TASK_LOG_RETENTION_DAYS)
     tasks = db.session.scalars(
         select(ProcessTable)
         .filter(ProcessTable.is_task.is_(True))
-        .filter(ProcessTable.last_status == ProcessStatus.COMPLETED)
+        .filter(ProcessTable.last_status.in_([ProcessStatus.COMPLETED, ProcessStatus.ABORTED]))
         .filter(ProcessTable.last_modified_at <= cutoff)
     )
     count = 0

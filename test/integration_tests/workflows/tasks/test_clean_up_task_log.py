@@ -60,6 +60,22 @@ def task():
         steps=[generic_step],
         is_task=True,
     )
+    task_aborted_old = ProcessTable(
+        workflow_id=wf_old.workflow_id,
+        last_status=ProcessStatus.ABORTED,
+        last_step="Aborted task",
+        started_at=three_weeks_ago,
+        last_modified_at=two_weeks_ago,
+        is_task=True,
+    )
+    task_aborted_new = ProcessTable(
+        workflow_id=wf_new.workflow_id,
+        last_status=ProcessStatus.ABORTED,
+        last_step="Recently aborted task",
+        started_at=three_weeks_ago,
+        last_modified_at=nowtz(),
+        is_task=True,
+    )
     wf = WorkflowTable(workflow_id=uuid4(), name="nice process", description="nice process", target=Target.SYSTEM)
 
     process = ProcessTable(
@@ -71,7 +87,9 @@ def task():
         steps=[generic_step],
         is_task=False,
     )
-    db.session.add_all([wf_old, wf_new, wf, generic_step, task_old, task_new, process])
+    db.session.add_all(
+        [wf_old, wf_new, wf, generic_step, task_old, task_new, task_aborted_old, task_aborted_new, process]
+    )
     db.session.commit()
 
     from orchestrator.core.db.models import AiSearchIndex
@@ -107,7 +125,16 @@ def task():
         content_hash="50b5521b092f5d5d4add66add86de68549d47388c02e97cabc9e9696fba7320f",
         value_type=FieldType.BOOLEAN,
     )
-    db.session.add_all([search_index_old_1, search_index_old_2, non_matching_search_index])
+    aborted_search_index = AiSearchIndex(
+        entity_type=EntityType.PROCESS,
+        entity_id=task_aborted_old.process_id,
+        entity_title="task_clean_up_task",
+        path=Ltree("process.is_task"),
+        value="True",
+        content_hash="aborted-task-index",
+        value_type=FieldType.BOOLEAN,
+    )
+    db.session.add_all([search_index_old_1, search_index_old_2, non_matching_search_index, aborted_search_index])
     db.session.commit()
 
 
@@ -120,8 +147,8 @@ def test_remove_tasks(task):
     state = {
         "process_id": res["process_id"],
         "reporter": "john.doe",
-        "tasks_removed": 1,
-        "ai_search_index_rows_deleted": 2,
+        "tasks_removed": 2,
+        "ai_search_index_rows_deleted": 3,
     }
 
     from orchestrator.core.db.models import AiSearchIndex
@@ -133,13 +160,13 @@ def test_remove_tasks(task):
     assert len(ai_indexes) == 1
 
     assert_state(result, state)
-    assert len(res["deleted_process_id_list"]) == 1
+    assert len(res["deleted_process_id_list"]) == 2
 
     processes = db.session.scalars(select(ProcessTable)).all()
 
-    assert len(processes) == 3
+    assert len(processes) == 4
     assert sorted(p.workflow.name for p in processes) == sorted(
-        ["nice and new task", "nice process", "task_clean_up_tasks"]
+        ["nice and new task", "nice process", "task_clean_up_tasks", "nice and new task"]
     )
 
 
