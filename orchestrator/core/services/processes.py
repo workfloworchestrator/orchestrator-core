@@ -25,7 +25,6 @@ from deepmerge.merger import Merger
 from deprecated import deprecated
 from more_itertools import last
 from pytz import utc
-from requests.adapters import MaxRetryError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,8 +54,6 @@ from orchestrator.core.types import BroadcastFunc
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.utils.errors import (
-    ApiException,
-    InconsistentDataError,
     StartPredicateError,
     WorkflowNotAuthorizedError,
     WorkflowNotFoundError,
@@ -79,6 +76,7 @@ from orchestrator.core.workflow import (
     RunPredicatePass,
     Step,
     StepList,
+    StepStatus,
     Success,
     Workflow,
     abort_wf,
@@ -88,6 +86,7 @@ from orchestrator.core.workflow import (
 from orchestrator.core.workflow import Process as WFProcess
 from orchestrator.core.workflows import get_workflow
 from orchestrator.core.workflows.removed_workflow import removed_workflow
+from orchestrator.core.workflows.status_machine import can_transition, next_status, step_event
 from orchestrator.core.workflows.utils import MODIFY_VALIDATED_KEYS, ensure_validated_keys_unchanged
 from pydantic_forms.core import post_form
 from pydantic_forms.exceptions import FormValidationError
@@ -240,14 +239,8 @@ def _default_process_func(p: ProcessTable, process_state: WFProcess) -> ProcessT
     """Default behaviour for setting the `last_status` and Assignee of a process."""
     step_state: State = process_state.unwrap()
     if process_state.isfailed() and p.is_task:
-        # Check if we need a special failed status:
-        match step_state.get("class"):
-            case InconsistentDataError.__name__:
-                p.last_status = ProcessStatus.INCONSISTENT_DATA
-            case MaxRetryError.__name__ | ApiException.__name__:
-                p.last_status = ProcessStatus.API_UNAVAILABLE
-            case _:
-                p.last_status = ProcessStatus.FAILED
+        # A failed task gets a special failed status, depending on the class of its error
+        p.last_status = next_status(p.last_status, step_event(StepStatus.FAILED), error_class=step_state.get("class"))
 
     return p
 
@@ -265,7 +258,7 @@ def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> P
         raise ValueError(f"Failed to write step to process: process with PID {process_id} not found") from e
 
     p.last_step = step.name
-    p.last_status = process_state.overall_status
+    p.last_status = next_status(p.last_status, step_event(process_state.status))
     p.assignee = step.assignee
 
     step_state: State = process_state.unwrap()
@@ -724,19 +717,12 @@ def restart_process(
     return start_func(pstat, user=user, broadcast_func=broadcast_func)
 
 
-RESUMABLE_STATUSES = (
-    ProcessStatus.SUSPENDED,  # Can be resumed
-    ProcessStatus.WAITING,  # Can be retried
-    ProcessStatus.AWAITING_CALLBACK,  # Can be resumed
-    ProcessStatus.FAILED,  # Can be retried
-    ProcessStatus.API_UNAVAILABLE,  # subtype of FAILED
-    ProcessStatus.INCONSISTENT_DATA,  # subtype of FAILED
-    ProcessStatus.RESUMED,  # re-resume stuck process
-)
+#: Statuses a process can be resumed or retried from, derived from the `resume` event of `ProcessStatusMachine`.
+RESUMABLE_STATUSES = tuple(status for status in ProcessStatus if can_transition(status, "resume"))
 
 
 def can_be_resumed(status: ProcessStatus) -> bool:
-    return status in RESUMABLE_STATUSES
+    return can_transition(status, "resume")
 
 
 def resume_process(
@@ -791,7 +777,7 @@ def callback_token_matches(token_from_state: object, token: object) -> bool:
         compared as UTF-8 bytes because ``secrets.compare_digest`` raises TypeError for non-ASCII ``str`` input.
     """
     match (token_from_state, token):
-        case (str() as expected, str() as supplied):
+        case (str(expected), str(supplied)):
             return secrets.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
         case _:
             return False
@@ -977,6 +963,29 @@ def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
     return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
 
 
+def _resume_if_unchanged(
+    process_id: UUID,
+    user_name: str,
+    authorized: ProcessResumeSnapshot | None,
+    broadcast_func: Callable | None,
+) -> None:
+    """Resume a process, unless it changed since `authorized` was taken or was picked up by something else."""
+    process = _get_process(process_id)
+    snapshot = resume_snapshot(process)
+    if snapshot != authorized:
+        logger.warning(
+            "Cannot resume a process that changed after authorization",
+            process_id=process_id,
+            authorized=authorized,
+            current=snapshot,
+        )
+    elif not can_transition(process.last_status, "bulk_resume"):
+        # Process has been picked up by something else after the user was authorized to resume it
+        logger.info(f"Cannot resume a {process.last_status.lower()} process", process_id=process_id)
+    else:
+        resume_process(process, user=user_name, broadcast_func=broadcast_func)
+
+
 async def _async_resume_processes(
     processes: Sequence[ProcessTable],
     user_name: str,
@@ -1007,23 +1016,7 @@ async def _async_resume_processes(
         try:
             for _proc in processes:
                 try:
-                    process = _get_process(_proc.process_id)
-                    if (snapshot := resume_snapshot(process)) != authorized.get(_proc.process_id):
-                        # Process has changed since the user was authorized to resume it
-                        logger.warning(
-                            "Cannot resume a process that changed after authorization",
-                            process_id=_proc.process_id,
-                            authorized=authorized.get(_proc.process_id),
-                            current=snapshot,
-                        )
-                    elif process.last_status == ProcessStatus.RUNNING:
-                        # Process has been started by something else in the meantime
-                        logger.info("Cannot resume a running process", process_id=_proc.process_id)
-                    elif process.last_status == ProcessStatus.RESUMED:
-                        # Process has been resumed by something else in the meantime
-                        logger.info("Cannot resume a resumed process", process_id=_proc.process_id)
-                    else:
-                        resume_process(process, user=user_name, broadcast_func=broadcast_func)
+                    _resume_if_unchanged(_proc.process_id, user_name, authorized.get(_proc.process_id), broadcast_func)
                 except Exception:
                     logger.exception("Failed to resume process", process_id=_proc.process_id)
             logger.info("Completed resuming processes")
@@ -1155,7 +1148,7 @@ def marshall_processes(engine_settings: EngineSettingsTable, new_global_lock: bo
 
             # Resume all the running processes
             for process in _get_running_processes():
-                set_process_status(process, ProcessStatus.RESUMED)
+                set_process_status(process, next_status(process.last_status, "restart"))
                 resume_process(process, user=SYSTEM_USER)
 
         elif not engine_settings.global_lock and new_global_lock:
