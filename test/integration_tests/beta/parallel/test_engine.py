@@ -1953,6 +1953,26 @@ def test_branch_task_runs_only_when_no_other_worker_holds_the_lock_of_its_branch
         assert resume_calls.process_ids == []
 
 
+def test_branch_task_that_finds_the_lock_taken_leaves_no_open_transaction():
+    """A task that does nothing because the lock is taken ends a transaction that an earlier task left open."""
+    wf, _ = _locked_branch_workflow([])
+    with _worker_branch_environment("worker_lock_taken_wf", wf=wf):
+        # given: another worker holds the lock, and the session is in a transaction
+        pstat = create_process("worker_lock_taken_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+        db.session.commit()
+        db.session.execute(text("SELECT 1"))
+        assert db.session.in_transaction()
+
+        # when
+        with branch_lock(fork_step.step_id, 0) as lock:
+            assert lock is not None
+            _run_branch_of(pstat, fork_step, 0)
+
+        # then
+        assert not db.session.in_transaction()
+
+
 def test_branch_task_delivered_again_while_a_step_of_the_branch_runs_does_nothing():
     """The worker holds the lock of its branch while a step runs: a second delivery then runs no step."""
     calls: list[str] = []

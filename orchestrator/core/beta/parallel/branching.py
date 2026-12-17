@@ -531,8 +531,9 @@ def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
     A step group that goes on after a Resumed row updates its own row, so the Resumed row stays the latest row of a
     branch that failed in that group. That branch has ended and waits for no task.
     """
-    relations = _select_branch_relations(fork_step_id, branch_index)
-    return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
+    with transactional(db, logger):
+        relations = _select_branch_relations(fork_step_id, branch_index)
+        return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
 
 
 class _ProgressRow(NamedTuple):
@@ -650,34 +651,35 @@ def branch_position(fork_step_id: UUID, branch_index: int, branch: StepList) -> 
     Raises:
         ValueError: If the fork has no Start row for the branch, so there is nothing to run the branch with.
     """
-    # Get the rows of the latest attempt. These are the rows after the latest Start row. The latest row is first.
-    relations = _select_branch_relations(fork_step_id, branch_index)
-    attempt = list(itertools.takewhile(lambda rel: not _is_start_row(rel), relations))
-    if len(attempt) == len(relations):
-        raise ValueError(f"Fork step {fork_step_id} has no Start row for branch {branch_index}")
+    with transactional(db, logger):
+        # Get the rows of the latest attempt. These are the rows after the latest Start row. The latest row is first.
+        relations = _select_branch_relations(fork_step_id, branch_index)
+        attempt = list(itertools.takewhile(lambda rel: not _is_start_row(rel), relations))
+        if len(attempt) == len(relations):
+            raise ValueError(f"Fork step {fork_step_id} has no Start row for branch {branch_index}")
 
-    # Get the step rows of that attempt, without the markers. Then get the latest step row.
-    steps_done = len(steps := _step_relations(attempt))
-    latest_step = steps[0].child_step if steps else None
-    latest_process = Process.from_status(StepStatus(latest_step.status), latest_step.state) if latest_step else None
+        # Get the step rows of that attempt, without the markers. Then get the latest step row.
+        steps_done = len(steps := _step_relations(attempt))
+        latest_step = steps[0].child_step if steps else None
+        latest_process = Process.from_status(StepStatus(latest_step.status), latest_step.state) if latest_step else None
 
-    # Find if the latest step row is a step group that did not finish. The Done row is after the last step, thus no
-    # step of the branch has the position of the Done row.
-    step_of_latest_row = branch[steps_done - 1 : steps_done] if steps_done > 0 else []
-    in_progress = (
-        latest_process is not None
-        and bool(step_of_latest_row)
-        and is_step_group_in_progress(latest_process, step_of_latest_row[0])
-    )
+        # Find if the latest step row is a step group that did not finish. The Done row is after the last step, thus no
+        # step of the branch has the position of the Done row.
+        step_of_latest_row = branch[steps_done - 1 : steps_done] if steps_done > 0 else []
+        in_progress = (
+            latest_process is not None
+            and bool(step_of_latest_row)
+            and is_step_group_in_progress(latest_process, step_of_latest_row[0])
+        )
 
-    return BranchPosition(
-        _progress_of(relations),
-        latest_step.state if latest_step else relations[len(attempt)].seed_state,
-        steps_done - in_progress,
-        relations[0].order_id,
-        step_group_in_progress=in_progress,
-        latest_row_is_marker=_marker_of(relations[0]) is not None,
-    )
+        return BranchPosition(
+            _progress_of(relations),
+            latest_step.state if latest_step else relations[len(attempt)].seed_state,
+            steps_done - in_progress,
+            relations[0].order_id,
+            step_group_in_progress=in_progress,
+            latest_row_is_marker=_marker_of(relations[0]) is not None,
+        )
 
 
 def pending_branch_indices(fork_step_id: UUID, n_branches: int) -> list[int]:

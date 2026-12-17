@@ -139,15 +139,15 @@ def _resolve_parallel_step_from_db(fork_step_id: UUID, process_id: UUID) -> tupl
     """
     from orchestrator.core.workflows import get_workflow
 
-    parallel_group_name = db.session.scalar(
-        select(ProcessStepTable.name).where(ProcessStepTable.step_id == fork_step_id)
-    )
+    with transactional(db, logger):
+        parallel_group_name = db.session.scalar(
+            select(ProcessStepTable.name).where(ProcessStepTable.step_id == fork_step_id)
+        )
+        workflow_key = db.session.scalar(
+            select(WorkflowTable.name).join(ProcessTable.workflow).where(ProcessTable.process_id == process_id)
+        )
     if parallel_group_name is None:
         raise ValueError(f"Fork step {fork_step_id} not found")
-
-    workflow_key = db.session.scalar(
-        select(WorkflowTable.name).join(ProcessTable.workflow).where(ProcessTable.process_id == process_id)
-    )
     if workflow_key is None:
         raise ValueError(f"Process {process_id} not found")
 
@@ -228,6 +228,8 @@ def run_branch(*, process_id: UUID, fork_step_id: UUID, branch_index: int, curre
     """
     with branch_lock(fork_step_id, branch_index) as lock:
         if lock is None:
+            # The session of the worker can still be in the transaction of an earlier task. End it here.
+            db.session.rollback()
             logger.info("Another worker runs the branch, this task does nothing", branch_index=branch_index)
             return
         run = _run_locked_branch(process_id, fork_step_id, branch_index, current_user, lock)
@@ -259,9 +261,12 @@ def _run_locked_branch(
         ValueError: If the fork step is unknown, or has no Start row for the branch.
     """
     db.session.rollback()
-    parallel_step, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
-    position = branch_position(fork_step_id, branch_index, branch)
-    if _process_was_stopped(process_id):
+    # One transaction for the reads that start the run.
+    with transactional(db, logger):
+        parallel_step, branch, wf = _resolve_branch_from_db(fork_step_id, process_id, branch_index)
+        position = branch_position(fork_step_id, branch_index, branch)
+        stopped = _process_was_stopped(process_id)
+    if stopped:
         logger.info(
             "The process was stopped, the branch does not run",
             branch_index=branch_index,
@@ -417,14 +422,16 @@ def _send_again(process_id: UUID, fork_step_id: UUID, branch_index: int, current
     :func:`orchestrator.core.beta.parallel.pause.resume_paused_branches`.
     """
     db.session.rollback()
-    is_task = db.session.scalar(select(ProcessTable.is_task).where(ProcessTable.process_id == process_id))
+    with transactional(db, logger):
+        is_task = db.session.scalar(select(ProcessTable.is_task).where(ProcessTable.process_id == process_id))
     logger.info("The branch is sent again", branch_index=branch_index)
     dispatch_branches(process_id, fork_step_id, current_user, bool(is_task), [branch_index])
 
 
 def _process_was_stopped(process_id: UUID) -> bool:
     """Return whether the process was aborted or has completed, from its status read again: its branches stop."""
-    status = db.session.scalar(select(ProcessTable.last_status).where(ProcessTable.process_id == process_id))
+    with transactional(db, logger):
+        status = db.session.scalar(select(ProcessTable.last_status).where(ProcessTable.process_id == process_id))
     return status in STOPPED_PROCESS_STATUSES
 
 
