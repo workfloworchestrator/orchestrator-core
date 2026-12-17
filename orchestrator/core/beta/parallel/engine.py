@@ -26,6 +26,7 @@ from orchestrator.core.beta.parallel.branching import create_fork_step, pending_
 from orchestrator.core.services.processes import fork_save_var
 from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
+    STEP_STARTED_AT_KEY,
     BranchSpec,
     Process,
     ProcessStat,
@@ -119,7 +120,7 @@ def exec_parallel_branches(
 
     # The step logger strips the start time of the step from the state it stores. The fork row and the branch
     # inputs are stored without going through it, so they leave the key out here.
-    stored_state = {key: value for key, value in initial_state.items() if key != "__last_step_started_at"}
+    stored_state = {key: value for key, value in initial_state.items() if key != STEP_STARTED_AT_KEY}
     fork_step_id = create_fork_step(
         process_id=process_id,
         name=branching.name,

@@ -73,6 +73,7 @@ from orchestrator.core.websocket import (
 from orchestrator.core.workflow import (
     CALLBACK_TOKEN_KEY,
     DEFAULT_CALLBACK_PROGRESS_KEY,
+    STEP_STARTED_AT_KEY,
     Failed,
     PredicateContext,
     ProcessStat,
@@ -365,6 +366,22 @@ class InternalStateKeys(NamedTuple):
     replaces_last_state: bool
 
 
+def set_step_times(step_row: ProcessStepTable, step_start_time: float | None) -> None:
+    """Set the start time and the completion time of the row of a step.
+
+    The start time comes from ``STEP_STARTED_AT_KEY``. A step without it, such as the Start step, starts when it
+    completes. Both times are set here, so the database default does not decide them: tests fail when steps share a
+    timestamp.
+
+    Args:
+        step_row: The row of the step.
+        step_start_time: The start time of the step as a timestamp, or ``None``.
+    """
+    now = nowtz()
+    step_row.started_at = datetime.fromtimestamp(step_start_time, tz=utc) if step_start_time else now
+    step_row.completed_at = now
+
+
 def pop_internal_state_keys(state: State, default_step_name: str) -> InternalStateKeys:
     """Remove the internal keys that customise how a step is logged from ``state``, and return their values.
 
@@ -417,7 +434,7 @@ def _get_current_step_to_update(
 
     # We don't have __last_step_started in __remove_keys because the way __remove_keys is populated appears like it would overwrite
     # what's put there in the step decorator in certain cases (step groups and callback steps)
-    step_start_time = step_state.pop("__last_step_started_at", None)
+    step_start_time = step_state.pop(STEP_STARTED_AT_KEY, None)
 
     if process_state.isfailed() or process_state.iswaiting():
         # A fork row waits for its branches by itself; the Waiting result of the parallel step is not a repeated
@@ -468,12 +485,7 @@ def _get_current_step_to_update(
     # the fork step after its child branch rows in the UI, which orders by completed_at.
     is_fork_step = current_step.branch_kind is not None
     if not is_fork_step:
-        # Since the Start step does not have a __last_step_started_at in it's state, we effectively assume it is instantaneous.
-        now = nowtz()
-        current_step.started_at = datetime.fromtimestamp(step_start_time or now.timestamp(), tz=utc)
-        # Always explicitly set this instead of leaving it to the database to prevent failing tests
-        # Test will fail if multiple steps have the same timestamp
-        current_step.completed_at = now
+        set_step_times(current_step, step_start_time)
     return current_step
 
 

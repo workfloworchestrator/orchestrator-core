@@ -193,7 +193,17 @@ def test_waiting():
 
     assert [
         ("Step 1", Success({"steps": [1], "__last_step_started_at": mock.ANY})),
-        ("Waiting step", Waiting({"class": "ValueError", "error": "Failure Message", "traceback": mock.ANY})),
+        (
+            "Waiting step",
+            Waiting(
+                {
+                    "class": "ValueError",
+                    "error": "Failure Message",
+                    "traceback": mock.ANY,
+                    "__last_step_started_at": mock.ANY,
+                }
+            ),
+        ),
     ] == log
 
 
@@ -282,7 +292,17 @@ def test_failed_step():
     assert extract_error(result) == "Failure Message"
     assert [
         ("Start", Success({"name": "init-state", "__last_step_started_at": mock.ANY})),
-        ("Fail", Failed({"class": "ValueError", "error": "Failure Message", "traceback": mock.ANY})),
+        (
+            "Fail",
+            Failed(
+                {
+                    "class": "ValueError",
+                    "error": "Failure Message",
+                    "traceback": mock.ANY,
+                    "__last_step_started_at": mock.ANY,
+                }
+            ),
+        ),
     ] == log
 
 

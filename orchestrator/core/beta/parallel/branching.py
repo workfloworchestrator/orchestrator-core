@@ -34,11 +34,12 @@ from sqlalchemy.orm import contains_eager, joinedload
 from orchestrator.core.db import ProcessStepTable, db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.db.models import BRANCH_POSITION_CONSTRAINT_NAME, ProcessStepRelationTable
-from orchestrator.core.services.processes import pop_internal_state_keys
+from orchestrator.core.services.processes import pop_internal_state_keys, set_step_times
 from orchestrator.core.types import ErrorDict
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.utils.errors import error_state_to_dict
 from orchestrator.core.workflow import (
+    STEP_STARTED_AT_KEY,
     BranchKind,
     Complete,
     Failed,
@@ -239,7 +240,7 @@ def make_branch_dblogstep(
     """
     latest_order_id_written = latest_order_id
 
-    def replace_latest_row(p: Process, state: State, importance: str) -> Process | None:
+    def replace_latest_row(p: Process, state: State, importance: str, step_start_time: float | None) -> Process | None:
         latest_relation = _latest_branch_relation(parent_step_id, branch_index)
         if latest_relation.order_id != latest_order_id_written:
             raise BranchPositionChangedError(
@@ -252,7 +253,11 @@ def make_branch_dblogstep(
         child_step.status = p.status
         child_step.state = state
         child_step.importance = importance
-        child_step.completed_at = nowtz()
+        previous_start = child_step.started_at
+        set_step_times(child_step, step_start_time)
+        # A step group that resumes has a new start time. The row keeps its earlier start time.
+        if previous_start is not None:
+            child_step.started_at = min(previous_start, child_step.started_at)
         db.session.flush()
         return p.__class__(child_step.state)
 
@@ -261,7 +266,9 @@ def make_branch_dblogstep(
         state = p.unwrap()
         step_name, importance_override, replaces_latest_row = pop_internal_state_keys(state, step_.name)
         importance = importance_override or step_.importance
-        if replaces_latest_row and (replaced := replace_latest_row(p, state, importance)) is not None:
+        # The step logger of the main log pops this key as well. The row must not store it.
+        step_start_time = state.pop(STEP_STARTED_AT_KEY, None)
+        if replaces_latest_row and (replaced := replace_latest_row(p, state, importance, step_start_time)) is not None:
             return replaced
 
         order_id = latest_order_id_written + 1
@@ -273,6 +280,7 @@ def make_branch_dblogstep(
             state=state,
             created_by=current_user,
         )
+        set_step_times(child_step, step_start_time)
         db.session.add(child_step)
         db.session.flush()
         db.session.add(

@@ -1861,7 +1861,7 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
         pstat = create_process("worker_last_step_wf", [{}])
         state = pstat.state.unwrap()
         fork_step = _make_fork_step(pstat.process_id, "Worker join group", 2, state)
-        last_state = state | {"a1": "done", "__last_step_started_at": 1234.5}
+        last_state = state | {"a1": "done"}
         _make_branch_row(fork_step, 0, StepStatus.SUCCESS, branch_a_step1.name, last_state)
 
         # when
@@ -1872,7 +1872,6 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
         assert [row.name for row in rows] == [
             branch_step_name(0, name) for name in ("Start", branch_a_step1.name, "Done")
         ]
-        assert rows[-2].state["__last_step_started_at"] == 1234.5
         assert rows[-1].state == rows[-2].state
         assert rows[-1].status == StepStatus.COMPLETE
         assert db.session.get_one(ProcessStepTable, fork_step.step_id).branches_completed == 1
