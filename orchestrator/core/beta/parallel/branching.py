@@ -545,7 +545,9 @@ def _select_progress_rows(fork_step_id: UUID) -> Sequence[_ProgressRow]:
     row is a step. The database picks them, and reads from them only their status, the marker of their state and
     whether their relation row has a seed, so neither the state nor the seed of any row is sent.
     """
+    # The marker of a Paused or a Resumed row, as text. It is NULL for the row of a step.
     marker = ProcessStepTable.state[BRANCH_MARKER_KEY].astext
+    # Rank the rows of each branch of the fork, latest first. The query does not send the state or the seed of a row.
     ranked = (
         select(
             ProcessStepRelationTable.branch_index,
@@ -553,10 +555,14 @@ def _select_progress_rows(fork_step_id: UUID) -> Sequence[_ProgressRow]:
             ProcessStepRelationTable.child_step_id.label("step_id"),
             ProcessStepTable.status,
             marker.label("marker"),
+            # Only the Start row of a branch has a seed.
             ProcessStepRelationTable.seed_state.isnot(None).label("is_start"),
+            # The value is 1 for the latest row of the branch. That row can be a marker or a step.
             func.row_number()
             .over(partition_by=ProcessStepRelationTable.branch_index, order_by=ProcessStepRelationTable.order_id.desc())
             .label("latest"),
+            # The rows of a branch are in two groups: markers and steps. The query ranks each group separately.
+            # The value is 1 for the latest marker row and for the latest step row.
             func.row_number()
             .over(
                 partition_by=[ProcessStepRelationTable.branch_index, marker.is_(None)],
@@ -568,6 +574,7 @@ def _select_progress_rows(fork_step_id: UUID) -> Sequence[_ProgressRow]:
         .where(ProcessStepRelationTable.parent_step_id == fork_step_id)
         .subquery()
     )
+    # For each branch, keep the latest row and the latest step row. These can be the same row.
     stmt = (
         select(ranked.c.branch_index, ranked.c.step_id, ranked.c.status, ranked.c.marker, ranked.c.is_start)
         .where(or_(ranked.c.latest == 1, and_(ranked.c.marker.is_(None), ranked.c.latest_of_its_kind == 1)))
@@ -635,20 +642,26 @@ def branch_position(fork_step_id: UUID, branch_index: int, branch: StepList) -> 
     Raises:
         ValueError: If the fork has no Start row for the branch, so there is nothing to run the branch with.
     """
+    # Get the rows of the latest attempt. These are the rows after the latest Start row. The latest row is first.
     relations = _select_branch_relations(fork_step_id, branch_index)
     attempt = list(itertools.takewhile(lambda rel: not _is_start_row(rel), relations))
     if len(attempt) == len(relations):
         raise ValueError(f"Fork step {fork_step_id} has no Start row for branch {branch_index}")
+
+    # Get the step rows of that attempt, without the markers. Then get the latest step row.
     steps_done = len(steps := _step_relations(attempt))
     latest_step = steps[0].child_step if steps else None
     latest_process = Process.from_status(StepStatus(latest_step.status), latest_step.state) if latest_step else None
-    # The Done row is at the position after the last step: no step of the branch has it
+
+    # Find if the latest step row is a step group that did not finish. The Done row is after the last step, thus no
+    # step of the branch has the position of the Done row.
     step_of_latest_row = branch[steps_done - 1 : steps_done] if steps_done > 0 else []
     in_progress = (
         latest_process is not None
         and bool(step_of_latest_row)
         and is_step_group_in_progress(latest_process, step_of_latest_row[0])
     )
+
     return BranchPosition(
         _progress_of(relations),
         latest_step.state if latest_step else relations[len(attempt)].seed_state,
@@ -675,6 +688,38 @@ def pending_branch_indices(fork_step_id: UUID, n_branches: int) -> list[int]:
         for branch_index in range(n_branches)
         if branch_index not in progress or not progress[branch_index][0].is_finished
     ]
+
+
+def _inherited_branch_relations(
+    process_id: UUID, name: str, branch_kind: BranchKind, n_branches: int
+) -> list[ProcessStepRelationTable]:
+    """Return the relation rows that a new fork of a parallel step inherits from its latest failed fork.
+
+    Those are all rows of the branches that ended with their Done row in that fork, as they were recorded there: the
+    latest step of each branch determines its result, and the earlier ones are its history. Only a branch the new
+    attempt still has (``n_branches``) is inherited. Without a failed fork there is nothing to inherit.
+    """
+    prior_failed_id = db.session.scalars(
+        select(ProcessStepTable.step_id)
+        .where(
+            ProcessStepTable.process_id == process_id,
+            ProcessStepTable.name == name,
+            ProcessStepTable.branch_kind == branch_kind,
+            ProcessStepTable.status == StepStatus.FAILED,
+        )
+        .order_by(ProcessStepTable.completed_at.desc())
+        .limit(1)
+    ).first()
+    if prior_failed_id is None:
+        return []
+
+    relations = _select_branch_relations(prior_failed_id)
+    done_branches = {
+        idx
+        for idx, history in _branch_histories(relations).items()
+        if idx < n_branches and _progress_of(history) is BranchProgress.DONE
+    }
+    return [rel for rel in relations if rel.branch_index in done_branches]
 
 
 def create_fork_step(
@@ -713,33 +758,8 @@ def create_fork_step(
     Returns the fork step_id (not the ORM object) to avoid stale-object issues.
     """
     with db.database_scope():
-        prior_failed_id = db.session.scalars(
-            select(ProcessStepTable.step_id)
-            .where(
-                ProcessStepTable.process_id == process_id,
-                ProcessStepTable.name == name,
-                ProcessStepTable.branch_kind == branch_kind,
-                ProcessStepTable.status == StepStatus.FAILED,
-            )
-            .order_by(ProcessStepTable.completed_at.desc())
-            .limit(1)
-        ).first()
-
-        inherited_branches: set[int] = set()
-        inherited_relations: list[ProcessStepRelationTable] = []
-        if prior_failed_id is not None:
-            # Re-inherit the steps of the branches that succeeded in the prior fork, as they were recorded there: the
-            # latest step of each branch determines its result, and the earlier ones are its history. One query reads
-            # the relations; each copy keeps its own order_id, which is part of the primary key, so the copy order
-            # doesn't matter.
-            relations = _select_branch_relations(prior_failed_id)
-            inherited_branches = {
-                idx
-                for idx, history in _branch_histories(relations).items()
-                if idx < n_branches and _progress_of(history) is BranchProgress.DONE
-            }
-            inherited_relations = [rel for rel in relations if rel.branch_index in inherited_branches]
-
+        inherited_relations = _inherited_branch_relations(process_id, name, branch_kind, n_branches)
+        inherited_branches = {rel.branch_index for rel in inherited_relations}
         pending_branches = [idx for idx in range(n_branches) if idx not in inherited_branches]
         now = nowtz()
         fork_step = ProcessStepTable(
@@ -757,6 +777,8 @@ def create_fork_step(
         db.session.add(fork_step)
         db.session.flush()
 
+        # Each copy keeps its order_id. The order_id is part of the primary key, thus the sequence of the copies is not
+        # important.
         db.session.add_all(
             ProcessStepRelationTable(
                 parent_step_id=fork_step.step_id,
