@@ -32,6 +32,9 @@ from orchestrator.core.db import (
     SubscriptionTable,
     db,
 )
+from orchestrator.core.db.models import AiSearchIndex
+from orchestrator.core.search.core.types import EntityType
+from orchestrator.core.search.indexing import run_indexing_for_entity
 from orchestrator.core.security import authenticate
 from orchestrator.core.services.processes import (
     RESUME_WORKFLOW_REMOVED_ERROR_MSG,
@@ -212,6 +215,24 @@ def test_delete_process_task(responses, test_client, started_process):
 def test_delete_process_404(test_client, started_process):
     response = test_client.delete(f"/api/processes/{uuid4()}")
     assert HTTPStatus.NOT_FOUND == response.status_code
+
+
+def _index_row_count(process_id):
+    return len(db.session.scalars(select(AiSearchIndex).where(AiSearchIndex.entity_id == process_id)).all())
+
+
+@pytest.mark.usefixtures("committing_db_session")
+def test_delete_process_task_removes_it_from_search_index(test_client, started_process):
+    process = db.session.get(ProcessTable, started_process)
+    process.is_task = True
+    db.session.commit()
+    run_indexing_for_entity(EntityType.PROCESS, str(started_process))
+    assert _index_row_count(started_process) > 0
+
+    response = test_client.delete(f"/api/processes/{started_process}")
+
+    assert HTTPStatus.NO_CONTENT == response.status_code
+    assert _index_row_count(started_process) == 0
 
 
 @pytest.mark.timeout(30)
@@ -1672,6 +1693,22 @@ def test_bulk_action_does_not_read_step_history(test_client, mocked_processes_re
     assert response.status_code == HTTPStatus.OK
     assert response.json()["count"] == len(process_ids)
     assert not step_selects, f"Unexpected step history queries: {step_selects}"
+
+
+@pytest.mark.usefixtures("committing_db_session")
+def test_bulk_delete_removes_only_the_deleted_processes_from_search_index(test_client, mocked_processes_resumeall):
+    deleted_ids = [mocked_processes_resumeall[0], mocked_processes_resumeall[2]]
+    kept_id = mocked_processes_resumeall[1]
+    db.session.commit()
+    [run_indexing_for_entity(EntityType.PROCESS, str(pid)) for pid in [*deleted_ids, kept_id]]
+    assert [_index_row_count(pid) > 0 for pid in [*deleted_ids, kept_id]] == [True, True, True]
+
+    response = test_client.post(
+        "/api/processes/bulk", json={"action": "delete", "process_ids": [str(pid) for pid in deleted_ids]}
+    )
+
+    assert HTTPStatus.OK == response.status_code
+    assert [_index_row_count(pid) > 0 for pid in [*deleted_ids, kept_id]] == [False, False, True]
 
 
 def test_bulk_abort(test_client, mocked_processes_resumeall):

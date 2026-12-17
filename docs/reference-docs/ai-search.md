@@ -138,7 +138,10 @@ on the next run. A plain re-index therefore embeds exactly the texts that are st
 
 **Cleanup.** The vectors of a chunk are written in the same transaction as the index rows that
 reference them. At the end of a full run of one entity type, which is a run that is not limited to one
-entity, the indexer deletes the embeddings of that type that no index row references anymore, for
+entity, the indexer first deletes the index rows of entities that don't have a source, so a database
+that already holds rows of deleted entities repairs itself. It does this in chunks of `chunk_size` entities
+through the same cleanup as the retry, described under **Stale rows**. It then deletes the embeddings of that
+type that no index row references anymore, for
 example after a field changed or an entity was removed. Runs for a single entity, such as the
 re-index on process exit, do not clean up, and neither does `--dry-run`. Embeddings of other entity
 types are left alone. Embeddings written by the same run are safe. An orphan that a concurrent run

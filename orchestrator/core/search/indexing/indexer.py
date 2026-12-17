@@ -21,11 +21,13 @@ from uuid import UUID
 
 import structlog
 from more_itertools import chunked
-from sqlalchemy import cast, delete, exists, select, text, tuple_
+from sqlalchemy import String, case, cast, delete, exists, select, text, tuple_
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.dialects.postgresql.dml import Insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db import db
@@ -34,7 +36,7 @@ from orchestrator.core.domain.context_cache import cache_subscription_models
 from orchestrator.core.search.core.embedding import EmbeddingIndexer, compute_embedding_hash
 from orchestrator.core.search.core.types import EmbeddingRecord, EntityType, ExtractedField, IndexableRecord
 from orchestrator.core.search.core.validators import is_uuid
-from orchestrator.core.search.indexing.registry import EntityConfig
+from orchestrator.core.search.indexing.registry import PG_UUID_PATTERN, EntityConfig
 from orchestrator.core.search.indexing.traverse import DatabaseEntity
 from orchestrator.core.settings import llm_settings
 
@@ -167,7 +169,8 @@ class Indexer:
             embedding calls.
         force_index (bool): If True, re-index all fields for each entity and re-embed every text.
         chunk_size (int): Number of entities to process per batch. Defaults to 1000.
-        cleanup_orphans (bool): If True, delete unreferenced embeddings after a full run of the entity type.
+        cleanup_orphans (bool): If True, after a full run of the entity type delete the index rows of entities
+            that don't have a source, then the embeddings that no index row references.
 
     Notes:
         - Non-dry-run runs open a write session and wrap each processed chunk in
@@ -199,8 +202,8 @@ class Indexer:
             (skip in dry_run).
         8) Commit transaction (auto on context exit).
         9) Repeat until the stream is exhausted.
-        10) Retry dropped entities once, then if `cleanup_orphans`, delete the embeddings
-            that no index row points at (skip in dry_run).
+        10) Retry dropped entities once, then if `cleanup_orphans`, delete the index rows of entities
+            that don't have a source, and the embeddings that no index row points at (skip in dry_run).
     """
 
     def __init__(
@@ -289,6 +292,7 @@ class Indexer:
                 total_records_processed += retry_processed
                 total_identical_records += retry_identical
 
+            self._cleanup_orphan_indexes(session)
             self._cleanup_orphan_embeddings(session)
 
         final_log_message = (
@@ -300,6 +304,33 @@ class Indexer:
             else f"Indexing done, {final_log_message}"
         )
         return total_records_processed
+
+    def _cleanup_orphan_indexes(self, session: Session | None) -> None:
+        """Delete the index rows of entities of this type whose source no longer exists.
+
+        A reindex only streams entities the source still has, so rows left behind by an entity that was
+        deleted without reindexing it were never revisited. A dry run only reports how many entities it
+        would clean up.
+        """
+        if not self.cleanup_orphans:
+            return
+        if session is None or self.dry_run:
+            with db.session.no_autoflush:
+                orphan_entity_ids = self._get_entity_ids_with_removed_sources(db.session)
+            self.logger.info(
+                "Dry run, would have deleted index rows of entities that have no source",
+                deleted=len(orphan_entity_ids),
+            )
+            return
+        with _maybe_begin(session, allow_borrow=False):
+            orphan_entity_ids = self._get_entity_ids_with_removed_sources(session)
+        deleted_entity_ids: set[str] = set()
+        # A loop, not a comprehension: each chunk runs in its own transaction.
+        for partition in chunked(orphan_entity_ids, self.chunk_size):
+            with _maybe_begin(session, allow_borrow=False):
+                deleted_entity_ids |= self._delete_rows_for_missing_entities(partition, session)
+        if deleted_entity_ids:
+            self.logger.info("Deleted index rows of entities that have no source", deleted=len(deleted_entity_ids))
 
     def _cleanup_orphan_embeddings(self, session: Session | None) -> None:
         if session is None or self.dry_run or not self.cleanup_orphans:
@@ -390,8 +421,8 @@ class Indexer:
 
         return processed, identical
 
-    def _delete_rows_for_missing_entities(self, entity_ids: list[str], session: Session) -> None:
-        """Delete the index rows of queued entities the source no longer returns.
+    def _delete_rows_for_missing_entities(self, entity_ids: list[str], session: Session) -> set[str]:
+        """Delete the index rows of queued entities the source no longer returns, and return their ids.
 
         The retry calls it late in the partition — after embedding — under the write lock. Ids that
         vanished mid-run would lose their cancelled deletes for good otherwise, and bulk reindexes
@@ -415,7 +446,7 @@ class Indexer:
           tracking it.
         """
         if not entity_ids:
-            return
+            return set()
         self._ensure_statement_fresh_isolation(session)
         acquire_search_index_write_lock(session, self.config.entity_kind)
         # Skip an id the canonical-spelling re-check below cannot match; see the docstring.
@@ -423,22 +454,42 @@ class Indexer:
             UUID(entity_id) for entity_id in entity_ids if is_uuid(entity_id) and str(UUID(entity_id)) == entity_id
         ]
         if not queued_ids:
-            return
-        # The config query keeps its filters (workflow soft delete included); casting the index UUID
-        # to the source pk's type lets UUID- and string-keyed sources compare like-for-like and keeps
-        # the source pk index usable.
-        pk_column = getattr(self.config.table, self.config.pk_name)
-        source_still_has = (
-            self.config.get_all_query(None)
-            .with_only_columns(pk_column)
-            .where(pk_column == cast(AiSearchIndex.entity_id, pk_column.type))
-        )
-        session.execute(
+            return set()
+        deleted = session.execute(
             delete(AiSearchIndex)
             .where(AiSearchIndex.entity_type == self.config.entity_kind.value)
             .where(AiSearchIndex.entity_id.in_(queued_ids))
-            .where(~exists(source_still_has))
+            .where(~self._source_has_index_row_entity())
+            .returning(AiSearchIndex.entity_id)
         )
+        return {str(entity_id) for entity_id in deleted.scalars()}
+
+    def _source_has_index_row_entity(self) -> ColumnElement[bool]:
+        """Correlated EXISTS: the source, filters included, still returns the entity of an index row.
+
+        A string pk is compared as a UUID, so a source id spelled differently (uppercase) still matches
+        the canonical id in the index.
+        """
+        pk_column = getattr(self.config.table, self.config.pk_name)
+        if isinstance(pk_column.type, String):
+            source_uuid = case((pk_column.op("~")(PG_UUID_PATTERN), cast(pk_column, postgresql.UUID)))
+            same_entity = source_uuid == AiSearchIndex.entity_id
+        else:
+            same_entity = pk_column == cast(AiSearchIndex.entity_id, pk_column.type)
+        return exists(self.config.get_all_query(None).with_only_columns(pk_column).where(same_entity))
+
+    def _get_entity_ids_with_removed_sources(self, session: Session) -> list[str]:
+        """The ids of entities of this type that still have index rows although their source was removed.
+
+        A reindex only streams entities the source still has, so these rows were never revisited.
+        """
+        removed_entities = session.scalars(
+            select(AiSearchIndex.entity_id)
+            .where(AiSearchIndex.entity_type == self.config.entity_kind.value)
+            .where(~self._source_has_index_row_entity())
+            .distinct()
+        ).all()
+        return list(map(str, removed_entities))
 
     def _process_chunk(
         self, entity_chunk: list[DatabaseEntity], session: Session | None = None
