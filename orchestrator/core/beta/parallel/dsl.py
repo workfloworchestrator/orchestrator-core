@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 import structlog
 
-from orchestrator.core.beta.parallel.engine import exec_parallel_branches
+from orchestrator.core.beta.parallel.engine import check_parallel_step_can_run, exec_parallel_branches
 from orchestrator.core.db import db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.utils.auth import Authorizer
@@ -221,6 +221,8 @@ def map_parallel(
             items = list(raw)
 
             if not items:
+                # An empty list never reaches the executor. Check the setup here, so a wrong setup shows on every run.
+                check_parallel_step_can_run(branching)
                 return Success(initial_state)
 
             # Build the seed of each item: a dict item is used as it is, any other item gets a wrapper.

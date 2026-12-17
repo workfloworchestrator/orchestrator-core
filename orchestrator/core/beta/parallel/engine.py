@@ -28,6 +28,7 @@ from orchestrator.core.settings import ExecutorType, app_settings
 from orchestrator.core.workflow import (
     BranchSpec,
     Process,
+    ProcessStat,
     Success,
     Waiting,
     _assert_parallel_step_is_visible,
@@ -40,12 +41,8 @@ class ParallelStepsUnsupportedError(Exception):
     """A parallel step ran on an executor that does not support parallel steps."""
 
 
-def exec_parallel_branches(
-    branching: BranchSpec,
-    initial_state: State,
-    item_seeds: list[State] | None = None,
-) -> Process:
-    """Create the fork step of ``branching`` and dispatch its branches to Celery workers.
+def check_parallel_step_can_run(branching: BranchSpec) -> ProcessStat:
+    """Check that ``branching`` can run here, and return the stat of the running process.
 
     The checks run in this order, so a rejected step never creates a fork row:
 
@@ -53,7 +50,42 @@ def exec_parallel_branches(
     2. A process must be running in this context.
     3. The step must be visible in the workflow's step tree (see :func:`_assert_parallel_step_is_visible`).
 
-    Only then is the fork step created and are the branches dispatched. Both are committed before the branch tasks
+    Args:
+        branching: The branching step to check.
+
+    Returns:
+        The stat of the process that runs the step.
+
+    Raises:
+        ParallelStepsUnsupportedError: If the executor is not the worker executor.
+        RuntimeError: If no process is running in this context.
+        ValueError: If the step is not visible in the workflow's step tree.
+    """
+    if app_settings.EXECUTOR != ExecutorType.WORKER:
+        raise ParallelStepsUnsupportedError(
+            f"Parallel steps need the worker executor ({ExecutorType.WORKER}), but the executor is "
+            f"'{app_settings.EXECUTOR}'."
+        )
+
+    pstat = process_stat_var.get(None)
+    if pstat is None:
+        raise RuntimeError("A parallel step needs a process, but none is running in this context.")
+
+    # Refuse to run a parallel step that the workflow's step tree walk cannot see. See
+    # _assert_parallel_step_is_visible for why that matters.
+    _assert_parallel_step_is_visible(pstat.workflow.steps, branching)
+    return pstat
+
+
+def exec_parallel_branches(
+    branching: BranchSpec,
+    initial_state: State,
+    item_seeds: list[State] | None = None,
+) -> Process:
+    """Create the fork step of ``branching`` and dispatch its branches to Celery workers.
+
+    :func:`check_parallel_step_can_run` runs first, so a rejected step never creates a fork row. Only then is the fork
+    step created and are the branches dispatched. Both are committed before the branch tasks
     are sent: a branch task reads its input from the database, not from its message. A failure while sending raises
     out of the step, so the step fails and the fork row stays unresolved.
 
@@ -79,24 +111,11 @@ def exec_parallel_branches(
         RuntimeError: If no process is running in this context.
         ValueError: If the step is not visible in the workflow's step tree.
     """
-    if app_settings.EXECUTOR != ExecutorType.WORKER:
-        raise ParallelStepsUnsupportedError(
-            f"Parallel steps need the worker executor ({ExecutorType.WORKER}), but the executor is "
-            f"'{app_settings.EXECUTOR}'."
-        )
-
-    pstat = process_stat_var.get(None)
-    if pstat is None:
-        raise RuntimeError("A parallel step needs a process, but none is running in this context.")
-
+    pstat = check_parallel_step_can_run(branching)
     process_id = pstat.process_id
     current_user = pstat.current_user
     # A template kind runs its one list per seed; the other kinds have one list per branch.
     n_branches = len(item_seeds) if item_seeds else len(branching.branches)
-
-    # Refuse to run a parallel step that the workflow's step tree walk cannot see. See
-    # _assert_parallel_step_is_visible for why that matters.
-    _assert_parallel_step_is_visible(pstat.workflow.steps, branching)
 
     # The step logger strips the start time of the step from the state it stores. The fork row and the branch
     # inputs are stored without going through it, so they leave the key out here.
