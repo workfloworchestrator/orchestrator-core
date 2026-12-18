@@ -52,6 +52,7 @@ from orchestrator.core.workflow import (
     conditional,
     inputstep,
     make_step_function,
+    process_stat_var,
     retrystep,
     step,
     step_group,
@@ -102,6 +103,30 @@ def test_parallel_step_raises_before_it_creates_the_fork_row(executor, error, me
         contextvars.Context().run(exec_parallel_branches, branching, {})
 
     mock_create_fork_step.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("executor", "error"),
+    [
+        pytest.param(ExecutorType.THREADPOOL, ParallelStepsUnsupportedError, id="executor-is-not-worker"),
+        pytest.param(ExecutorType.WORKER, None, id="worker-executor"),
+    ],
+)
+def test_empty_map_parallel_runs_the_configuration_checks(executor, error) -> None:
+    """An empty item list gets the same executor check as a list with items, so a wrong setup shows at once."""
+    map_step = map_parallel("Per item", "items", begin >> _step_a)
+    pstat = SimpleNamespace(workflow=SimpleNamespace(steps=begin >> map_step))
+
+    def run() -> Process:
+        process_stat_var.set(pstat)  # type: ignore[arg-type]
+        return map_step({"items": []})
+
+    with patch.object(app_settings, "EXECUTOR", executor), patch("orchestrator.core.beta.parallel.dsl.transactional"):
+        if error:
+            with pytest.raises(error):
+                contextvars.Context().run(run)
+        else:
+            assert contextvars.Context().run(run).issuccess()
 
 
 # -- max_concurrency is gone --

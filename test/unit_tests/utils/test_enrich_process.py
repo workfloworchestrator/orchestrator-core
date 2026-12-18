@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -27,10 +28,11 @@ def _step(
     branch_count: int | None = None,
     children: list | None = None,
     state: dict | None = None,
+    completed: float = 1.0,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         name="step",
-        completed_at=SimpleNamespace(timestamp=lambda: 1.0),
+        completed_at=SimpleNamespace(timestamp=lambda: completed),
         started_at=SimpleNamespace(timestamp=lambda: 0.0),
         importance="default",
         status="success",
@@ -80,3 +82,24 @@ def test_enrich_step_details_redacts_callback_tokens_in_child_steps():
     assert child_steps[0]["state"] == {"vendor_url": f"https://vendor.example/hook?token={REDACTED}", "keep": "other"}
     assert child_steps[0]["state_delta"] == child_steps[0]["state"]
     assert token not in json.dumps(child_steps, default=str)
+
+
+@pytest.mark.parametrize("include_child_steps", [True, False], ids=["children-included", "children-not-included"])
+@pytest.mark.parametrize(
+    "latest_child_completed,expected",
+    [
+        pytest.param(5.0, 5.0, id="latest-child-after-the-fork"),
+        pytest.param(0.5, 1.0, id="fork-after-its-children"),
+        pytest.param(None, 1.0, id="no-children"),
+    ],
+)
+def test_enrich_step_details_fork_completes_with_its_latest_branch_step(
+    include_child_steps, latest_child_completed, expected
+):
+    step = _step(BranchKind.PARALLEL, branch_count=1, children=[_step(None, completed=0.5)])
+    latest = None if latest_child_completed is None else datetime.fromtimestamp(latest_child_completed, tz=timezone.utc)
+
+    result = enrich_step_details(step, None, include_child_steps=include_child_steps, latest_child_completed_at=latest)
+
+    assert result["completed"] == result["executed"] == expected
+    assert result["started"] == 0.0

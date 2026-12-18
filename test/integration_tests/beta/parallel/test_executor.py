@@ -22,6 +22,7 @@ import contextvars
 from contextlib import contextmanager
 from functools import partial
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, select, update
@@ -35,6 +36,7 @@ from orchestrator.core.beta.parallel.branching import (
 )
 from orchestrator.core.beta.parallel.executor import (
     _join,
+    _process_was_stopped,
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
@@ -689,6 +691,7 @@ def test_join_leaves_no_item_keys_in_the_main_state(steps, item_keys: set[str]) 
         assert any(item_key in state for state in branch_states for item_key in item_keys)
 
 
+@pytest.mark.usefixtures("connection_pool_sessions")
 def test_run_branch_without_a_start_row_raises() -> None:
     """A branch task of a fork row without a Start row for its branch fails before it runs a step.
 
@@ -1179,3 +1182,9 @@ def test_join_of_an_aborted_process_continues_nothing_and_leaves_the_fork_waitin
         assert (process.last_status, process.failed_reason) == (ProcessStatus.ABORTED, None)
         assert [row.name for row in get_main_log(process_id)] == main_log
         assert resumes.process_ids == []
+
+
+def test_process_was_stopped_leaves_no_open_transaction() -> None:
+    """The read is its own transaction, so a branch step does not leave one open between its steps."""
+    assert _process_was_stopped(uuid4()) is False
+    assert not db.session.in_transaction()

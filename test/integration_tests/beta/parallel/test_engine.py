@@ -1861,7 +1861,7 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
         pstat = create_process("worker_last_step_wf", [{}])
         state = pstat.state.unwrap()
         fork_step = _make_fork_step(pstat.process_id, "Worker join group", 2, state)
-        last_state = state | {"a1": "done", "__last_step_started_at": 1234.5}
+        last_state = state | {"a1": "done"}
         _make_branch_row(fork_step, 0, StepStatus.SUCCESS, branch_a_step1.name, last_state)
 
         # when
@@ -1872,7 +1872,6 @@ def test_redelivery_after_the_last_step_writes_the_done_row_with_the_state_of_th
         assert [row.name for row in rows] == [
             branch_step_name(0, name) for name in ("Start", branch_a_step1.name, "Done")
         ]
-        assert rows[-2].state["__last_step_started_at"] == 1234.5
         assert rows[-1].state == rows[-2].state
         assert rows[-1].status == StepStatus.COMPLETE
         assert db.session.get_one(ProcessStepTable, fork_step.step_id).branches_completed == 1
@@ -1952,6 +1951,26 @@ def test_branch_task_runs_only_when_no_other_worker_holds_the_lock_of_its_branch
         assert _branch_names(fork_step.step_id) == expected_rows
         _assert_fork(fork_step, StepStatus.WAITING, expected_completed)
         assert resume_calls.process_ids == []
+
+
+def test_branch_task_that_finds_the_lock_taken_leaves_no_open_transaction():
+    """A task that does nothing because the lock is taken ends a transaction that an earlier task left open."""
+    wf, _ = _locked_branch_workflow([])
+    with _worker_branch_environment("worker_lock_taken_wf", wf=wf):
+        # given: another worker holds the lock, and the session is in a transaction
+        pstat = create_process("worker_lock_taken_wf", [{}])
+        fork_step = _make_fork_step(pstat.process_id, "Locked group", 2, pstat.state.unwrap())
+        db.session.commit()
+        db.session.execute(text("SELECT 1"))
+        assert db.session.in_transaction()
+
+        # when
+        with branch_lock(fork_step.step_id, 0) as lock:
+            assert lock is not None
+            _run_branch_of(pstat, fork_step, 0)
+
+        # then
+        assert not db.session.in_transaction()
 
 
 def test_branch_task_delivered_again_while_a_step_of_the_branch_runs_does_nothing():

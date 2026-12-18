@@ -34,11 +34,12 @@ from sqlalchemy.orm import contains_eager, joinedload
 from orchestrator.core.db import ProcessStepTable, db
 from orchestrator.core.db.database import transactional
 from orchestrator.core.db.models import BRANCH_POSITION_CONSTRAINT_NAME, ProcessStepRelationTable
-from orchestrator.core.services.processes import pop_internal_state_keys
+from orchestrator.core.services.processes import pop_internal_state_keys, set_step_times
 from orchestrator.core.types import ErrorDict
 from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.utils.errors import error_state_to_dict
 from orchestrator.core.workflow import (
+    STEP_STARTED_AT_KEY,
     BranchKind,
     Complete,
     Failed,
@@ -239,7 +240,7 @@ def make_branch_dblogstep(
     """
     latest_order_id_written = latest_order_id
 
-    def replace_latest_row(p: Process, state: State, importance: str) -> Process | None:
+    def replace_latest_row(p: Process, state: State, importance: str, step_start_time: float | None) -> Process | None:
         latest_relation = _latest_branch_relation(parent_step_id, branch_index)
         if latest_relation.order_id != latest_order_id_written:
             raise BranchPositionChangedError(
@@ -252,7 +253,11 @@ def make_branch_dblogstep(
         child_step.status = p.status
         child_step.state = state
         child_step.importance = importance
-        child_step.completed_at = nowtz()
+        previous_start = child_step.started_at
+        set_step_times(child_step, step_start_time)
+        # A step group that resumes has a new start time. The row keeps its earlier start time.
+        if previous_start is not None:
+            child_step.started_at = min(previous_start, child_step.started_at)
         db.session.flush()
         return p.__class__(child_step.state)
 
@@ -261,7 +266,9 @@ def make_branch_dblogstep(
         state = p.unwrap()
         step_name, importance_override, replaces_latest_row = pop_internal_state_keys(state, step_.name)
         importance = importance_override or step_.importance
-        if replaces_latest_row and (replaced := replace_latest_row(p, state, importance)) is not None:
+        # The step logger of the main log pops this key as well. The row must not store it.
+        step_start_time = state.pop(STEP_STARTED_AT_KEY, None)
+        if replaces_latest_row and (replaced := replace_latest_row(p, state, importance, step_start_time)) is not None:
             return replaced
 
         order_id = latest_order_id_written + 1
@@ -273,6 +280,7 @@ def make_branch_dblogstep(
             state=state,
             created_by=current_user,
         )
+        set_step_times(child_step, step_start_time)
         db.session.add(child_step)
         db.session.flush()
         db.session.add(
@@ -523,8 +531,9 @@ def is_branch_resumed(fork_step_id: UUID, branch_index: int) -> bool:
     A step group that goes on after a Resumed row updates its own row, so the Resumed row stays the latest row of a
     branch that failed in that group. That branch has ended and waits for no task.
     """
-    relations = _select_branch_relations(fork_step_id, branch_index)
-    return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
+    with transactional(db, logger):
+        relations = _select_branch_relations(fork_step_id, branch_index)
+        return _marker_of(relations[0]) == _RESUMED_MARKER and _progress_of(relations) is BranchProgress.PENDING
 
 
 class _ProgressRow(NamedTuple):
@@ -642,34 +651,35 @@ def branch_position(fork_step_id: UUID, branch_index: int, branch: StepList) -> 
     Raises:
         ValueError: If the fork has no Start row for the branch, so there is nothing to run the branch with.
     """
-    # Get the rows of the latest attempt. These are the rows after the latest Start row. The latest row is first.
-    relations = _select_branch_relations(fork_step_id, branch_index)
-    attempt = list(itertools.takewhile(lambda rel: not _is_start_row(rel), relations))
-    if len(attempt) == len(relations):
-        raise ValueError(f"Fork step {fork_step_id} has no Start row for branch {branch_index}")
+    with transactional(db, logger):
+        # Get the rows of the latest attempt. These are the rows after the latest Start row. The latest row is first.
+        relations = _select_branch_relations(fork_step_id, branch_index)
+        attempt = list(itertools.takewhile(lambda rel: not _is_start_row(rel), relations))
+        if len(attempt) == len(relations):
+            raise ValueError(f"Fork step {fork_step_id} has no Start row for branch {branch_index}")
 
-    # Get the step rows of that attempt, without the markers. Then get the latest step row.
-    steps_done = len(steps := _step_relations(attempt))
-    latest_step = steps[0].child_step if steps else None
-    latest_process = Process.from_status(StepStatus(latest_step.status), latest_step.state) if latest_step else None
+        # Get the step rows of that attempt, without the markers. Then get the latest step row.
+        steps_done = len(steps := _step_relations(attempt))
+        latest_step = steps[0].child_step if steps else None
+        latest_process = Process.from_status(StepStatus(latest_step.status), latest_step.state) if latest_step else None
 
-    # Find if the latest step row is a step group that did not finish. The Done row is after the last step, thus no
-    # step of the branch has the position of the Done row.
-    step_of_latest_row = branch[steps_done - 1 : steps_done] if steps_done > 0 else []
-    in_progress = (
-        latest_process is not None
-        and bool(step_of_latest_row)
-        and is_step_group_in_progress(latest_process, step_of_latest_row[0])
-    )
+        # Find if the latest step row is a step group that did not finish. The Done row is after the last step, thus no
+        # step of the branch has the position of the Done row.
+        step_of_latest_row = branch[steps_done - 1 : steps_done] if steps_done > 0 else []
+        in_progress = (
+            latest_process is not None
+            and bool(step_of_latest_row)
+            and is_step_group_in_progress(latest_process, step_of_latest_row[0])
+        )
 
-    return BranchPosition(
-        _progress_of(relations),
-        latest_step.state if latest_step else relations[len(attempt)].seed_state,
-        steps_done - in_progress,
-        relations[0].order_id,
-        step_group_in_progress=in_progress,
-        latest_row_is_marker=_marker_of(relations[0]) is not None,
-    )
+        return BranchPosition(
+            _progress_of(relations),
+            latest_step.state if latest_step else relations[len(attempt)].seed_state,
+            steps_done - in_progress,
+            relations[0].order_id,
+            step_group_in_progress=in_progress,
+            latest_row_is_marker=_marker_of(relations[0]) is not None,
+        )
 
 
 def pending_branch_indices(fork_step_id: UUID, n_branches: int) -> list[int]:

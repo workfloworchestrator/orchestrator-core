@@ -87,6 +87,10 @@ CALLBACK_TIMEOUT_KEY = "__callback_timeout"
 # stored, as it was before the step that found the engine paused.
 ENGINE_PAUSED_KEY = "__engine_paused"
 
+#: The start time of a step, as a timestamp. `_exec_step` adds it to the state of a step, and a step logger removes
+#: it from the state and stores it as the start time of the row of the step.
+STEP_STARTED_AT_KEY = "__last_step_started_at"
+
 
 class StepImportance(strEnum):
     DEFAULT = "default"
@@ -658,9 +662,7 @@ def _step_group(
         if is_paused(process):
             return process
         # Add instruction to replace state of last sub step before returning process _exec_steps higher in the call tree
-        return process.map(
-            lambda s: s | {"__replace_last_state": True, "__last_step_started_at": step_group_start_time}
-        )
+        return process.map(lambda s: s | {"__replace_last_state": True, STEP_STARTED_AT_KEY: step_group_start_time})
 
     # Make sure we return a form is a sub step has a form
     form = next((sub_step.form for sub_step in steps if sub_step.form), None) if extract_form else None
@@ -2004,6 +2006,7 @@ def _exec_step(
     """Execute a single workflow step, returning the resulting Process."""
     consolelogger = consolelogger.bind(step_name=step_.name)
     mutationlogger = log_mutations(process.unwrap())
+    step_start_time: float | None = None
 
     try:
         with transactional(db, logger):
@@ -2014,7 +2017,8 @@ def _exec_step(
                 )
                 return _with_engine_paused(process)
 
-        process = process.map(lambda s: s | {"__last_step_started_at": nowtz().timestamp()})
+        step_start_time = nowtz().timestamp()
+        process = process.map(lambda s: s | {STEP_STARTED_AT_KEY: step_start_time})
         step_result_process = process.execute_step(step_)
     except Exception as e:
         consolelogger.error("An exception occurred while executing the workflow step.", exc_info=e)
@@ -2027,7 +2031,13 @@ def _exec_step(
 
     # Convert ErrorState to ErrorDict when Failed or Waiting before writing to the database
     # as bare exceptions are not JSON serializable
-    result_to_log = step_result_process.on_failed(error_state_to_dict).on_waiting(error_state_to_dict)
+    # A failed or waiting step has no start key in its state, so add it. The step logger stores the real start time.
+    start_key = {} if step_start_time is None else {STEP_STARTED_AT_KEY: step_start_time}
+
+    def error_to_dict(error_state: Any) -> State:
+        return start_key | error_state_to_dict(error_state)
+
+    result_to_log = step_result_process.on_failed(error_to_dict).on_waiting(error_to_dict)
     result_to_log.on_success(mutationlogger).on_failed(log_workflow_failure).on_waiting(log_workflow_failure)
 
     # Capture the original exception that caused the workflow to fail

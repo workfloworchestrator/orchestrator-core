@@ -19,9 +19,11 @@ correctly persisted in the database during parallel workflow execution.
 """
 
 import contextlib
+import time
 from uuid import UUID, uuid4
 
 import pytest
+from more_itertools import one
 from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
@@ -34,16 +36,19 @@ from orchestrator.core.beta.parallel.branching import (
 )
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
-from orchestrator.core.testing import WorkflowInstanceForTests, assert_complete
+from orchestrator.core.testing import WorkflowInstanceForTests, assert_complete, assert_failed
 from orchestrator.core.workflow import (
+    STEP_STARTED_AT_KEY,
     BranchKind,
     begin,
     done,
     init,
     step,
+    step_group,
     workflow,
 )
 from test.integration_tests.beta.parallel._worker_helpers import (
+    get_branch_rows,
     get_fork_step,
     get_relations,
     run_on_worker,
@@ -364,3 +369,68 @@ def test_process_steps_has_no_index_on_waiting_forks() -> None:
     names = {i["name"] for i in inspect(db.engine).get_indexes("process_steps")}
 
     assert WAITING_FORKS_INDEX not in names
+
+
+@step("Slow Step")
+def slow_step() -> dict:
+    time.sleep(0.05)
+    return {"slow": "done"}
+
+
+@step("Slow Failing Step")
+def slow_failing_step() -> dict:
+    time.sleep(0.05)
+    raise ValueError("failed after some time")
+
+
+@pytest.mark.workflow
+@pytest.mark.parametrize(
+    "branch, slow_row_name, assert_result",
+    [
+        (begin >> slow_step, slow_step.name, assert_complete),
+        (begin >> step_group("Slow group", begin >> slow_step), "Slow group", assert_complete),
+        (begin >> slow_failing_step, slow_failing_step.name, assert_failed),
+    ],
+    ids=["step", "step-group", "failed-step"],
+)
+def test_branch_rows_have_a_start_time_and_no_internal_start_key(branch, slow_row_name, assert_result) -> None:
+    """A branch row stores no start key, and a step that takes time starts before it completes, also when it fails."""
+
+    @workflow()
+    def start_time_wf():
+        return init >> parallel("Start time group", branch, begin >> int_branch_b) >> done
+
+    with WorkflowInstanceForTests(start_time_wf, "start_time_wf"):
+        run = run_on_worker("start_time_wf")
+        assert_result(run.result)
+        fork_step = get_fork_step(run.pstat.process_id)
+        child_steps = list(fork_step.child_steps)
+        slow_row = one(
+            row for row in get_branch_rows(fork_step.step_id, 0) if row.name == branch_step_name(0, slow_row_name)
+        )
+
+        assert all(STEP_STARTED_AT_KEY not in cs.state for cs in child_steps)
+        assert all(cs.started_at <= cs.completed_at for cs in child_steps)
+        assert slow_row.started_at < slow_row.completed_at
+
+
+@pytest.mark.workflow
+def test_main_log_row_of_a_failed_step_has_a_start_time_and_no_internal_start_key() -> None:
+    """A failed step keeps its start time in the main log."""
+
+    @workflow()
+    def failing_wf():
+        return init >> slow_failing_step >> done
+
+    with WorkflowInstanceForTests(failing_wf, "failing_wf"):
+        run = run_on_worker("failing_wf")
+        assert_failed(run.result)
+        row = db.session.scalars(
+            select(ProcessStepTable).where(
+                ProcessStepTable.process_id == run.pstat.process_id,
+                ProcessStepTable.name == slow_failing_step.name,
+            )
+        ).one()
+
+        assert STEP_STARTED_AT_KEY not in row.state
+        assert row.started_at < row.completed_at

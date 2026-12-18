@@ -466,6 +466,7 @@ def test_pause_inside_a_step_group_of_a_branch_continues_the_group_after_its_sub
         group_row, paused_row = get_branch_rows(started.fork_step_id, 0)[1:]
         assert (group_row.state["__step_group"], group_row.state["__sub_step"]) == ("G", "G1")
         assert state_of(paused_row) == group_row.state
+        group_row_id, group_started_at = group_row.step_id, group_row.started_at
 
         # when
         run_tasks(*unpause_engine(worker))
@@ -478,6 +479,8 @@ def test_pause_inside_a_step_group_of_a_branch_continues_the_group_after_its_sub
         assert not {"__step_group", "__sub_step"} & group_row.state.keys()
         assert done_row.state == group_row.state
         assert worker.resumes.process_ids == [started.process_id]
+        # then: the resumed group keeps the start time of its row
+        assert (group_row.step_id, group_row.started_at) == (group_row_id, group_started_at)
 
 
 def test_pause_inside_a_conditional_step_group_of_a_branch_continues_the_group_although_its_predicate_flipped(

@@ -11,16 +11,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from orchestrator.core import app_settings
 from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.utils.callback_secrets import REDACTED
+from orchestrator.core.utils.datetime import nowtz
 from orchestrator.core.workflow import CALLBACK_TOKEN_KEY, BranchKind, ProcessStatus
 from test.integration_tests.config import GRAPHQL_ENDPOINT
 from test.integration_tests.fixtures.workflows import add_soft_deleted_workflows  # noqa: F401
@@ -780,6 +782,39 @@ def test_processes_steps_of_parallel_fork(
     steps = result["data"]["processes"]["page"][0]["steps"]
     fork_step = next(step for step in steps if step["name"] == "Fork")
     assert fork_step.get("childSteps") == expected_child_steps
+
+
+@pytest.mark.parametrize(
+    "step_fields",
+    [
+        pytest.param("name completed", id="child-steps-not-selected"),
+        pytest.param("name completed childSteps { name }", id="child-steps-selected"),
+    ],
+)
+def test_processes_fork_step_completes_with_its_latest_branch_step(
+    test_client_graphql, mocked_processes, mocked_processes_resumeall, step_fields
+):
+    """The completion time of a fork step covers its branch steps, whether or not the query selects `childSteps`."""
+    # given
+    process_id = mocked_processes[0]
+    _add_fork_with_branch(process_id, fork_state={}, branch_state={})
+    branch = db.session.scalars(select(ProcessStepTable).where(ProcessStepTable.name == "Branch")).one()
+    branch.completed_at = nowtz() + timedelta(days=1)
+    db.session.commit()
+    data = get_processes_state_updates_and_delta(
+        filter_by=[{"field": "processId", "value": str(process_id)}], step_fields=step_fields
+    )
+
+    # when
+    response = test_client_graphql.post(GRAPHQL_ENDPOINT, content=data, headers={"Content-Type": "application/json"})
+
+    # then
+    assert HTTPStatus.OK == response.status_code
+    result = response.json()
+    assert "errors" not in result
+    steps = result["data"]["processes"]["page"][0]["steps"]
+    fork_step = next(step for step in steps if step["name"] == "Fork")
+    assert datetime.fromisoformat(fork_step["completed"]) == branch.completed_at
 
 
 def test_processes_callback_secrets_are_redacted_from_child_steps(
