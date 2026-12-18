@@ -117,9 +117,8 @@ async def _execute_resource_search(
     `first` is the page size; `after` skips hits, structured search only.
     `search.entity_ids` isn't saved with the query, so pass it on every page, cursor pages included.
 
-    The search runs on its own session instead of `info.context.session`: a search nested in a list, such as
-    `processes { subscriptions(search: ...) }`, is resolved once per parent concurrently, and an AsyncSession does not
-    allow concurrent operations.
+    The search runs on its own session: a search nested in a list, such as `processes { subscriptions(search: ...) }`,
+    is resolved once per parent concurrently, and an AsyncSession does not allow concurrent operations.
 
     Raises:
         GraphQLError: When `search` is combined with other arguments, or the search itself fails.

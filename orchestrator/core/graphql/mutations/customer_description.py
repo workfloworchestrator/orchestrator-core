@@ -17,7 +17,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oauth2_lib.strawberry import authenticated_mutation_field
-from orchestrator.core.db import SubscriptionCustomerDescriptionTable
+from orchestrator.core.db import SubscriptionCustomerDescriptionTable, db
 from orchestrator.core.domain.customer_description import (
     create_subscription_customer_description,
     delete_subscription_customer_description_by_customer_subscription,
@@ -47,9 +47,10 @@ async def resolve_upsert_customer_description(
     info: OrchestratorInfo, customer_id: str, subscription_id: UUID, description: str, version: int | None = None
 ) -> CustomerDescription | NotFoundError | MutationError:
     try:
-        customer_description = await upsert_customer_description(
-            customer_id, subscription_id, description, version, info.context.session
-        )
+        async with db.async_session() as session:
+            customer_description = await upsert_customer_description(
+                customer_id, subscription_id, description, version, session
+            )
     except StaleDataError as error:
         return MutationError(message=str(error))
     except Exception:
@@ -60,9 +61,10 @@ async def resolve_upsert_customer_description(
 async def resolve_remove_customer_description(
     info: OrchestratorInfo, customer_id: str, subscription_id: UUID
 ) -> CustomerDescription | NotFoundError | MutationError:
-    description = await delete_subscription_customer_description_by_customer_subscription(
-        customer_id=customer_id, subscription_id=subscription_id, session=info.context.session
-    )
+    async with db.async_session() as session:
+        description = await delete_subscription_customer_description_by_customer_subscription(
+            customer_id=customer_id, subscription_id=subscription_id, session=session
+        )
     if not description:
         return NotFoundError(message="Customer description not found")
     return CustomerDescription.from_pydantic(description)  # type: ignore

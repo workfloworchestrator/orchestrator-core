@@ -197,7 +197,6 @@ async def test_concurrent_searches_do_not_share_a_session():
         return _page()
 
     info = _info()
-    info.context.session = object()
     with patch(EXECUTE_SEARCH_PAGE, execute_search_page):
         await asyncio.gather(
             *(
@@ -207,7 +206,6 @@ async def test_concurrent_searches_do_not_share_a_session():
         )
 
     assert len({id(session) for session in sessions_used}) == 3
-    assert info.context.session not in sessions_used
 
 
 def test_matching_field_to_gql_passes_retriever() -> None:
