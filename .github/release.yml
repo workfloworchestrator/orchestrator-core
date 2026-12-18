@@ -47,6 +47,9 @@ changelog:
       labels:
         - area/search
         - area/llm
+    - title: 🚧 Parallel Steps
+      labels:
+        - area/parallel-steps
     - title: 🐛 Bug Fixes
       labels:
         - kind/bug
