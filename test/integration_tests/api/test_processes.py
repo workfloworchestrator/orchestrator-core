@@ -221,6 +221,10 @@ def _index_row_count(process_id):
     return len(db.session.scalars(select(AiSearchIndex).where(AiSearchIndex.entity_id == process_id)).all())
 
 
+def _indexed_entity_ids(process_ids):
+    return set(db.session.scalars(select(AiSearchIndex.entity_id).where(AiSearchIndex.entity_id.in_(process_ids))))
+
+
 @pytest.mark.usefixtures("committing_db_session")
 def test_delete_process_task_removes_it_from_search_index(test_client, started_process):
     process = db.session.get(ProcessTable, started_process)
@@ -1697,18 +1701,19 @@ def test_bulk_action_does_not_read_step_history(test_client, mocked_processes_re
 
 @pytest.mark.usefixtures("committing_db_session")
 def test_bulk_delete_removes_only_the_deleted_processes_from_search_index(test_client, mocked_processes_resumeall):
-    deleted_ids = [mocked_processes_resumeall[0], mocked_processes_resumeall[2]]
+    deleted_ids = {mocked_processes_resumeall[0], mocked_processes_resumeall[2]}
     kept_id = mocked_processes_resumeall[1]
+    all_ids = deleted_ids | {kept_id}
     db.session.commit()
-    [run_indexing_for_entity(EntityType.PROCESS, str(pid)) for pid in [*deleted_ids, kept_id]]
-    assert [_index_row_count(pid) > 0 for pid in [*deleted_ids, kept_id]] == [True, True, True]
+    [run_indexing_for_entity(EntityType.PROCESS, str(pid)) for pid in all_ids]
+    assert _indexed_entity_ids(all_ids) == all_ids
 
     response = test_client.post(
         "/api/processes/bulk", json={"action": "delete", "process_ids": [str(pid) for pid in deleted_ids]}
     )
 
     assert HTTPStatus.OK == response.status_code
-    assert [_index_row_count(pid) > 0 for pid in [*deleted_ids, kept_id]] == [False, False, True]
+    assert _indexed_entity_ids(all_ids) == {kept_id}
 
 
 def test_bulk_abort(test_client, mocked_processes_resumeall):

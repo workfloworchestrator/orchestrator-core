@@ -324,11 +324,17 @@ class Indexer:
             return
         with _maybe_begin(session, allow_borrow=False):
             orphan_entity_ids = self._get_entity_ids_with_removed_sources(session)
-        deleted_entity_ids: set[str] = set()
-        # A loop, not a comprehension: each chunk runs in its own transaction.
-        for partition in chunked(orphan_entity_ids, self.chunk_size):
+
+        def delete_partition(partition: list[str]) -> set[str]:
+            # Each chunk gets its own transaction, so a failure rolls back one chunk and not the whole cleanup.
             with _maybe_begin(session, allow_borrow=False):
-                deleted_entity_ids |= self._delete_rows_for_missing_entities(partition, session)
+                return self._delete_rows_for_missing_entities(partition, session)
+
+        deleted_entity_ids = {
+            entity_id
+            for partition in chunked(orphan_entity_ids, self.chunk_size)
+            for entity_id in delete_partition(partition)
+        }
         if deleted_entity_ids:
             self.logger.info("Deleted index rows of entities that have no source", deleted=len(deleted_entity_ids))
 
