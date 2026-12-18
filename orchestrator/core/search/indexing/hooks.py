@@ -118,8 +118,10 @@ def _indexable_subscription_ids(candidates: Iterable[str], process_id: UUID) -> 
     return indexable
 
 
-def _index_entity(entity_type: EntityType, entity_id: str, process_id: UUID | None) -> None:
+def index_entity(entity_type: EntityType, entity_id: str, process_id: UUID | None = None) -> None:
     """Index a single entity, isolated from every other entity indexed for the same process exit.
+
+    An entity that no longer exists has its index records removed.
 
     Args:
         entity_type: The kind of entity to index.
@@ -158,7 +160,7 @@ async def reindex_entity(entity_type: EntityType, entity_id: UUID | str) -> None
     Raises:
         Exception: Only when `llm_settings.SEARCH_INDEXING_STRICT` is True.
     """
-    await run_in_threadpool(_index_entity, entity_type, str(entity_id), None)
+    await run_in_threadpool(index_entity, entity_type, str(entity_id), None)
 
 
 def _safe_linked_subscription_ids(process_id: UUID) -> set[str]:
@@ -208,8 +210,8 @@ def index_process_and_subscriptions(process_id: UUID, result: "WFProcess") -> No
         Exception: Only when `llm_settings.SEARCH_INDEXING_STRICT` is True, and then only for the
             entity that actually failed — other entities are still attempted first.
     """
-    _index_entity(EntityType.PROCESS, str(process_id), process_id)
+    index_entity(EntityType.PROCESS, str(process_id), process_id)
 
     subscription_ids = extract_subscription_ids(result.unwrap()) | _safe_linked_subscription_ids(process_id)
     for subscription_id in _indexable_subscription_ids(subscription_ids, process_id):
-        _index_entity(EntityType.SUBSCRIPTION, subscription_id, process_id)
+        index_entity(EntityType.SUBSCRIPTION, subscription_id, process_id)

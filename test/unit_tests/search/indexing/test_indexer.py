@@ -2430,6 +2430,7 @@ def test_retry_runs_late_cleanup_for_the_whole_partition(mock_config: MagicMock)
     def fake_cleanup(ids, _session):
         order.append("cleanup")
         cleaned.append(list(ids))
+        return set()
 
     with (
         patch.object(idx, "_load_source_entities", return_value=[MagicMock()]),
@@ -2454,6 +2455,32 @@ def test_missing_entity_rows_deleted_under_lock(indexer: Indexer) -> None:
     sql = str(deletes[0].args[0].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
     assert ENTITY_ID in sql  # the gone id is the one bound
     assert "entity_type" in sql and "ai_search_index" in sql.lower()
+
+
+OTHER_ENTITY_ID = "87654321-4321-4321-4321-cba876543210"
+
+
+@pytest.mark.parametrize(
+    ("queued_ids", "returned_row_ids", "expected"),
+    [
+        pytest.param(
+            [ENTITY_ID, OTHER_ENTITY_ID, str(uuid4())],
+            # One returned id per deleted row: the first entity lost three rows, the second two.
+            [UUID(ENTITY_ID)] * 3 + [UUID(OTHER_ENTITY_ID)] * 2,
+            {ENTITY_ID, OTHER_ENTITY_ID},
+            id="each_deleted_entity_once",
+        ),
+        pytest.param([ENTITY_ID], [], set(), id="queued_but_nothing_deleted"),
+        pytest.param([], [], set(), id="nothing_queued"),
+    ],
+)
+def test_deleting_rows_returns_the_deleted_entity_ids(
+    indexer: Indexer, queued_ids: list[str], returned_row_ids: list[UUID], expected: set[str]
+) -> None:
+    session = MagicMock()
+    session.execute.return_value.scalars.return_value = returned_row_ids
+
+    assert indexer._delete_rows_for_missing_entities(queued_ids, session) == expected
 
 
 def test_delete_rechecks_source_existence_itself(indexer: Indexer) -> None:
