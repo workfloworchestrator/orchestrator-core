@@ -172,6 +172,7 @@ nav:
       - Orchestration Philosophy: architecture/orchestration/philosophy.md
       - Domain Models: architecture/application/domainmodels.md
       - How do Workflows work?: architecture/application/workflow.md
+      - How a process moves through Celery: architecture/application/celery-task-lifecycle.md
       - Product modeling:
           - Introduction: architecture/product-modeling/introduction.md
           - Standards: architecture/product-modeling/standards.md
