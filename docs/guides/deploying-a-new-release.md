@@ -47,9 +47,7 @@ To roll back, pause the workflow engine. Then downgrade each branch that the rel
 python main.py db downgrade schema@<revision>
 ```
 
-Do not use `db downgrade -1`. That command goes back only one migration. Its result is not clear when the `schema`
-and `data` branches both have a head. See the [CLI reference](../reference-docs/cli.md#db) for the other options of
-the command.
+See the [CLI reference](../reference-docs/cli.md#db) for the other options of the command.
 
 !!! caution
     A downgrade is safe only directly after the deployment. While the new release operates, it writes data that the
