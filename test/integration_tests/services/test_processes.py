@@ -39,6 +39,7 @@ from orchestrator.core.services.processes import (
     _get_process,
     _get_running_processes,
     _run_process_async,
+    create_process,
     load_process,
     marshall_processes,
     resume_process,
@@ -1386,6 +1387,40 @@ def test_resume_process_full_happy_flow(mock_run_process_async, sample_workflow_
             resume_process(process, user_inputs=[{"test_field_2": "test input 2"}])
             process = _get_process(process_id)
             assert process.last_status == ProcessStatus.COMPLETED
+
+
+@step("Read the initial state")
+def _read_initial_state(process_id, test_field):
+    return {"read_process_id": process_id, "read_test_field": test_field}
+
+
+@mock.patch("orchestrator.core.services.executors.threadpool._run_process_async")
+def test_retrying_a_process_whose_first_step_failed_resumes_with_the_initial_state(mock_run_process_async):
+    # A failed step stores only its error, so no step holds the state the process started with.
+    mock_run_process_async.side_effect = lambda process_id, fn, **_: run_sync(process_id, fn)
+    read_initial_state_workflow = workflow(initial_input_form=initial_input_form)(
+        lambda: init >> _read_initial_state >> done
+    )
+    with mock.patch.object(db.session, "rollback"):
+        with WorkflowInstanceForTests(read_initial_state_workflow, "read_initial_state_workflow"):
+            process_id = create_process("read_initial_state_workflow", [{"test_field": "test input"}]).process_id
+            db.session.add(
+                ProcessStepTable(
+                    process_id=process_id,
+                    name="Start",
+                    status=StepStatus.FAILED,
+                    state=error_state_to_dict(Exception("Database unreachable")),
+                )
+            )
+            process = _get_process(process_id)
+            process.last_status = ProcessStatus.FAILED
+
+            resume_process(process)
+
+            process = _get_process(process_id)
+            assert process.last_status == ProcessStatus.COMPLETED
+            assert process.steps[-1].state["read_process_id"] == str(process_id)
+            assert process.steps[-1].state["read_test_field"] == "test input"
 
 
 def _running_process_whose_latest_step_is(workflow_id, name: str, status: StepStatus, **columns) -> ProcessTable:

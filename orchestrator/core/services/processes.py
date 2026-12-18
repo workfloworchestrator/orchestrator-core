@@ -1248,6 +1248,19 @@ def fail_awaiting_process(process: ProcessTable, broadcast_func: BroadcastFunc |
     return result
 
 
+def _is_cleared(p: WFProcess) -> bool:
+    return not (p.isfailed() or p.issuspend() or p.iswaiting() or p.isawaitingcallback())
+
+
+def has_cleared_step(steps: Iterable[ProcessStepTable]) -> bool:
+    """Whether one of the steps completed, so that resuming the process can take its state from the steps.
+
+    A failed step stores only its error. Until a step clears, the steps do not hold the state the process started with:
+    the process never ran, or its first step failed.
+    """
+    return any(map(_is_cleared, _restore_log(steps)))
+
+
 def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]:
     """Recover workflow state and remaining steps from the given 'Process step' objects.
 
@@ -1256,11 +1269,7 @@ def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]
       - The remaining steps to execute (including Failed, Suspended, (A)waiting steps and a step group in progress)
         The latest step group row is in progress when a pause stopped the group before its last sub-step.
     """
-
-    def is_cleared(p: WFProcess) -> bool:
-        return not (p.isfailed() or p.issuspend() or p.iswaiting() or p.isawaitingcallback())
-
-    persistent = [p for p in log if is_cleared(p)]
+    persistent = [p for p in log if _is_cleared(p)]
     stepcount = len(persistent)
 
     def is_paused_step_group(p: WFProcess) -> bool:
@@ -1292,7 +1301,7 @@ def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]
     return state, rest
 
 
-def _restore_log(steps: Iterator[ProcessStepTable]) -> list[WFProcess]:
+def _restore_log(steps: Iterable[ProcessStepTable]) -> list[WFProcess]:
     """Deserialize ProcessStepTable objects into foldable 'Process step' objects."""
 
     def deserialize(step: ProcessStepTable) -> WFProcess:

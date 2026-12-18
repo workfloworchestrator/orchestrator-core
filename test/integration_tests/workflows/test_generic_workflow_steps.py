@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from sqlalchemy import select
 
 from orchestrator.core.config.assignee import Assignee
@@ -18,7 +20,9 @@ from orchestrator.core.db import InputStateTable
 from orchestrator.core.testing import (
     WorkflowInstanceForTests,
     assert_complete,
+    assert_failed,
     assert_suspended,
+    extract_state,
     resume_workflow,
     run_workflow,
 )
@@ -57,6 +61,30 @@ def test_resume_workflow():
         assert_suspended(result)
         result, step_log = resume_workflow(process, step_log, {"stad": "Maastricht"})
         assert_complete(result)
+
+
+def test_resume_workflow_whose_first_step_failed_starts_from_the_initial_state():
+    # A failed step stores only its error, so no step holds the state the process started with.
+    reach_database = mock.Mock(side_effect=[ConnectionError("Database unreachable"), None])
+
+    @step("Read the initial state")
+    def read_initial_state(process_id, reporter):
+        reach_database()
+        return {"read_process_id": process_id, "read_reporter": reporter}
+
+    @workflow(target="Target.CREATE")
+    def testwf():
+        return begin >> read_initial_state >> done
+
+    with WorkflowInstanceForTests(testwf, "testwf"):
+        result, process, step_log = run_workflow("testwf", {})
+        assert_failed(result)
+
+        result, step_log = resume_workflow(process, step_log, {})
+
+        assert_complete(result)
+        assert extract_state(result)["read_process_id"] == str(process.process_id)
+        assert extract_state(result)["read_reporter"] == "john.doe"
 
 
 def test_unsync(generic_subscription_1):
