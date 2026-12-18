@@ -1107,6 +1107,54 @@ def test_late_cleanup_keeps_live_entities_and_removes_gone_ones() -> None:
         _cleanup_index_race(soft_deleted_id, workflow=True)
 
 
+@pytest.fixture
+def stale_workflow_rows(committing_db_session):
+    """A live, a hard-deleted and a soft-deleted workflow, each with one index row that nothing reindexed."""
+    live_id = _insert_workflow("sweep live")
+    deleted_id = _insert_workflow("sweep hard-deleted")
+    soft_deleted_id = _insert_workflow("sweep soft-deleted")
+    for entity_id in (live_id, deleted_id, soft_deleted_id):
+        _insert_index_row(entity_id, "workflow.note", "value", "h_base")
+    with db.engine.begin() as conn:
+        conn.execute(delete(WorkflowTable).where(WorkflowTable.workflow_id == deleted_id))
+        conn.execute(
+            update(WorkflowTable).where(WorkflowTable.workflow_id == soft_deleted_id).values(deleted_at=nowtz())
+        )
+    try:
+        yield live_id, deleted_id, soft_deleted_id
+    finally:
+        [_cleanup_index_race(entity_id, workflow=True) for entity_id in (live_id, deleted_id, soft_deleted_id)]
+
+
+@pytest.mark.parametrize(
+    ("dry_run", "cleanup_orphans", "rows_of_gone_entities"),
+    [
+        pytest.param(False, True, [], id="full_run_deletes"),
+        pytest.param(True, True, [("value", "h_base")], id="dry_run_keeps"),
+        pytest.param(False, False, [("value", "h_base")], id="single_entity_run_keeps"),
+    ],
+)
+def test_full_run_cleans_up_index_rows_of_entities_gone_from_the_source(
+    stale_workflow_rows, dry_run, cleanup_orphans, rows_of_gone_entities
+) -> None:
+    """Rows left behind by a delete that never reindexed are removed by the next full run.
+
+    Nothing is streamed, so the rows of the gone entities are not part of the run. The live
+    workflow's rows prove the cleanup only takes entities the source no longer returns. A chunk
+    size of one puts the two gone entities in separate chunks.
+    """
+    live_id, deleted_id, soft_deleted_id = stale_workflow_rows
+    indexer = Indexer(
+        config=workflow_config, dry_run=dry_run, force_index=False, chunk_size=1, cleanup_orphans=cleanup_orphans
+    )
+
+    indexer.run([])
+
+    assert _index_row(live_id, "workflow.note") == ("value", "h_base")
+    assert _index_rows(deleted_id) == rows_of_gone_entities
+    assert _index_rows(soft_deleted_id) == rows_of_gone_entities
+
+
 def test_subscription_planning_sees_updates_committed_before_its_chunk(generic_subscription_1, db_session) -> None:
     """Updates committed before a chunk is planned must be visible to that planning attempt."""
     sub_id = UUID(generic_subscription_1)
@@ -1500,3 +1548,39 @@ def test_run_releases_lock_between_chunks_and_retry_embeddings() -> None:
         row = _index_row(entity_id, "workflow.description")
         assert row is not None
         assert row[0] == f"hook-updated-{entity_id}"
+
+
+@pytest.mark.usefixtures("committing_db_session")
+def test_full_run_keeps_rows_of_schedule_with_uppercase_id() -> None:
+    """A string pk may spell a UUID in uppercase while the index stores it lowercase.
+
+    The cleanup must still match the two, or it deletes the rows of a schedule that exists.
+    """
+    wf_id = _insert_workflow("uppercase schedule")
+    schedule_id = UUID("abcdef01-2345-5678-9abc-def012345678")
+    config = ENTITY_CONFIG_REGISTRY[EntityType.SCHEDULE]
+    with db.engine.begin() as conn:
+        conn.execute(insert(APSchedulerJobStoreModel).values(id=str(schedule_id).upper(), job_state=b"unused"))
+        conn.execute(insert(WorkflowApschedulerJob).values(workflow_id=wf_id, schedule_id=str(schedule_id).upper()))
+        conn.execute(
+            insert(AiSearchIndex).values(
+                entity_id=schedule_id,
+                entity_type=EntityType.SCHEDULE.value,
+                entity_title="s",
+                path=Ltree("schedule.name"),
+                value="v",
+                value_type=FieldType.STRING,
+                content_hash="h",
+            )
+        )
+    try:
+        Indexer(config=config, dry_run=False, force_index=False, chunk_size=10, cleanup_orphans=True).run([])
+
+        assert _index_rows(schedule_id) != []
+    finally:
+        _cleanup_index_race(schedule_id, workflow=False)
+        with db.engine.begin() as conn:
+            conn.execute(
+                delete(APSchedulerJobStoreModel).where(APSchedulerJobStoreModel.id == str(schedule_id).upper())
+            )
+        _cleanup_index_race(wf_id, workflow=True)

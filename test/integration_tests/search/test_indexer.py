@@ -649,6 +649,9 @@ def test_dry_run_deletes_nothing(embedding_api):
     _seed_embedding(EntityType.SUBSCRIPTION, "orphan-subscription")
     config = MagicMock()
     config.entity_kind = EntityType.SUBSCRIPTION
+    config.pk_name = "subscription_id"
+    config.table = SubscriptionTable
+    config.get_all_query.return_value = select(SubscriptionTable)
 
     Indexer(config=config, dry_run=True, force_index=False, chunk_size=10, cleanup_orphans=True).run([])
 
