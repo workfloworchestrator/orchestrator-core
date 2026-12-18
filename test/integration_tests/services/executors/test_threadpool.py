@@ -17,7 +17,6 @@ from uuid import uuid4
 
 import pytest
 
-from orchestrator.core.db import ProcessStepTable
 from orchestrator.core.services.executors.threadpool import (
     _set_process_status_running,
     thread_resume_process,
@@ -28,13 +27,8 @@ from orchestrator.core.services.processes import (
     START_WORKFLOW_REMOVED_ERROR_MSG,
     SYSTEM_USER,
 )
-from orchestrator.core.workflow import ProcessStat, ProcessStatus, StepStatus
+from orchestrator.core.workflow import ProcessStat, ProcessStatus
 from orchestrator.core.workflows.removed_workflow import removed_workflow
-
-SUSPENDED_PROCESS_STEPS = [
-    ProcessStepTable(name="Start", status=StepStatus.SUCCESS, state={}),
-    ProcessStepTable(name="Input step", status=StepStatus.SUSPEND, state={}),
-]
 
 
 @mock.patch("orchestrator.core.services.executors.threadpool.db")
@@ -171,7 +165,6 @@ def test_thread_resume_process_resumed(
     process = MagicMock()
     process.process_id = process_id
     process.last_status = ProcessStatus.SUSPENDED
-    process.steps = SUSPENDED_PROCESS_STEPS
 
     pstat = MagicMock()
     pstat.process_id = process_id
@@ -205,7 +198,6 @@ def test_thread_resume_process_resumed_without_user(
     process = MagicMock()
     process.process_id = process_id
     process.last_status = ProcessStatus.SUSPENDED
-    process.steps = SUSPENDED_PROCESS_STEPS
 
     pstat = MagicMock()
     pstat.process_id = process_id

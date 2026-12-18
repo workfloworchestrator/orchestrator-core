@@ -28,7 +28,6 @@ from orchestrator.core.services.processes import (
     SYSTEM_USER,
     _run_process_async,
     create_process,
-    has_cleared_step,
     load_process,
     merge_state,
     safe_logstep,
@@ -139,20 +138,16 @@ def thread_resume_process(
     if pstat.workflow == removed_workflow:
         raise ValueError(RESUME_WORKFLOW_REMOVED_ERROR_MSG)
 
-    def input_state(input_type: InputType) -> State:
-        return retrieve_input_state(process.process_id, input_type, False).input_state
-
-    # Until a step clears, the steps hold no state (a failed step stores only its error), so resume from the initial
-    # state. This happens when the process never ran, or when its first step failed.
-    initial_state = {} if has_cleared_step(process.steps) else input_state("initial_state")
-    # A process without steps never ran, so it has no input from resuming one.
-    user_input = input_state("user_input") if process.steps else {}
+    # retrieve_input_str is for the edge case when workflow engine stops whilst there is an existing 'CREATED' process queue'ed.
+    # It will have become a `RUNNING` process that gets resumed and this should fetch initial_state instead of user_input.
+    retrieve_input_str: InputType = "user_input" if process.steps else "initial_state"
+    input_data = retrieve_input_state(process.process_id, retrieve_input_str, False)
 
     if user:
         # restore the `current_user` prop to provide an answer to the question:
         # "who retried this workflow step?"
         pstat.current_user = user
-    pstat.state = pstat.state.map(lambda state: merge_state(merge_state(initial_state, state), user_input))
+    pstat.state = pstat.state.map(lambda state: merge_state(state, input_data.input_state))
 
     # Final write action to the process: ensure the SessionTransaction is committed.
     # When using threadpool executor, this closes the SessionTransaction on the API, so that the threadpool worker can

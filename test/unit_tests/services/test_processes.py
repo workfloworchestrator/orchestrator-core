@@ -240,6 +240,32 @@ def test_recoverwf_does_not_rewind_to_a_group_whose_marker_a_later_step_carried_
     assert state == Success(stale_state | {"b": 2})
 
 
+INITIAL_STATE = {"process_id": "a-process-id", "subscription_id": "a-subscription-id"}
+
+
+@pytest.mark.parametrize(
+    ("log", "expected_state"),
+    [
+        pytest.param([], Success(INITIAL_STATE), id="process-that-never-ran"),
+        pytest.param([Failed({"error": "Database unreachable"})], Success(INITIAL_STATE), id="first-step-failed"),
+        pytest.param(
+            [Suspend({"process_id": "a-process-id"})],
+            Suspend({"process_id": "a-process-id"}),
+            id="suspended-first-step-keeps-the-keys-it-removed-out",
+        ),
+        pytest.param(
+            [Success({"a": 1}), Failed({"error": "Database unreachable"})],
+            Success({"a": 1}),
+            id="later-step-failed",
+        ),
+    ],
+)
+def test_recoverwf_starts_from_the_initial_state_only_when_no_step_saved_one(log, expected_state):
+    state, _ = _recoverwf(_recover_steps(), log, lambda: INITIAL_STATE)
+
+    assert state == expected_state
+
+
 @pytest.mark.parametrize(
     ("process_state", "last_row", "expected"),
     [
