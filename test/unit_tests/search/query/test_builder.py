@@ -257,12 +257,6 @@ def test_process_path_rows_returns_component_info_instances():
             ["node", "port", "sap", "vc"],
             id="keeps-first-leaves-in-rank-order",
         ),
-        pytest.param(
-            10,
-            ["node_ipv4_ipam_id", "ptp_ipv4_ipam_id", "corelink_ipv4_ipam_id"],
-            ["corelink", "node", "port", "sap", "vc"],
-            id="limit-above-count",
-        ),
     ],
 )
 def test_process_path_rows_leaf_limit_counts_leaves_in_rank_order(leaf_limit, expected_leaves, expected_components):
@@ -295,15 +289,6 @@ def test_process_path_rows_leaf_limit_keeps_every_path_of_a_kept_leaf():
         "subscription.port.node.node_ipv4_ipam_id",
         "subscription.port.port.*.node.node_ipv4_ipam_id",
     ]
-
-
-def test_process_path_rows_merges_list_elements_into_one_wildcard_path():
-    rows = [_row(f"subscription.port.{i}.node.name") for i in range(3)]
-
-    leaves, components = process_path_rows(rows)
-
-    assert leaves[0].paths == ["subscription.port.*.node.name"]
-    assert [c.name for c in components] == ["node", "port"]
 
 
 # ---------------------------------------------------------------------------

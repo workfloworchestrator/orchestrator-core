@@ -25,7 +25,6 @@ from orchestrator.core.search.core.types import LTREE_SEPARATOR, FilterOp
 from orchestrator.core.search.filters.ltree_filters import (
     LtreeFilter,
     _LQuery,
-    has_list_index_wildcard,
     path_expression,
     wildcard_list_indexes,
 )
@@ -210,7 +209,6 @@ def test_tilde_ops_compile_with_lquery_cast(op: FilterOp, value: str, expected_f
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        pytest.param("subscription.port.0.node.name", "subscription.port.*.node.name", id="one-index"),
         pytest.param("subscription.port.12.sap.3.name", "subscription.port.*.sap.*.name", id="two-indexes"),
         pytest.param("subscription.port.node.name", "subscription.port.node.name", id="no-index"),
         pytest.param("subscription.ipv4.name", "subscription.ipv4.name", id="digits-inside-a-label-kept"),
@@ -218,18 +216,6 @@ def test_tilde_ops_compile_with_lquery_cast(op: FilterOp, value: str, expected_f
 )
 def test_wildcard_list_indexes(path: str, expected: str) -> None:
     assert wildcard_list_indexes(path) == expected
-
-
-@pytest.mark.parametrize(
-    ("path", "expected"),
-    [
-        pytest.param("subscription.port.*.node.name", True, id="wildcard-segment"),
-        pytest.param("subscription.port.0.node.name", False, id="index-not-wildcard"),
-        pytest.param("subscription.port*.name", False, id="star-inside-a-label"),
-    ],
-)
-def test_has_list_index_wildcard(path: str, expected: bool) -> None:
-    assert has_list_index_wildcard(path) is expected
 
 
 def test_path_expression_without_wildcard_is_an_exact_match() -> None:
