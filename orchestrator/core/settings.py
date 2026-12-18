@@ -105,6 +105,13 @@ class AppSettings(BaseSettings):
             "Overridden by a pool_timeout patched into ENGINE_ARGUMENTS."
         ),
     )
+    GRAPHQL_MAX_SESSIONS: PositiveInt = Field(
+        10,
+        description=(
+            "Maximum number of database sessions a single GraphQL operation has open at the same time. "
+            "Further resolvers wait for a session to be released."
+        ),
+    )
     MAX_WORKERS: PositiveInt = Field(
         5,
         description="Maximum number of workflows that the threadpool executor runs at the same time (default 5).",

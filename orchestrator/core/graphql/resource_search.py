@@ -28,7 +28,6 @@ from graphql import GraphQLError
 from strawberry.types.nodes import SelectedField
 
 from nwastdlib.graphql.extensions.error_handler_extension import EXTENSION_ERROR_TYPE, ErrorType
-from orchestrator.core.db import db
 from orchestrator.core.graphql.pagination import Connection, PageInfo, SearchEdge
 from orchestrator.core.graphql.schemas.search import MatchingFieldType, SearchMetadataType
 from orchestrator.core.graphql.search_inputs import ResourceSearchInput
@@ -125,7 +124,7 @@ async def _execute_resource_search(
     """
     _reject_non_search_arguments(info)
     with search_errors_to_graphql("Search failed", entity_type=entity_type):
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             return await execute_search_page(
                 session,
                 query=None if search.cursor else search.to_select_query(entity_type, first),

@@ -28,7 +28,7 @@ import structlog
 from graphql import GraphQLError
 from sqlalchemy import select
 
-from orchestrator.core.db import SearchQueryTable, db
+from orchestrator.core.db import SearchQueryTable
 from orchestrator.core.graphql.resource_search import matching_field_to_gql, metadata_to_gql, search_errors_to_graphql
 from orchestrator.core.graphql.schemas.search import (
     AggregationPairType,
@@ -196,7 +196,7 @@ async def resolve_search(
         include_columns: Whether to include response columns in results.
     """
     with search_errors_to_graphql("Search failed", entity_type=entity_type):
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             page = await execute_search_page(
                 session,
                 query=None if cursor else input.to_select_query(entity_type),
@@ -228,7 +228,7 @@ async def resolve_search_paths(
         PathsResponseType with leaves and components.
     """
     try:
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             if prefix:
                 lquery_pattern = create_path_autocomplete_lquery(prefix)
                 if not await is_lquery_syntactically_valid(lquery_pattern, session):
@@ -295,7 +295,7 @@ async def resolve_search_query_results(
         raise GraphQLError(f"Invalid query_id format: {query_id}", extensions={"code": "VALIDATION_ERROR"}) from e
 
     with search_errors_to_graphql("Failed to fetch query results", query_id=query_id):
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             stmt = select(SearchQueryTable).filter_by(query_id=query_uuid)
             execute_result = await session.execute(stmt)
             row = execute_result.scalar_one_or_none()
@@ -350,7 +350,7 @@ async def resolve_search_query(
         cursor: Optional pagination cursor.
     """
     with search_errors_to_graphql("Search query failed", query_id=query_id):
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             page = await execute_search_page(session, cursor=cursor, query_id=query_id)
         return _search_page_to_connection(page)
 
@@ -371,7 +371,7 @@ async def resolve_search_query_export(
         ExportResponseType with flattened entity records.
     """
     with search_errors_to_graphql("Export failed", query_id=query_id):
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             query_state = await QueryState.load_from_id(query_id, SelectQuery, session)
 
             export_query = ExportQuery(

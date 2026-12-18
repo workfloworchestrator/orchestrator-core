@@ -263,7 +263,10 @@ def default_context_getter(
 ) -> Callable[[], Coroutine[Any, Any, OrchestratorContext]]:
     async def context_getter() -> OrchestratorContext:
         return OrchestratorContext(
-            auth_manager=auth_manager, graphql_models=graphql_models, broadcast_thread=broadcast_thread
+            auth_manager=auth_manager,
+            graphql_models=graphql_models,
+            broadcast_thread=broadcast_thread,
+            max_sessions=app_settings.GRAPHQL_MAX_SESSIONS,
         )
 
     return context_getter

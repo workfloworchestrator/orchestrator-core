@@ -17,7 +17,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from oauth2_lib.strawberry import authenticated_mutation_field
-from orchestrator.core.db import SubscriptionCustomerDescriptionTable, db
+from orchestrator.core.db import SubscriptionCustomerDescriptionTable
 from orchestrator.core.domain.customer_description import (
     create_subscription_customer_description,
     delete_subscription_customer_description_by_customer_subscription,
@@ -47,7 +47,7 @@ async def resolve_upsert_customer_description(
     info: OrchestratorInfo, customer_id: str, subscription_id: UUID, description: str, version: int | None = None
 ) -> CustomerDescription | NotFoundError | MutationError:
     try:
-        async with db.async_session() as session:
+        async with info.context.async_session() as session:
             customer_description = await upsert_customer_description(
                 customer_id, subscription_id, description, version, session
             )
@@ -61,7 +61,7 @@ async def resolve_upsert_customer_description(
 async def resolve_remove_customer_description(
     info: OrchestratorInfo, customer_id: str, subscription_id: UUID
 ) -> CustomerDescription | NotFoundError | MutationError:
-    async with db.async_session() as session:
+    async with info.context.async_session() as session:
         description = await delete_subscription_customer_description_by_customer_subscription(
             customer_id=customer_id, subscription_id=subscription_id, session=session
         )

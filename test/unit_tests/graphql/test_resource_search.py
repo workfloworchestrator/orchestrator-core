@@ -24,6 +24,7 @@ import pytest
 from graphql import GraphQLError
 from strawberry.types.nodes import SelectedField
 
+from oauth2_lib.fastapi import AuthManager
 from orchestrator.core.db import db
 from orchestrator.core.graphql.resource_search import (
     _reject_non_search_arguments,
@@ -31,6 +32,7 @@ from orchestrator.core.graphql.resource_search import (
     search_resource,
 )
 from orchestrator.core.graphql.search_inputs import ResourceSearchInput
+from orchestrator.core.graphql.types import OrchestratorContext
 from orchestrator.core.search.core.exceptions import (
     InvalidCursorError,
     InvalidSearchPageError,
@@ -58,7 +60,7 @@ def async_session_per_search():
 
 def _info(repeat=1, **arguments):
     field = SelectedField(name="subscriptions", directives={}, arguments=arguments, alias=None, selections=[])
-    return MagicMock(selected_fields=[field] * repeat)
+    return MagicMock(selected_fields=[field] * repeat, context=OrchestratorContext(auth_manager=AuthManager()))
 
 
 def _result(entity_id, score=1.0):

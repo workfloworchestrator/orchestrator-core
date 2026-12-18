@@ -11,7 +11,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import MutableMapping
+import asyncio
+from collections.abc import AsyncIterator, MutableMapping
+from contextlib import asynccontextmanager
 from ipaddress import IPv4Address, IPv4Interface, IPv6Address, IPv6Interface
 
 # Map some Orchestrator types to scalars
@@ -19,6 +21,7 @@ from typing import Any, TypeVar, cast
 
 import strawberry
 from graphql import GraphQLError, GraphQLNamedType
+from sqlalchemy.ext.asyncio import AsyncSession
 from strawberry.dataloader import DataLoader
 from strawberry.experimental.pydantic.conversion_types import StrawberryTypeFromPydantic
 from strawberry.types import Info
@@ -27,6 +30,7 @@ from strawberry.types.info import RootValueType
 from nwastdlib.vlans import VlanRanges
 from oauth2_lib.fastapi import AuthManager
 from oauth2_lib.strawberry import OauthContext
+from orchestrator.core.db import db
 from orchestrator.core.db.filters import Filter
 from orchestrator.core.db.sorting import Sort, SortOrder
 from orchestrator.core.graphql.loaders.subscriptions import (
@@ -37,6 +41,7 @@ from orchestrator.core.graphql.loaders.subscriptions import (
     last_validation_datetime_loader,
 )
 from orchestrator.core.services.process_broadcast_thread import ProcessDataBroadcastThread
+from orchestrator.core.settings import app_settings
 
 StrawberryPydanticModel = TypeVar("StrawberryPydanticModel", bound=StrawberryTypeFromPydantic)
 StrawberryModelType = dict[str, StrawberryPydanticModel]
@@ -59,16 +64,28 @@ class OrchestratorContext(OauthContext):
         auth_manager: AuthManager,
         broadcast_thread: ProcessDataBroadcastThread | None = None,
         graphql_models: StrawberryModelType | None = None,
+        max_sessions: int | None = None,
     ):
         self.errors: list[GraphQLError] = []
         self.broadcast_thread = broadcast_thread
         self.graphql_models = graphql_models or {}
+        self._session_semaphore = asyncio.Semaphore(max_sessions or app_settings.GRAPHQL_MAX_SESSIONS)
         self.core_in_use_by_subs_loader: SubsLoaderType = DataLoader(load_fn=in_use_by_subs_loader)
         self.core_depends_on_subs_loader: SubsLoaderType = DataLoader(load_fn=depends_on_subs_loader)
         self.core_last_validation_datetime_loader: LastValidationLoaderType = DataLoader(
             load_fn=last_validation_datetime_loader
         )
         super().__init__(auth_manager)
+
+    @asynccontextmanager
+    async def async_session(self) -> AsyncIterator[AsyncSession]:
+        """Open an AsyncSession of its own, with at most ``max_sessions`` open at once for this GraphQL operation.
+
+        An AsyncSession does not allow concurrent operations, so each resolver opens its own. Resolvers nested in a list
+        run once per parent concurrently, so without this bound a single query could hold a connection per parent.
+        """
+        async with self._session_semaphore, db.async_session() as session:
+            yield session
 
 
 OrchestratorInfo = Info[OrchestratorContext, RootValueType]
