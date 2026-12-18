@@ -45,6 +45,7 @@ labels=(
   "kind/dependencies|0052cc|Dependency version updates"
   "area/search|5319e7|Search subsystem"
   "area/llm|5319e7|LLM / embeddings"
+  "area/parallel-steps|5319e7|Parallel steps (parallel and map_parallel)"
   "skip-changelog|ededed|Exclude this PR from the generated release notes"
   "dev-only|ededed|Only touches development files (uv.lock, .github, ...); excluded from release notes (auto-applied)"
   "dev-dependencies|ededed|Bumps a development-only dependency; excluded from release notes (set by Renovate)"

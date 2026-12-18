@@ -48,18 +48,30 @@ def _set_process_status_running(process_id: UUID) -> None:
     """Set the process status to RUNNING to prevent it from being picked up by multiple workers.
 
     Uses with_for_update to lock the process row, preventing other changes.
+    The row is read again under that lock: a status that the session loaded before the lock does not decide.
     Raises an exception when it's already on status RUNNING to prevent worker from running an already running process.
+    Raises an exception when the process is awaiting its parallel branches: nothing resumes it then, it continues
+    when they have finished.
 
     Args:
         process_id: Process ID to fetch process from DB
     """
-    stmt = select(ProcessTable).where(ProcessTable.process_id == process_id).with_for_update()
+    stmt = (
+        select(ProcessTable)
+        .where(ProcessTable.process_id == process_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     result = db.session.execute(stmt)
     locked_process = result.scalar_one_or_none()
 
     if not locked_process:
         raise ValueError(f"Process not found: {process_id}")
+
+    # The column holds a string, so a status read from the row equals the enum member but is not the member itself.
+    if locked_process.last_status == ProcessStatus.AWAITING_BRANCHES:
+        raise Exception("Process is awaiting its parallel branches and cannot be started or resumed")
 
     if locked_process.last_status is not ProcessStatus.RUNNING:
         locked_process.last_status = ProcessStatus.RUNNING

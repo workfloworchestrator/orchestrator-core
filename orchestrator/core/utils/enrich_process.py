@@ -10,11 +10,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
+from datetime import datetime
+from functools import partial
+from uuid import UUID
 
 from more_itertools import first
+from sqlalchemy import func, select
 
-from orchestrator.core.db import ProcessStepTable, ProcessTable, SubscriptionTable
+from orchestrator.core.db import ProcessStepTable, ProcessTable, SubscriptionTable, db
+from orchestrator.core.db.models import ProcessStepRelationTable
 from orchestrator.core.utils.callback_secrets import collect_callback_tokens, redact_callback_secrets
 from orchestrator.core.utils.get_updated_properties import get_dict_updates
 from orchestrator.core.workflow import ProcessStat, Step, StepStatus
@@ -54,11 +58,25 @@ def find_previous_step(steps: list[ProcessStepTable], index: int) -> ProcessStep
 
 
 def enrich_step_details(
-    step: ProcessStepTable, previous_step: ProcessStepTable | None, callback_tokens: frozenset[str] = frozenset()
+    step: ProcessStepTable,
+    previous_step: ProcessStepTable | None,
+    callback_tokens: frozenset[str] = frozenset(),
+    include_child_steps: bool = True,
+    latest_child_completed_at: datetime | None = None,
 ) -> dict:
     """Serialize a process step, with callback secrets redacted from its state and state delta.
 
     The delta is computed from the redacted states, so the token can never surface through it.
+
+    A fork row keeps its creation time as its completion time, because the order of the main log depends on it. A fork
+    step therefore reports the latest completion time of its branch steps, see :func:`latest_child_completion_times`.
+
+    Args:
+        step: The process step, with its branch steps loaded when they are included.
+        previous_step: The last finished step before it; the delta is the full state when it is not given.
+        callback_tokens: The callback tokens of the whole process, which are also redacted from the branch steps.
+        include_child_steps: Whether to include the branch steps of a fork step.
+        latest_child_completed_at: The latest completion time of the branch steps of a fork step, if it has any.
     """
     state = redact_callback_secrets(step.state, callback_tokens)
     state_delta = (
@@ -67,7 +85,7 @@ def enrich_step_details(
         else state
     )
 
-    return {
+    result = {
         "name": step.name,
         "executed": step.completed_at.timestamp(),
         "started": step.started_at.timestamp(),
@@ -79,10 +97,37 @@ def enrich_step_details(
         "step_id": step.step_id,
         "stepid": step.step_id,
         "state_delta": state_delta,
+        "branch_count": step.branch_count,
+        "branch_kind": step.branch_kind,
+        "branches_completed": step.branches_completed,
     }
+    if latest_child_completed_at is not None:
+        result["completed"] = result["executed"] = max(result["completed"], latest_child_completed_at.timestamp())
+    if include_child_steps and step.branch_kind is not None:
+        result["child_steps"] = [
+            enrich_step_details(child, None, callback_tokens, include_child_steps) for child in step.child_steps
+        ]
+    return result
 
 
-def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
+def latest_child_completion_times(fork_ids: list[UUID]) -> dict[UUID, datetime]:
+    """Return the latest completion time of the branch steps of each fork step, in one query.
+
+    Args:
+        fork_ids: The step ids of the fork steps. No query runs when there are none.
+    """
+    if not fork_ids:
+        return {}
+    rows = db.session.execute(
+        select(ProcessStepRelationTable.parent_step_id, func.max(ProcessStepTable.completed_at))
+        .join(ProcessStepTable, ProcessStepTable.step_id == ProcessStepRelationTable.child_step_id)
+        .where(ProcessStepRelationTable.parent_step_id.in_(fork_ids))
+        .group_by(ProcessStepRelationTable.parent_step_id)
+    )
+    return dict(rows.tuples().all())
+
+
+def enrich_process_details(process: ProcessTable, p_stat: ProcessStat, include_child_steps: bool = True) -> dict:
     raw_current_state = p_stat.state.unwrap() if p_stat.state else None
     steps: list[ProcessStepTable] = process.steps
     # The persisted state keeps the callback token (the callback endpoints check it); only the returned copy is redacted.
@@ -90,8 +135,12 @@ def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
     current_state = (
         redact_callback_secrets(raw_current_state, callback_tokens) if raw_current_state is not None else None
     )
+    enrich = partial(enrich_step_details, callback_tokens=callback_tokens, include_child_steps=include_child_steps)
+    # The child steps are not always loaded, and they cannot be loaded lazily, so a query gives their completion times.
+    child_completions = latest_child_completion_times([step.step_id for step in steps if step.branch_kind is not None])
     dict_steps = [
-        enrich_step_details(step, find_previous_step(steps, index), callback_tokens) for index, step in enumerate(steps)
+        enrich(step, find_previous_step(steps, index), latest_child_completed_at=child_completions.get(step.step_id))
+        for index, step in enumerate(steps)
     ]
 
     def step_fn(step: Step) -> dict:
@@ -108,12 +157,19 @@ def enrich_process_details(process: ProcessTable, p_stat: ProcessStat) -> dict:
     }
 
 
-def enrich_process(process: ProcessTable, p_stat: ProcessStat | None = None) -> dict:
+def enrich_process(process: ProcessTable, p_stat: ProcessStat | None = None, include_child_steps: bool = True) -> dict:
+    """Enrich a process with its subscriptions and, when `p_stat` is given, its steps, form and state.
+
+    Args:
+        process: The process to enrich.
+        p_stat: The process state; steps, form and current state are only included when given.
+        include_child_steps: Whether to include the branch steps of parallel fork steps, which require explicit loading.
+    """
     # process.subscriptions is a non JSON serializable AssociationProxy
     # So we need to build a list of Subscriptions here.
     subscriptions = [format_subscription(sub) for sub in process.subscriptions]
 
-    details = enrich_process_details(process, p_stat) if p_stat else {}
+    details = enrich_process_details(process, p_stat, include_child_steps=include_child_steps) if p_stat else {}
 
     return {
         "process_id": process.process_id,

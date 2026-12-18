@@ -59,6 +59,19 @@ def test_set_process_status_running_errors_if_already_running(mock_db):
 
 
 @mock.patch("orchestrator.core.services.executors.threadpool.db")
+def test_set_process_status_running_errors_if_awaiting_branches(mock_db):
+    mock_process = MagicMock()
+    mock_process.last_status = ProcessStatus.AWAITING_BRANCHES
+
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = mock_process
+    mock_db.session.execute.return_value = mock_result
+
+    with pytest.raises(Exception, match="Process is awaiting its parallel branches and cannot be started or resumed"):
+        _set_process_status_running(uuid4())
+
+
+@mock.patch("orchestrator.core.services.executors.threadpool.db")
 def test_set_process_status_running_errors_if_not_found(mock_db):
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = None

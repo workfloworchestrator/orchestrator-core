@@ -430,7 +430,7 @@ class Populator:
         if status == "suspended":
             return True
 
-        if status in ("created", "running", "resumed"):
+        if status in ("created", "running", "resumed", "awaiting_branches"):
             return False
 
         if status in ("failed", "waiting"):

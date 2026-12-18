@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 from inline_snapshot import snapshot
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 
 from oauth2_lib.fastapi import OIDCUserModel
 from orchestrator.core.api.api_v1.endpoints.processes import get_auth_callbacks
@@ -47,6 +47,7 @@ from orchestrator.core.testing import WorkflowInstanceForTests
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.workflow import (
     CALLBACK_TOKEN_KEY,
+    BranchKind,
     ProcessStatus,
     StepList,
     StepStatus,
@@ -140,6 +141,45 @@ def test_show(test_client, started_process):
 def test_show_invalid_uuid(test_client):
     response = test_client.get("/api/processes/wrong")
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "branch_kind,expected_branch_kind",
+    [
+        pytest.param(BranchKind.PARALLEL, "parallel", id="parallel"),
+        pytest.param(BranchKind.MAP_PARALLEL, "map_parallel", id="map-parallel"),
+    ],
+)
+def test_show_serializes_branch_kind_as_stored_string(
+    test_client, started_process, branch_kind, expected_branch_kind
+) -> None:
+    """The REST API emits the BranchKind value ("parallel"), not its name ("PARALLEL")."""
+    # given
+    db.session.add(
+        ProcessStepTable(
+            process_id=started_process,
+            name="Fork",
+            status=StepStatus.SUCCESS,
+            state={},
+            branch_count=2,
+            branch_kind=branch_kind,
+            branches_completed=2,
+        )
+    )
+    db.session.commit()
+
+    # when
+    response = test_client.get(f"/api/processes/{started_process}")
+
+    # then
+    assert HTTPStatus.OK == response.status_code
+    steps = response.json()["steps"]
+    fork_step = next(step for step in steps if step["name"] == "Fork")
+    assert fork_step["branch_kind"] == expected_branch_kind
+    assert fork_step["branch_count"] == 2
+    ordinary_steps = [step for step in steps if step["name"] != "Fork"]
+    assert ordinary_steps
+    assert all(step["branch_kind"] is None for step in ordinary_steps)
 
 
 def test_show_not_found(test_client, started_process):
@@ -345,6 +385,22 @@ def test_abort_finished_process(test_client, started_process, process_status):
     assert test_client.get(f"/api/processes/{started_process}").json()["last_status"] == process_status
 
 
+def test_awaiting_branches_process_can_be_aborted(test_client, started_process):
+    # An UPDATE statement, not the ORM: a ProcessTable left in the session gets its subscriptions loaded by the
+    # abort, and the test_workflow teardown cannot delete those.
+    db.session.execute(
+        update(ProcessTable)
+        .where(ProcessTable.process_id == started_process)
+        .values(last_status=ProcessStatus.AWAITING_BRANCHES)
+    )
+    db.session.commit()
+
+    response = test_client.put(f"/api/processes/{started_process}/abort")
+
+    assert HTTPStatus.NO_CONTENT == response.status_code
+    assert "aborted" == test_client.get(f"/api/processes/{started_process}").json()["last_status"]
+
+
 def test_new_process_invalid_body(test_client, long_running_workflow):
     response = test_client.post(f"/api/processes/{long_running_workflow}", json=[{"wrong": "body"}])
     assert HTTPStatus.BAD_REQUEST == response.status_code
@@ -436,6 +492,18 @@ def test_resume_with_incorrect_workflow_status(test_client, started_process):
     excuted_steps_after = [step for step in process_info_after["steps"] if step.get("executed")]
     assert len(excuted_steps_after) == len(excuted_steps_before)
     assert process_info_after["last_status"] == "running"
+
+
+def test_resume_endpoint_refuses_awaiting_branches(test_client, started_process):
+    process = db.session.get(ProcessTable, started_process)
+    process.last_status = ProcessStatus.AWAITING_BRANCHES
+    db.session.commit()
+
+    response = test_client.put(f"/api/processes/{started_process}/resume", json=[{}])
+
+    assert HTTPStatus.CONFLICT == response.status_code
+    assert "awaiting_branches" in response.json()["detail"]
+    assert db.session.get(ProcessTable, started_process).last_status == ProcessStatus.AWAITING_BRANCHES
 
 
 @pytest.mark.parametrize(
