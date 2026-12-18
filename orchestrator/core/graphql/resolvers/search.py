@@ -196,12 +196,13 @@ async def resolve_search(
         include_columns: Whether to include response columns in results.
     """
     with search_errors_to_graphql("Search failed", entity_type=entity_type):
-        page = await execute_search_page(
-            info.context.session,
-            query=None if cursor else input.to_select_query(entity_type),
-            cursor=cursor,
-            include_columns=include_columns,
-        )
+        async with info.context.async_session() as session:
+            page = await execute_search_page(
+                session,
+                query=None if cursor else input.to_select_query(entity_type),
+                cursor=cursor,
+                include_columns=include_columns,
+            )
         return _search_page_to_connection(page)
 
 
@@ -227,20 +228,19 @@ async def resolve_search_paths(
         PathsResponseType with leaves and components.
     """
     try:
-        session = info.context.session
+        async with info.context.async_session() as session:
+            if prefix:
+                lquery_pattern = create_path_autocomplete_lquery(prefix)
+                if not await is_lquery_syntactically_valid(lquery_pattern, session):
+                    raise GraphQLError(
+                        f"Prefix '{prefix}' creates an invalid search pattern.",
+                        extensions={"code": "VALIDATION_ERROR"},
+                    )
 
-        if prefix:
-            lquery_pattern = create_path_autocomplete_lquery(prefix)
-            if not await is_lquery_syntactically_valid(lquery_pattern, session):
-                raise GraphQLError(
-                    f"Prefix '{prefix}' creates an invalid search pattern.",
-                    extensions={"code": "VALIDATION_ERROR"},
-                )
-
-        stmt = build_paths_query(entity_type=entity_type, prefix=prefix, q=q)
-        stmt = stmt.limit(MAX_PATH_ROWS)
-        execute_result = await session.execute(stmt)
-        rows = execute_result.all()
+            stmt = build_paths_query(entity_type=entity_type, prefix=prefix, q=q)
+            stmt = stmt.limit(MAX_PATH_ROWS)
+            execute_result = await session.execute(stmt)
+            rows = execute_result.all()
 
         leaf_limit = None if limit is None else max(1, min(limit, 10))
         leaves, components = process_path_rows(rows, leaf_limit=leaf_limit)
@@ -295,47 +295,46 @@ async def resolve_search_query_results(
         raise GraphQLError(f"Invalid query_id format: {query_id}", extensions={"code": "VALIDATION_ERROR"}) from e
 
     with search_errors_to_graphql("Failed to fetch query results", query_id=query_id):
-        session = info.context.session
+        async with info.context.async_session() as session:
+            stmt = select(SearchQueryTable).filter_by(query_id=query_uuid)
+            execute_result = await session.execute(stmt)
+            row = execute_result.scalar_one_or_none()
+            if not row:
+                raise GraphQLError(f"Query {query_uuid} not found", extensions={"code": "NOT_FOUND"})
 
-        stmt = select(SearchQueryTable).filter_by(query_id=query_uuid)
-        execute_result = await session.execute(stmt)
-        row = execute_result.scalar_one_or_none()
-        if not row:
-            raise GraphQLError(f"Query {query_uuid} not found", extensions={"code": "NOT_FOUND"})
+            query = QueryAdapter.validate_python(row.parameters)
 
-        query = QueryAdapter.validate_python(row.parameters)
-
-        match query:
-            case SelectQuery():
-                embedding = list(row.query_embedding) if row.query_embedding is not None else None
-                search_response = await engine.execute_search(query, session, query_embedding=embedding)
-                result_rows = [
-                    ResultRow(
-                        group_values={
-                            "entity_id": result.entity_id,
-                            "title": result.entity_title,
-                            "entity_type": result.entity_type.value,
-                        },
-                        aggregations={"score": result.score},
+            match query:
+                case SelectQuery():
+                    embedding = list(row.query_embedding) if row.query_embedding is not None else None
+                    search_response = await engine.execute_search(query, session, query_embedding=embedding)
+                    result_rows = [
+                        ResultRow(
+                            group_values={
+                                "entity_id": result.entity_id,
+                                "title": result.entity_title,
+                                "entity_type": result.entity_type.value,
+                            },
+                            aggregations={"score": result.score},
+                        )
+                        for result in search_response.results
+                    ]
+                    domain_resp = QueryResultsResponse(
+                        results=result_rows,
+                        total_results=len(result_rows),
+                        metadata=search_response.metadata,
                     )
-                    for result in search_response.results
-                ]
-                domain_resp = QueryResultsResponse(
-                    results=result_rows,
-                    total_results=len(result_rows),
-                    metadata=search_response.metadata,
-                )
-                return _query_results_response_to_gql(domain_resp)
+                    return _query_results_response_to_gql(domain_resp)
 
-            case CountQuery() | AggregateQuery():
-                domain_resp = await engine.execute_aggregation(query, session)
-                return _query_results_response_to_gql(domain_resp)
+                case CountQuery() | AggregateQuery():
+                    domain_resp = await engine.execute_aggregation(query, session)
+                    return _query_results_response_to_gql(domain_resp)
 
-            case _:
-                raise GraphQLError(
-                    f"Unsupported query type: {query.query_type}",
-                    extensions={"code": "VALIDATION_ERROR"},
-                )
+                case _:
+                    raise GraphQLError(
+                        f"Unsupported query type: {query.query_type}",
+                        extensions={"code": "VALIDATION_ERROR"},
+                    )
 
 
 async def resolve_search_query(
@@ -351,7 +350,8 @@ async def resolve_search_query(
         cursor: Optional pagination cursor.
     """
     with search_errors_to_graphql("Search query failed", query_id=query_id):
-        page = await execute_search_page(info.context.session, cursor=cursor, query_id=query_id)
+        async with info.context.async_session() as session:
+            page = await execute_search_page(session, cursor=cursor, query_id=query_id)
         return _search_page_to_connection(page)
 
 
@@ -371,16 +371,15 @@ async def resolve_search_query_export(
         ExportResponseType with flattened entity records.
     """
     with search_errors_to_graphql("Export failed", query_id=query_id):
-        session = info.context.session
+        async with info.context.async_session() as session:
+            query_state = await QueryState.load_from_id(query_id, SelectQuery, session)
 
-        query_state = await QueryState.load_from_id(query_id, SelectQuery, session)
+            export_query = ExportQuery(
+                entity_type=query_state.query.entity_type,
+                filters=query_state.query.filters,
+                entity_ids=query_state.query.entity_ids,
+                query_text=query_state.query.query_text,
+            )
 
-        export_query = ExportQuery(
-            entity_type=query_state.query.entity_type,
-            filters=query_state.query.filters,
-            entity_ids=query_state.query.entity_ids,
-            query_text=query_state.query.query_text,
-        )
-
-        export_records = await engine.execute_export(export_query, session, query_state.query_embedding)
+            export_records = await engine.execute_export(export_query, session, query_state.query_embedding)
         return ExportResponseType(page=cast(list[strawberry.scalars.JSON], export_records))

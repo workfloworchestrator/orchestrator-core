@@ -45,9 +45,9 @@ the SQLAlchemy `Session` object:
 
 Each process has two engines, each with its own pool: a synchronous one (used by synchronous endpoints, workflows and
 Celery tasks, via `db.session`) and an asynchronous one (used by async endpoints, via `db.async_session()`). GraphQL
-uses both: every operation opens an async session, and most resolvers query `db.session` in a thread pool. A GraphQL
-request can therefore exhaust the sync pool while the async pool still has room, or the other way around. The settings
-below apply to both pools alike.
+uses both: the search resolvers and the customer description mutations open an async session of their own, and most
+other resolvers query `db.session` in a thread pool. A GraphQL request can therefore exhaust the sync pool while the
+async pool still has room, or the other way around. The settings below apply to both pools alike.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -60,6 +60,10 @@ export DATABASE_POOL_SIZE=10
 export DATABASE_MAX_OVERFLOW=5
 export DATABASE_POOL_TIMEOUT=10
 ```
+
+A single GraphQL operation can resolve a nested field once per parent, all at the same time, and each of those opens an
+async session. `GRAPHQL_MAX_SESSIONS` (default `10`) caps how many async sessions one operation has open at once. The
+other resolvers wait until a session is released. Resolvers get their session from `info.context.async_session()`.
 
 Sizes are per pool, so per process. With the defaults, each process can open up to `2 × (60 + 10) = 140` connections.
 Up to 120 of these remain open when idle. The 20 overflow connections close when returned. Add up all API, scheduler
