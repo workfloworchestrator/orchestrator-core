@@ -47,7 +47,8 @@ from orchestrator.core.db.database import transactional
 from orchestrator.core.db.models import FAILED_REASON_LENGTH, TRACEBACK_LENGTH, ProcessStepRelationTable
 from orchestrator.core.distlock import distlock_manager
 from orchestrator.core.schemas.engine_settings import WorkerStatus
-from orchestrator.core.search.indexing.hooks import index_process_and_subscriptions
+from orchestrator.core.search.core.types import EntityType
+from orchestrator.core.search.indexing.hooks import index_entity, index_process_and_subscriptions
 from orchestrator.core.services.executors.types import ExecutorFunction
 from orchestrator.core.services.input_state import retrieve_input_state, store_input_state
 from orchestrator.core.services.process_subscription import store_process_subscription_relation
@@ -238,6 +239,7 @@ def _db_create_process(stat: ProcessStat) -> None:
 def delete_process(process_id: UUID) -> None:
     with transactional(db, logger):
         db.session.execute(delete(ProcessTable).where(ProcessTable.process_id == process_id))
+    index_entity(EntityType.PROCESS, str(process_id), process_id)
     broadcast_invalidate_status_counts()
 
 

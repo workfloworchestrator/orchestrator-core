@@ -68,6 +68,7 @@ from orchestrator.core.schemas import (
 from orchestrator.core.schemas.process import ProcessPatchSchema
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing import run_indexing_for_entity
+from orchestrator.core.search.indexing.hooks import reindex_entity
 from orchestrator.core.security import authenticate
 from orchestrator.core.services.process_broadcast_thread import api_broadcast_process_data
 from orchestrator.core.services.processes import (
@@ -261,6 +262,7 @@ async def delete(process_id: UUID, session: AsyncSession = Depends(get_async_ses
     await session.delete(process)
     await session.commit()
 
+    await reindex_entity(EntityType.PROCESS, process_id)
     await broadcast_invalidate_status_counts_async()
     await broadcast_process_update_to_websocket_async(process.process_id)
 
@@ -377,7 +379,8 @@ async def bulk_process_action(
             results = _all_succeeded(process_ids)
         case ProcessBulkAction.DELETE:
             await run_in_threadpool(_execute_in_transaction, delete_stmt(ProcessTable).where(selected))
-            for process_id in process_ids:  # side effect: deleted processes must vanish from open views
+            for process_id in process_ids:  # side effect: deleted processes must vanish from the index and open views
+                await reindex_entity(EntityType.PROCESS, process_id)
                 await broadcast_process_update_to_websocket_async(process_id)
             results = _all_succeeded(process_ids)
         case ProcessBulkAction.RESUME:

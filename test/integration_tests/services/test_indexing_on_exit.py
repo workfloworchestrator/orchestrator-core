@@ -23,7 +23,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import ProgrammingError
 
 from nwastdlib import const
@@ -32,7 +32,7 @@ from orchestrator.core.db import ProcessStepTable, ProcessTable, db
 from orchestrator.core.db.models import AiSearchIndex
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing import tasks as indexing_tasks
-from orchestrator.core.services.processes import abort_process, fail_awaiting_process, start_process
+from orchestrator.core.services.processes import abort_process, delete_process, fail_awaiting_process, start_process
 from orchestrator.core.targets import Target
 from orchestrator.core.testing import WorkflowInstanceForTests, assert_aborted
 from orchestrator.core.utils.datetime import nowtz
@@ -197,6 +197,29 @@ def test_aborted_process_is_indexed():
         # The suspended index row was overwritten with the abort, so this proves the abort exit
         # was indexed rather than merely observing the earlier suspension.
         assert _indexed_values(process_id)["process.last_status"] == ProcessStatus.ABORTED
+
+
+def test_deleted_process_is_removed_from_the_search_index():
+    with WorkflowInstanceForTests(indexing_success_wf, "indexing_success_wf"):
+        process_id = start_process("indexing_success_wf", [{}])
+        assert _indexed_values(process_id)
+
+        delete_process(process_id)
+
+        assert _indexed_values(process_id) == {}
+
+
+def test_reindexing_all_processes_removes_rows_of_a_process_deleted_behind_the_hook():
+    """The repair for a database that already holds rows of deleted processes."""
+    with WorkflowInstanceForTests(indexing_success_wf, "indexing_success_wf"):
+        process_id = start_process("indexing_success_wf", [{}])
+        db.session.execute(delete(ProcessTable).where(ProcessTable.process_id == process_id))
+        db.session.commit()
+        assert _indexed_values(process_id)
+
+        indexing_tasks.run_indexing_for_entity(EntityType.PROCESS)
+
+        assert _indexed_values(process_id) == {}
 
 
 def test_aborted_process_step_is_attributed_to_the_aborting_user():
