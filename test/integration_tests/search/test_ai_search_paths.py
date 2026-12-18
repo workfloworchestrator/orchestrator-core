@@ -142,6 +142,8 @@ def test_concurrent_index_chunks_for_same_entity_type_do_not_deadlock():
                 # are synthetic — an existence recheck would legitimately drop all work.
                 with (
                     patch.object(indexer, "_determine_changes", side_effect=determine_changes),
+                    # The cold LiteLLM import can outlast the thread join timeout.
+                    patch.object(indexer, "_get_max_tokens", return_value=512),
                     patch.object(
                         indexer,
                         "_revalidate_planned_writes",
