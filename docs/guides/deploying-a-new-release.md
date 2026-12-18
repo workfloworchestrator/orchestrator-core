@@ -33,13 +33,22 @@ They list the changes that need more actions from you.
 <!-- diataxis: how-to -->
 
 If the new release does not operate correctly, deploy the previous release again. If that release cannot use the new
-database schema, downgrade the database first. Pause the workflow engine before you do this:
+database schema, downgrade the database first.
+
+Before you deploy the new release, record the revisions of the release that is live:
 
 ```shell
-python main.py db downgrade -1
+python main.py db heads
 ```
 
-This command removes the last migration. See the [CLI reference](../reference-docs/cli.md#db) for the other options of
+To roll back, pause the workflow engine. Then downgrade each branch that the release changed to the recorded revision:
+
+```shell
+python main.py db downgrade schema@<revision>
+```
+
+Do not use `db downgrade -1`. That command goes back only one migration. Its result is not clear when the `schema`
+and `data` branches both have a head. See the [CLI reference](../reference-docs/cli.md#db) for the other options of
 the command.
 
 !!! caution
