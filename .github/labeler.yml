@@ -43,6 +43,11 @@ area/search:
       - any-glob-to-any-file:
           - "orchestrator/core/search/**"
 
+area/parallel-steps:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "{orchestrator/core/beta/parallel/**,test/**/beta/parallel/**}"
+
 # Applied only when EVERY changed file is development-only, i.e. nothing that
 # ends up in the published package. Excluded from the release notes in
 # .github/release.yml. Because sync-labels is off it is NOT removed when a PR
