@@ -34,12 +34,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import BOOLEAN
 from sqlalchemy.sql.elements import ColumnElement
-from sqlalchemy_utils.types.ltree import Ltree
 
 from orchestrator.core.db.models import AiSearchIndex
 from orchestrator.core.search.core.types import BooleanOperator, FieldType, FilterOp, SQLAColumn, UIType
 from orchestrator.core.search.filters.date_filters import DateFilter
-from orchestrator.core.search.filters.ltree_filters import LtreeFilter
+from orchestrator.core.search.filters.ltree_filters import LtreeFilter, path_expression
 from orchestrator.core.search.filters.numeric_filter import NumericFilter
 
 
@@ -179,7 +178,7 @@ class PathFilter(BaseModel):
         negation for `not_has_component` is applied by the caller). Value conditions
         combine a path predicate with the value predicate: a dotless "global" path
         (e.g. 'status') matches any stored path ending in that component, while a full
-        path must match exactly.
+        path must match exactly, except that a list-index wildcard segment matches any list index.
 
         Args:
             alias: An aliased AiSearchIndex to build the predicate against.
@@ -193,7 +192,7 @@ class PathFilter(BaseModel):
         if "." not in self.path:
             path_pred = LtreeFilter(op=FilterOp.ENDS_WITH, value=self.path).to_expression(alias.path, "")
         else:
-            path_pred = alias.path == Ltree(self.path)
+            path_pred = path_expression(alias.path, self.path)
 
         return and_(path_pred, self.to_expression(alias.value, alias.value_type))
 

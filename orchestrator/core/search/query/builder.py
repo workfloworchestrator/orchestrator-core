@@ -12,6 +12,7 @@
 # limitations under the License.
 
 from collections import defaultdict
+from itertools import islice
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -33,6 +34,7 @@ from orchestrator.core.search.core.types import (
     UIType,
 )
 from orchestrator.core.search.filters import LtreeFilter
+from orchestrator.core.search.filters.ltree_filters import LIST_INDEX_WILDCARD, wildcard_list_indexes
 from orchestrator.core.search.query.mixins import OrderDirection
 from orchestrator.core.search.query.queries import AggregateQuery, CountQuery, Query
 
@@ -60,6 +62,11 @@ class ComponentInfo(BaseModel):
         extra="forbid",
         use_enum_values=True,
     )
+
+
+# Caps the path rows read per request. A search matching more rows than this is silently truncated, so
+# leaves beyond the cap do not appear in the paths response.
+MAX_PATH_ROWS = 1000
 
 
 def create_path_autocomplete_lquery(prefix: str) -> str:
@@ -131,13 +138,25 @@ def build_paths_query(entity_type: EntityType, prefix: str | None = None, q: str
     return stmt
 
 
-def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[ComponentInfo]]:
+def _clean_path_segments(path: str) -> list[str]:
+    """Split a path into its segments, dropping the list-index segments (numeric or the wildcard)."""
+    return [seg for seg in path.split(".") if not (seg.isdigit() or seg == LIST_INDEX_WILDCARD)]
+
+
+def process_path_rows(rows: Sequence[Row], leaf_limit: int | None = None) -> tuple[list[LeafInfo], list[ComponentInfo]]:
     """Process query results to extract leaves and components information.
 
     Parameters
     ----------
     rows : Sequence[Row]
-        Database rows containing path and value_type information
+        Database rows containing path and value_type information, in ranking order. Leaves are returned in the
+        order they first appear in `rows`, each with all of its paths.
+    leaf_limit : int | None
+        Keep only the first `leaf_limit` leaves, each with all of its paths. Counting leaves rather than rows
+        keeps a field with many paths from filling the limit. None keeps all leaves.
+
+    Paths that differ only in a list index are returned once, with the index replaced by the list-index wildcard
+    (`subscription.port.*.node.name`); a filter on that path matches every list element.
 
     Returns:
     -------
@@ -146,32 +165,29 @@ def process_path_rows(rows: Sequence[Row]) -> tuple[list[LeafInfo], list[Compone
     """
     leaves_dict: dict[str, set[UIType]] = defaultdict(set)
     leaves_paths_dict: dict[str, set[str]] = defaultdict(set)
-    components_set: set[str] = set()
 
+    # Explicit loop: one pass fills two dicts keyed by leaf, whose insertion order is the ranking order.
     for row in rows:
         path, value_type = row
 
         path_str = str(path)
-        path_segments = path_str.split(".")
-
-        # Remove numeric segments
-        clean_segments = [seg for seg in path_segments if not seg.isdigit()]
+        clean_segments = _clean_path_segments(path_str)
 
         if clean_segments:
             # Last segment is a leaf
             leaf_name = clean_segments[-1]
             ui_type = UIType.from_field_type(FieldType(value_type))
             leaves_dict[leaf_name].add(ui_type)
-            leaves_paths_dict[leaf_name].add(path_str)
-
-            # All segments except the first/last are components
-            for component in clean_segments[1:-1]:
-                components_set.add(component)
+            leaves_paths_dict[leaf_name].add(wildcard_list_indexes(path_str))
 
     leaves = [
         LeafInfo(name=leaf, ui_types=list(types), paths=sorted(leaves_paths_dict[leaf]))
-        for leaf, types in leaves_dict.items()
+        for leaf, types in islice(leaves_dict.items(), leaf_limit)
     ]
+    # All segments except the first/last are components
+    components_set = {
+        component for leaf in leaves for path in leaf.paths for component in _clean_path_segments(path)[1:-1]
+    }
     components = [ComponentInfo(name=component, ui_types=[UIType.COMPONENT]) for component in sorted(components_set)]
 
     return leaves, components

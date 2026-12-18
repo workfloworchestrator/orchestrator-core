@@ -21,6 +21,7 @@ from orchestrator.core.search.aggregations import AggregationType
 from orchestrator.core.search.core.types import EntityType, FieldType
 from orchestrator.core.search.filters import FilterCondition, FilterTree, LtreeFilter, PathFilter
 from orchestrator.core.search.filters.definitions import operators_for
+from orchestrator.core.search.filters.ltree_filters import path_expression
 from orchestrator.core.search.query.exceptions import (
     EmptyFilterPathError,
     IncompatibleAggregationTypeError,
@@ -108,14 +109,14 @@ async def validate_filter_path(path: str, session: AsyncSession) -> str | None:
     """Check if a given path exists in the index and return its field type.
 
     Args:
-        path (str): The fully qualified LTree path.
+        path (str): The fully qualified LTree path; a list-index wildcard segment matches any list index.
         session: Async database session
 
     Returns:
         Optional[str]: The value type of the field if found, otherwise None.
     """
 
-    stmt = select(AiSearchIndex.value_type).where(AiSearchIndex.path == Ltree(path)).limit(1)
+    stmt = select(AiSearchIndex.value_type).where(path_expression(AiSearchIndex.path, path)).limit(1)
     result = await session.execute(stmt)
     scalar = result.scalar_one_or_none()
     return scalar.value if scalar else None

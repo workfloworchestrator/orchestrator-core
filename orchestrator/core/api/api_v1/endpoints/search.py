@@ -35,7 +35,12 @@ from orchestrator.core.search.core.exceptions import InvalidSearchPageError, Que
 from orchestrator.core.search.core.types import EntityType, UIType
 from orchestrator.core.search.filters.definitions import TypeDefinition, generate_definitions
 from orchestrator.core.search.query import QueryState, engine
-from orchestrator.core.search.query.builder import build_paths_query, create_path_autocomplete_lquery, process_path_rows
+from orchestrator.core.search.query.builder import (
+    MAX_PATH_ROWS,
+    build_paths_query,
+    create_path_autocomplete_lquery,
+    process_path_rows,
+)
 from orchestrator.core.search.query.exceptions import SEARCH_INPUT_ERRORS
 from orchestrator.core.search.query.export import export_records_to_csv
 from orchestrator.core.search.query.page import execute_search_page
@@ -289,7 +294,12 @@ async def list_paths(
     prefix: str = Query("", min_length=0),
     q: str | None = Query(None, description="Query for path suggestions"),
     entity_type: EntityType = Query(EntityType.SUBSCRIPTION),
-    limit: int = Query(10, ge=1, le=10),
+    limit: int | None = Query(
+        None,
+        ge=1,
+        le=10,
+        description="Maximum number of fields (leaves), each with all of its paths. Omit to return every field.",
+    ),
     session: AsyncSession = Depends(get_async_session),
 ) -> PathsResponse:
 
@@ -302,11 +312,11 @@ async def list_paths(
                 detail=f"Prefix '{prefix}' creates an invalid search pattern.",
             )
     stmt = build_paths_query(entity_type=entity_type, prefix=prefix, q=q)
-    stmt = stmt.limit(limit)
+    stmt = stmt.limit(MAX_PATH_ROWS)
     execute_result = await session.execute(stmt)
     rows = execute_result.all()
 
-    leaves, components = process_path_rows(rows)
+    leaves, components = process_path_rows(rows, leaf_limit=limit)
     return PathsResponse(leaves=leaves, components=components)
 
 
