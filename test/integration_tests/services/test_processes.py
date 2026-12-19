@@ -39,6 +39,7 @@ from orchestrator.core.services.processes import (
     _get_process,
     _get_running_processes,
     _run_process_async,
+    create_process,
     load_process,
     marshall_processes,
     resume_process,
@@ -68,6 +69,7 @@ from orchestrator.core.workflow import (
     begin,
     done,
     init,
+    inputstep,
     make_step_function,
     make_workflow,
     step,
@@ -75,6 +77,7 @@ from orchestrator.core.workflow import (
     workflow,
 )
 from orchestrator.core.workflows.removed_workflow import removed_workflow
+from pydantic_forms.core import FormPage
 from pydantic_forms.core.translations import translations
 from pydantic_forms.exceptions import FormValidationError
 from test.integration_tests.conftest import wait_for_running_jobs_count
@@ -1386,6 +1389,105 @@ def test_resume_process_full_happy_flow(mock_run_process_async, sample_workflow_
             resume_process(process, user_inputs=[{"test_field_2": "test input 2"}])
             process = _get_process(process_id)
             assert process.last_status == ProcessStatus.COMPLETED
+
+
+@step("Read the initial state")
+def _read_initial_state(process_id, test_field):
+    return {"read_process_id": process_id, "read_test_field": test_field}
+
+
+@mock.patch("orchestrator.core.services.executors.threadpool._run_process_async")
+def test_retrying_a_process_whose_first_step_failed_resumes_with_the_initial_state(mock_run_process_async):
+    # A failed step stores only its error, so no step holds the state the process started with.
+    mock_run_process_async.side_effect = lambda process_id, fn, **_: run_sync(process_id, fn)
+    read_initial_state_workflow = workflow(initial_input_form=initial_input_form)(
+        lambda: init >> _read_initial_state >> done
+    )
+    with mock.patch.object(db.session, "rollback"):
+        with WorkflowInstanceForTests(read_initial_state_workflow, "read_initial_state_workflow"):
+            process_id = create_process("read_initial_state_workflow", [{"test_field": "test input"}]).process_id
+            db.session.add(
+                ProcessStepTable(
+                    process_id=process_id,
+                    name="Start",
+                    status=StepStatus.FAILED,
+                    state=error_state_to_dict(Exception("Database unreachable")),
+                )
+            )
+            process = _get_process(process_id)
+            process.last_status = ProcessStatus.FAILED
+
+            resume_process(process)
+
+            process = _get_process(process_id)
+            assert process.last_status == ProcessStatus.COMPLETED
+            assert process.steps[-1].state["read_process_id"] == str(process_id)
+            assert process.steps[-1].state["read_test_field"] == "test input"
+
+
+@inputstep("Confirm", assignee=Assignee.SYSTEM)
+def _confirm(test_field):
+    class ConfirmForm(FormPage):
+        confirmed: bool
+
+    user_input = yield ConfirmForm
+    return user_input.model_dump()
+
+
+@mock.patch("orchestrator.core.services.executors.threadpool._run_process_async")
+def test_retrying_a_first_input_step_that_failed_posts_its_form_on_the_initial_state(mock_run_process_async):
+    # The form of the input step reads `test_field`, which only the initial state holds.
+    mock_run_process_async.side_effect = lambda process_id, fn, **_: run_sync(process_id, fn)
+    confirm_workflow = workflow(initial_input_form=initial_input_form)(lambda: begin >> _confirm >> done)
+    with mock.patch.object(db.session, "rollback"):
+        with WorkflowInstanceForTests(confirm_workflow, "confirm_workflow"):
+            process_id = create_process("confirm_workflow", [{"test_field": "test input"}]).process_id
+            db.session.add(
+                ProcessStepTable(
+                    process_id=process_id,
+                    name="Confirm",
+                    status=StepStatus.FAILED,
+                    state=error_state_to_dict(Exception("Database unreachable")),
+                )
+            )
+            process = _get_process(process_id)
+            process.last_status = ProcessStatus.FAILED
+
+            resume_process(process, user_inputs=[{"confirmed": True}])
+
+            process = _get_process(process_id)
+            assert process.steps[-1].state["process_id"] == str(process_id)
+            assert process.steps[-1].state["test_field"] == "test input"
+
+
+def test_load_process_whose_first_parallel_step_failed_ignores_its_branch_rows():
+    # Successful branch rows do not hold the state of the process, so they must not stand in for the initial state.
+    read_initial_state_workflow = workflow(initial_input_form=initial_input_form)(
+        lambda: init >> _read_initial_state >> done
+    )
+    with WorkflowInstanceForTests(read_initial_state_workflow, "read_initial_state_workflow"):
+        process_id = create_process("read_initial_state_workflow", [{"test_field": "test input"}]).process_id
+        fork = ProcessStepTable(
+            process_id=process_id,
+            name="Parallel",
+            status=StepStatus.FAILED,
+            state=error_state_to_dict(Exception("Branch failed")),
+            branch_kind=BranchKind.PARALLEL,
+            branch_count=1,
+        )
+        branch_start = ProcessStepTable(process_id=process_id, name="Start", status=StepStatus.SUCCESS, state={})
+        db.session.add_all([fork, branch_start])
+        db.session.flush()
+        db.session.add(
+            ProcessStepRelationTable(
+                parent_step_id=fork.step_id, child_step_id=branch_start.step_id, order_id=0, branch_index=0
+            )
+        )
+
+        state = load_process(_get_process(process_id)).state.unwrap()
+
+        assert state["process_id"] == str(process_id)
+        assert state["test_field"] == "test input"
 
 
 def _running_process_whose_latest_step_is(workflow_id, name: str, status: StepStatus, **columns) -> ProcessTable:
