@@ -56,6 +56,18 @@ class MemoryDistLockManager(Thread):
             self.locks[resource] = resource_lock, expire_at
             return resource_lock
 
+    async def extend_lock(self, lock: Lock, expiration_seconds: int) -> None:
+        with self.manager_lock:
+            for resource, (resource_lock, _) in self.locks.items():
+                if lock is resource_lock:
+                    self.locks[resource] = resource_lock, time() + expiration_seconds
+                    logger.debug("Extended lock for resource", resource=resource, expiration_seconds=expiration_seconds)
+                    return
+            logger.debug("Cannot extend unknown lock")
+
+    def extend_sync(self, lock: Lock, expiration_seconds: int) -> None:
+        asyncio.run(self.extend_lock(lock, expiration_seconds))
+
     async def release_lock(self, lock: Lock) -> None:
         with self.manager_lock:
             lock.release()

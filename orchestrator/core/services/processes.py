@@ -46,6 +46,7 @@ from orchestrator.core.db import (
 from orchestrator.core.db.database import transactional
 from orchestrator.core.db.models import FAILED_REASON_LENGTH, TRACEBACK_LENGTH, ProcessStepRelationTable
 from orchestrator.core.distlock import distlock_manager
+from orchestrator.core.distlock.distlock_manager import DistLock
 from orchestrator.core.schemas.engine_settings import WorkerStatus
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing.hooks import index_entity, index_process_and_subscriptions
@@ -1166,6 +1167,17 @@ def resume_snapshot(process: ProcessTable) -> ProcessResumeSnapshot:
     return ProcessResumeSnapshot(process.last_status, last_step.step_id if last_step else None)
 
 
+def _renew_resume_all_lock(lock: DistLock, expiration_seconds: int) -> None:
+    """Renew the resume-all lock so the total run may exceed the initial expiration.
+
+    A failed renewal must not stop resuming the remaining processes.
+    """
+    try:
+        distlock_manager.extend_sync(lock, expiration_seconds)
+    except Exception:
+        logger.exception("Failed to extend resume-all lock")
+
+
 async def _async_resume_processes(
     processes: Sequence[ProcessTable],
     user_name: str,
@@ -1176,6 +1188,9 @@ async def _async_resume_processes(
 
     The resume runs in the background, some time after the caller authorized it. A process is only resumed while it
     is still in the state the user was authorized for (same status, same last step); otherwise it is skipped.
+
+    The lock is renewed before each process, so a run lasting longer than the initial lock expiration
+    keeps its lock as long as each individual resume finishes within that expiration.
 
     Args:
         processes: Processes from database
@@ -1195,6 +1210,7 @@ async def _async_resume_processes(
     def run() -> None:
         try:
             for _proc in processes:
+                _renew_resume_all_lock(lock, lock_expiration)
                 try:
                     process = _get_process(_proc.process_id)
                     if (snapshot := resume_snapshot(process)) != authorized.get(_proc.process_id):
