@@ -26,7 +26,6 @@ from deepmerge.merger import Merger
 from deprecated import deprecated
 from more_itertools import last
 from pytz import utc
-from requests.adapters import MaxRetryError
 from sqlalchemy import ColumnElement, Select, delete, exists, select
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -277,10 +276,8 @@ def _update_process(process_id: UUID, step: Step, process_state: WFProcess) -> P
 
     p.last_step = step.name
     awaits_branches = process_state.iswaiting() and step.branching is not None
-    p.last_status = (
-        ProcessStatus.AWAITING_BRANCHES
-        if awaits_branches
-        else next_status(p.last_status, step_event(process_state.status))
+    p.last_status = next_status(
+        p.last_status, "await_branches" if awaits_branches else step_event(process_state.status)
     )
     p.assignee = step.assignee
 

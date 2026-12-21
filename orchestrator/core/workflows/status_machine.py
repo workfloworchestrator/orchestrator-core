@@ -51,6 +51,7 @@ class ProcessStatusMachine(StateMachine):
     suspended = State(value=ProcessStatus.SUSPENDED)
     waiting = State(value=ProcessStatus.WAITING)
     awaiting_callback = State(value=ProcessStatus.AWAITING_CALLBACK)
+    awaiting_branches = State(value=ProcessStatus.AWAITING_BRANCHES)
     aborted = State(value=ProcessStatus.ABORTED)
     completed = State(value=ProcessStatus.COMPLETED)
     resumed = State(value=ProcessStatus.RESUMED)
@@ -62,8 +63,19 @@ class ProcessStatusMachine(StateMachine):
         api_unavailable = State(value=ProcessStatus.API_UNAVAILABLE)
         inconsistent_data = State(value=ProcessStatus.INCONSISTENT_DATA)
 
-    _any = (created, running, suspended, waiting, awaiting_callback, aborted, failure, completed, resumed)
-    _cancellable = (created, running, suspended, waiting, awaiting_callback, failure, resumed)
+    _any = (
+        created,
+        running,
+        suspended,
+        waiting,
+        awaiting_callback,
+        awaiting_branches,
+        aborted,
+        failure,
+        completed,
+        resumed,
+    )
+    _cancellable = (created, running, suspended, waiting, awaiting_callback, awaiting_branches, failure, resumed)
 
     # Step results: the next status does not depend on the current one, like `Process.overall_status`.
     step_success = running.from_(*_any)
@@ -71,6 +83,8 @@ class ProcessStatusMachine(StateMachine):
     step_suspend = suspended.from_(*_any)
     step_waiting = waiting.from_(*_any)
     step_awaiting_callback = awaiting_callback.from_(*_any)
+    # A parallel step saved while its branches still run. Not resumable: it continues when they finish.
+    await_branches = awaiting_branches.from_(*_any)
     step_abort = aborted.from_(*_any)
     step_complete = completed.from_(*_any)
     # A failed step is refined by the class of its error, see `_default_process_func`.

@@ -35,6 +35,7 @@ subtypes of `FAILED`: every event that applies to `FAILED` applies to them too.
 | `step_suspend` | `SUSPENDED` | every status |
 | `step_waiting` | `WAITING` | every status |
 | `step_awaiting_callback` | `AWAITING_CALLBACK` | every status |
+| `await_branches` | `AWAITING_BRANCHES` | every status |
 | `step_abort` | `ABORTED` | every status |
 | `step_complete` | `COMPLETED` | every status |
 | `step_failed` | `INCONSISTENT_DATA`, `API_UNAVAILABLE` or `FAILED` | every status |
@@ -71,6 +72,7 @@ stateDiagram-v2
     RUNNING --> SUSPENDED: step_suspend
     RUNNING --> WAITING: step_waiting
     RUNNING --> AWAITING_CALLBACK: step_awaiting_callback
+    RUNNING --> AWAITING_BRANCHES: await_branches
     RUNNING --> failure: step_failed
     RUNNING --> COMPLETED: step_complete
     RUNNING --> ABORTED: step_abort
