@@ -67,6 +67,24 @@ def test_release_sync(manager: MemoryDistLockManager) -> None:
     assert "resource-j" not in MemoryDistLockManager.locks
 
 
+async def test_extend_lock_pushes_expiry_out(manager: MemoryDistLockManager) -> None:
+    lock = await manager.get_lock("resource-k", 10)
+    assert lock is not None
+    before = time()
+    await manager.extend_lock(lock, 60)
+    _, expire_at = MemoryDistLockManager.locks["resource-k"]
+    assert expire_at >= before + 60
+
+
+def test_extend_sync_pushes_expiry_out(manager: MemoryDistLockManager) -> None:
+    lock = asyncio.run(manager.get_lock("resource-l", 10))
+    assert lock is not None
+    before = time()
+    manager.extend_sync(lock, 60)
+    _, expire_at = MemoryDistLockManager.locks["resource-l"]
+    assert expire_at >= before + 60
+
+
 # --- expiration ---
 
 

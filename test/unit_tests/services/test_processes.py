@@ -12,17 +12,20 @@
 # limitations under the License.
 
 from unittest import mock
+from uuid import uuid4
 
 import pytest
 
 from oauth2_lib.fastapi import OIDCUserModel
-from orchestrator.core.db import ProcessStepTable
+from orchestrator.core.db import ProcessStepTable, ProcessTable
 from orchestrator.core.services.processes import (
+    _async_resume_processes,
     _is_failed_step_group_row,
     _recoverwf,
     authorize_start_workflow,
     can_be_resumed,
     create_process,
+    resume_snapshot,
 )
 from orchestrator.core.targets import Target
 from orchestrator.core.utils.errors import WorkflowNotAuthorizedError, WorkflowNotFoundError
@@ -268,3 +271,39 @@ def test_failed_plain_step_never_replaces_the_latest_row_because_of_a_marker():
     last_db_step = ProcessStepTable(status=StepStatus.SUCCESS, state=IN_PROGRESS_STATE, name="Group")
 
     assert _is_failed_step_group_row(step("Group")(dict), Failed({}), last_db_step) is False
+
+
+class _SyncExecutor:
+    """Thread pool stand-in that runs submitted work immediately, like TESTING mode."""
+
+    def submit(self, fn, *args, **kwargs):
+        fn(*args, **kwargs)
+        handle = mock.Mock()
+        handle.result.return_value = None
+        return handle
+
+
+@mock.patch("orchestrator.core.services.processes.resume_process")
+@mock.patch("orchestrator.core.services.processes._get_process")
+@mock.patch("orchestrator.core.services.processes.get_thread_pool", return_value=_SyncExecutor())
+@mock.patch("orchestrator.core.services.processes.distlock_manager")
+async def test_async_resume_processes_extends_lock_for_each_process(
+    mock_distlock, _mock_pool, mock_get_process, _mock_resume
+):
+    """A run taking longer than the initial TTL keeps its lock: it is renewed before each process."""
+    processes = [mock.Mock(spec=ProcessTable()) for _ in range(3)]
+    for process in processes:
+        process.process_id = uuid4()
+        process.last_status = ProcessStatus.FAILED
+        process.steps = []
+    mock_get_process.side_effect = processes
+    mock_lock = mock.Mock()
+    mock_distlock.get_lock = mock.AsyncMock(return_value=mock_lock)
+    authorized = {process.process_id: resume_snapshot(process) for process in processes}
+
+    assert await _async_resume_processes(processes, "testusername", authorized) is True
+
+    # Initial TTL is max(30, len(processes) // 10) == 30; renewing with it before every
+    # process lets the total run exceed that TTL without losing the lock.
+    assert mock_distlock.extend_sync.call_args_list == [mock.call(mock_lock, 30)] * len(processes)
+    mock_distlock.release_sync.assert_called_once_with(mock_lock)

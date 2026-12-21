@@ -56,6 +56,12 @@ class DistLockManager:
     async def get_lock(self, resource: str, expiration_seconds: int) -> DistLock | None:
         return await self._backend.get_lock(resource, expiration_seconds)
 
+    async def extend_lock(self, resource: DistLock, expiration_seconds: int) -> None:
+        await self._backend.extend_lock(resource, expiration_seconds)  # type: ignore
+
+    def extend_sync(self, resource: DistLock, expiration_seconds: int) -> None:
+        self._backend.extend_sync(resource, expiration_seconds)  # type: ignore
+
     async def release_lock(self, resource: DistLock) -> None:
         await self._backend.release_lock(resource)  # type: ignore
 
