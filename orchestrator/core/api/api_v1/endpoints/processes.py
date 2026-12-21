@@ -18,7 +18,7 @@ import zlib
 from collections.abc import AsyncGenerator, Callable
 from functools import partial
 from http import HTTPStatus
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 import structlog
@@ -97,6 +97,7 @@ from orchestrator.core.websocket import (
     websocket_manager,
 )
 from orchestrator.core.workflow import ProcessStat, ProcessStatus, StepList, Workflow
+from orchestrator.core.workflows.status_machine import can_transition
 from pydantic_forms.types import JSON, State
 
 router = APIRouter()
@@ -182,25 +183,16 @@ async def resume_denial(process: ProcessTable, user_model: OIDCUserModel | None)
         None when allowed, otherwise the HTTP status and message to refuse the request with.
 
     """
-    match process.last_status:
-        case ProcessStatus.SUSPENDED:
-            actions: tuple[ResumeAction, ...] = ("resume_workflow",)
-        case ProcessStatus.RESUMED:
-            actions = ("resume_workflow", "retry_workflow")
-        case (
-            ProcessStatus.FAILED
-            | ProcessStatus.WAITING
-            | ProcessStatus.API_UNAVAILABLE
-            | ProcessStatus.INCONSISTENT_DATA
-        ):
-            actions = ("retry_workflow",)
-        case ProcessStatus.AWAITING_CALLBACK:
+    actions: tuple[ResumeAction, ...] = tuple(
+        action for action in get_args(ResumeAction) if can_transition(process.last_status, action)
+    )
+    if not actions:
+        if process.last_status == ProcessStatus.AWAITING_CALLBACK:
             return (
                 HTTPStatus.CONFLICT,
                 "A workflow awaiting a callback cannot be resumed, complete it through its callback route or abort it",
             )
-        case _:
-            return HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible"
+        return HTTPStatus.CONFLICT, f"Resuming a {process.last_status.lower()} workflow is not possible"
 
     pstat = await run_in_threadpool(load_process, process)
     steps = get_steps_to_evaluate_for_rbac(pstat)
@@ -267,18 +259,14 @@ async def delete(process_id: UUID, session: AsyncSession = Depends(get_async_ses
     await broadcast_process_update_to_websocket_async(process.process_id)
 
 
-# A bulk resume cannot send form input, so only statuses that resume without it are allowed.
-BULK_RESUME_STATUSES = (
-    ProcessStatus.FAILED,
-    ProcessStatus.WAITING,
-    ProcessStatus.API_UNAVAILABLE,
-    ProcessStatus.INCONSISTENT_DATA,
-)
+#: A bulk resume cannot send form input, so only statuses that resume without it are allowed.
+#: Derived from the `bulk_resume` event of `ProcessStatusMachine`.
+BULK_RESUME_STATUSES = tuple(status for status in ProcessStatus if can_transition(status, "bulk_resume"))
 
 
 def _abort_error(process: ProcessTable) -> str | None:
     """Return why `process` cannot be aborted, or None when it can."""
-    if process.last_status in (ProcessStatus.COMPLETED, ProcessStatus.ABORTED):
+    if not can_transition(process.last_status, "cancel"):
         return f"Aborting a {process.last_status.lower()} process is not possible"
     return None
 
