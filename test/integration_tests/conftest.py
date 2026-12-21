@@ -31,9 +31,7 @@ pytest_plugins = [
 from collections.abc import Iterator  # noqa: E402
 
 import pytest  # noqa: E402
-from alembic.config import Config  # noqa: E402
 
-from orchestrator.core.testing.fixtures import make_alembic_config  # noqa: E402
 from test.integration_tests._async_session import session_joined_async  # noqa: E402
 from test.integration_tests._fixtures import (  # noqa: E402
     CUSTOMER_ID,
@@ -49,17 +47,6 @@ __all__ = [
     "do_refresh_subscriptions_search_view",
     "wait_for_running_jobs_count",
 ]
-
-
-@pytest.fixture(scope="session")
-def alembic_config(db_uri: str) -> Config:
-    """Use the orchestrator-core migrations directly, ignoring any downstream alembic.ini in cwd.
-
-    The root alembic.ini in this repository points to orchestrator/migrations which is a
-    placeholder for downstream orchestrators and lacks env.py. Integration tests for
-    orchestrator-core itself must always use the core migrations.
-    """
-    return make_alembic_config(db_uri, alembic_ini=None)
 
 
 @pytest.fixture(autouse=True)
