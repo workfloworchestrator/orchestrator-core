@@ -16,6 +16,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from orchestrator.core.search.aggregations import AggregationType
 from orchestrator.core.search.core.types import EntityType, FieldType, FilterOp, UIType
@@ -41,6 +42,7 @@ from orchestrator.core.search.query.validation import (
     complete_filter_validation,
     is_filter_compatible_with_field_type,
     validate_aggregation_field,
+    validate_filter_path,
     validate_grouping_fields,
     validate_order_by_fields,
     validate_structured_order_by_element,
@@ -95,6 +97,25 @@ def test_ltree_filter_always_compatible(field_type: FieldType):
 )
 def test_filter_compatibility_matrix(filter_condition, field_type: FieldType, expected: bool):
     assert is_filter_compatible_with_field_type(filter_condition, field_type) is expected
+
+
+# =============================================================================
+# validate_filter_path
+# =============================================================================
+
+
+async def test_validate_filter_path_matches_a_wildcard_path_against_any_list_index():
+    session = AsyncMock()
+    session.execute.return_value = MagicMock()
+
+    await validate_filter_path("subscription.port.*.node.speed", session)
+
+    stmt = session.execute.await_args.args[0]
+    where = stmt.whereclause.compile(dialect=postgresql.dialect())
+    assert sorted(where.params.values()) == [
+        r"^subscription\.port\.[0-9]+\.node\.speed$",
+        "subscription.port.*{1}.node.speed",
+    ]
 
 
 # =============================================================================

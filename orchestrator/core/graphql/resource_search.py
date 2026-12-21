@@ -116,19 +116,23 @@ async def _execute_resource_search(
     `first` is the page size; `after` skips hits, structured search only.
     `search.entity_ids` isn't saved with the query, so pass it on every page, cursor pages included.
 
+    The search runs on its own session: a search nested in a list, such as `processes { subscriptions(search: ...) }`,
+    is resolved once per parent concurrently, and an AsyncSession does not allow concurrent operations.
+
     Raises:
         GraphQLError: When `search` is combined with other arguments, or the search itself fails.
     """
     _reject_non_search_arguments(info)
     with search_errors_to_graphql("Search failed", entity_type=entity_type):
-        return await execute_search_page(
-            info.context.session,
-            query=None if search.cursor else search.to_select_query(entity_type, first),
-            cursor=search.cursor,
-            entity_type=entity_type,
-            entity_ids=search.entity_ids,
-            offset=after,
-        )
+        async with info.context.async_session() as session:
+            return await execute_search_page(
+                session,
+                query=None if search.cursor else search.to_select_query(entity_type, first),
+                cursor=search.cursor,
+                entity_type=entity_type,
+                entity_ids=search.entity_ids,
+                offset=after,
+            )
 
 
 def _search_edge(result: SearchResult, node: T) -> SearchEdge[T]:

@@ -5,7 +5,7 @@
 #
 # Labels are namespaced:
 #   kind/*  — the type of change (drives most changelog sections)
-#   area/*  — the code area (only "Search / LLM" is its own section today)
+#   area/*  — the code area ("Search / LLM" and "Parallel Steps" are their own sections)
 #
 # `gh label create --force` is idempotent: it creates the label, or updates its
 # color/description if it already exists. Safe to run repeatedly.
