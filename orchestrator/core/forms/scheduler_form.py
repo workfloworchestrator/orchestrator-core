@@ -13,7 +13,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import structlog
@@ -251,7 +251,7 @@ def _build_subscription_form(sub_map: dict[str, str], config: ConfigDict) -> typ
 
             @model_validator(mode="before")
             @classmethod
-            def check_eligible_subscriptions(cls) -> None:
+            def check_eligible_subscriptions(cls, data: Any) -> Any:
                 raise ValueError(
                     "No eligible subscriptions found for this workflow. "
                     "Ensure at least one active, in-sync subscription exists for this product."
