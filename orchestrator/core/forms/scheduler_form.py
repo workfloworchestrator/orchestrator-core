@@ -13,12 +13,12 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Never
 from uuid import UUID
 
 import structlog
 from apscheduler.triggers.cron import CronTrigger
-from pydantic import AfterValidator, ConfigDict
+from pydantic import AfterValidator, ConfigDict, model_validator
 from sqlalchemy import select
 from typing_extensions import TypedDict
 
@@ -213,38 +213,70 @@ def form_generator_send(form_generator: FormGenerator, data: dict | None) -> tup
         return True, e.value
 
 
-async def _modify_reconcile_sub_form(task_name: str, target: Target, config: ConfigDict) -> FormGeneratorAsync:
-    """Yield product/subscription choice forms; final yield is the selected subscription UUID."""
+def _build_product_form(products: dict[str, ProductTable], config: ConfigDict) -> type:
+    """Return a SelectProductForm class for choosing among multiple products."""
     from orchestrator.core.forms import FormPage
 
-    products = _get_workflow_products(task_name)
+    product_mapping = {pid: (pid, p.name) for pid, p in products.items()}
+    ProductChoice = Choice.__call__("ProductChoice", product_mapping)
 
-    if len(products) > 1:
-        product_mapping = {pid: (pid, p.name) for pid, p in products.items()}
-        ProductChoice = Choice.__call__("ProductChoice", product_mapping)
+    class SelectProductForm(FormPage):
+        model_config = config
+        product_type: ProductChoice  # type: ignore[valid-type]
 
-        class SelectProductForm(FormPage):
-            model_config = config
-            product: ProductChoice  # type: ignore[valid-type]
+    return SelectProductForm
 
-        product_form = yield SelectProductForm
-        selected_product_ids = [UUID(product_form.product.name)]
-    else:
-        selected_product_ids = [UUID(pid) for pid in products]
 
-    sub_map = _subscription_choice_map(selected_product_ids, task_name, target)
+def _build_subscription_form(sub_map: dict[str, str], config: ConfigDict) -> type:
+    """Return a SelectSubscriptionForm class for choosing among eligible subscriptions.
+
+    Displays a separate, no-op form with a 'callout' banner in the case there
+    are no valid subscriptions passed into the function (empty `sub_map`)
+    """
+    from orchestrator.core.forms import FormPage
+
     if not sub_map:
-        raise ValueError("No eligible subscriptions found for this workflow")
+        NoSubsCallout = callout(
+            header="No eligible subscriptions",
+            message=(
+                "There are no active, in-sync subscriptions available for this workflow. "
+                "Create a subscription first, then come back to schedule it."
+            ),
+            message_type=CalloutMessageType.WARNING,
+        )
+
+        class NoEligibleSubscriptionsForm(FormPage):
+            model_config = config
+            no_eligible_subscriptions: NoSubsCallout  # type: ignore[valid-type]
+
+            @model_validator(mode="before")
+            @classmethod
+            def check_eligible_subscriptions(cls) -> Never:
+                raise ValueError(
+                    "No eligible subscriptions found for this workflow. "
+                    "Ensure at least one active, in-sync subscription exists for this product."
+                )
+
+        return NoEligibleSubscriptionsForm
 
     SubscriptionChoice = Choice.__call__("SubscriptionChoice", {k: (k, v) for k, v in sub_map.items()})
 
     class SelectSubscriptionForm(FormPage):
         model_config = config
-        subscription_id: SubscriptionChoice  # type: ignore[valid-type]
+        subscription_id_info: SubscriptionChoice  # type: ignore[valid-type]
 
-    sub_form = yield SelectSubscriptionForm
-    # Final yield: the result, as a dict (matching the FormGeneratorAsync protocol)
-    yield {"subscription_id": str(sub_form.subscription_id.name)}
+    return SelectSubscriptionForm
+
+
+def _get_trigger_kwargs(schedule_type: ScheduleTypeEnum, schedule_type_data: dict) -> dict:
+    """Return APScheduler trigger kwargs for the chosen schedule type."""
+    match schedule_type:
+        case ScheduleTypeEnum.INTERVAL:
+            return get_interval_kwargs(schedule_type_data)
+        case ScheduleTypeEnum.CRON:
+            return get_cron_kwargs(schedule_type_data)
+        case _:
+            return {"run_date": schedule_type_data["start_date"]}
 
 
 async def configure_schedule_form(state: State) -> FormGeneratorAsync:
@@ -267,13 +299,19 @@ async def configure_schedule_form(state: State) -> FormGeneratorAsync:
     # Subscription selection for modify/reconcile workflows
     selected_subscription_id = None
     if task.target in (Target.MODIFY, Target.RECONCILE):
-        sub_gen = _modify_reconcile_sub_form(task_name, task.target, _model_config)
-        form_or_result = await sub_gen.asend(None)
-        while isinstance(form_or_result, type):  # it's a form class, not a dict result
-            user_data = yield form_or_result
-            form_or_result = await sub_gen.asend(user_data)
-        # form_or_result is now the final dict
-        selected_subscription_id = UUID(form_or_result["subscription_id"])
+        products = _get_workflow_products(task_name)
+
+        if len(products) > 1:
+            product_form = yield _build_product_form(products, _model_config)
+            selected_product_ids = [UUID(product_form.product_type.name)]
+        else:
+            selected_product_ids = [UUID(pid) for pid in products]
+
+        sub_map = _subscription_choice_map(selected_product_ids, task_name, task.target)
+
+        # Will display an error to the user if sub_map is empty
+        sub_form = yield _build_subscription_form(sub_map, _model_config)
+        selected_subscription_id = UUID(sub_form.subscription_id_info.name)
 
     user_inputs = []
     if has_initial_form(task):
@@ -322,13 +360,7 @@ async def configure_schedule_form(state: State) -> FormGeneratorAsync:
         "start_date": datetime.fromtimestamp(_schedule_type_data["start_date"], UTC)
     }
 
-    match schedule_date_form.schedule_type:
-        case ScheduleTypeEnum.INTERVAL:
-            trigger_kwargs = get_interval_kwargs(schedule_type_data)
-        case ScheduleTypeEnum.CRON:
-            trigger_kwargs = get_cron_kwargs(schedule_type_data)
-        case _:
-            trigger_kwargs = {"run_date": schedule_type_data["start_date"]}
+    trigger_kwargs = _get_trigger_kwargs(schedule_date_form.schedule_type, schedule_type_data)
 
     yield {
         "workflow_id": workflow_id,

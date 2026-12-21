@@ -172,7 +172,7 @@ def test_scheduler_modify_workflow_single_product_subscription_choice(test_clien
 
     user_input = [
         {"task": "Modify Note"},
-        {"subscription_id": sub_id},  # SelectSubscriptionForm
+        {"subscription_id_info": sub_id},  # SelectSubscriptionForm
         {"note": "scheduled note"},  # ModifyNoteForm (inner generator page 2)
         {"task": "Modify Note", "schedule_type": "Once"},  # ScheduleTypeForm
         {"task": "Modify Note", "schedule_type": "Once"},  # ScheduleDateForm
@@ -211,8 +211,8 @@ def test_scheduler_modify_workflow_multiple_products_subscription_choice(
 
     user_input = [
         {"task": "Modify Note"},
-        {"product": product_1_id},  # SelectProductForm
-        {"subscription_id": sub_id},  # SelectSubscriptionForm (filtered to Product 1)
+        {"product_type": product_1_id},  # SelectProductForm
+        {"subscription_id_info": sub_id},  # SelectSubscriptionForm (filtered to Product 1)
         {"note": ""},  # ModifyNoteForm (inner generator page 2)
         {"task": "Modify Note", "schedule_type": "Once"},  # ScheduleTypeForm
         {"task": "Modify Note", "schedule_type": "Once"},  # ScheduleDateForm
@@ -242,7 +242,7 @@ def test_scheduler_reconcile_workflow_subscription_choice(
 
     user_input = [
         {"task": wf_description},
-        {"subscription_id": sub_id},  # SelectSubscriptionForm
+        {"subscription_id_info": sub_id},  # SelectSubscriptionForm
         # No additional workflow form pages (reconcile_workflow has no initial_input_form)
         {"task": wf_description, "schedule_type": "Once"},  # ScheduleTypeForm
         {"task": wf_description, "schedule_type": "Once"},  # ScheduleDateForm
@@ -259,14 +259,26 @@ def test_scheduler_reconcile_workflow_subscription_choice(
 
 
 def test_scheduler_modify_workflow_no_eligible_subscriptions(test_client, generic_product_1):
-    """When no subscriptions exist for a modify workflow, the form raises a ValueError.
+    """Test form when no subscriptions exist for workflow.
 
-    The Starlette test client re-raises unhandled server exceptions. The ValueError raised
-    when no eligible subscriptions are found propagates through the test client.
+    When no subscriptions exist for a modify workflow, the form shows a callout banner
+    and rejects submission with a validation error (400).
+
+    Step 1 (task selection only) returns the NoEligibleSubscriptionsForm schema (200).
+    Step 2 (submitting that form) triggers the model_validator which raises, returning 400.
     """
     # generic_product_1 exists but generic_subscription_1 is NOT created → no eligible subscriptions
-    user_input = [
-        {"task": "Modify Note"},
-    ]
-    with pytest.raises(ValueError, match="No eligible subscriptions found for this workflow"):
-        test_client.post("/api/forms/configure_schedule", json=user_input)
+
+    # Step 1: task selection → server returns the callout form schema (510 = "next page")
+    response = test_client.post("/api/forms/configure_schedule", json=[{"task": "Modify Note"}])
+    assert response.status_code == HTTPStatus.NOT_EXTENDED
+    # The 510 response body contains the NoEligibleSubscriptionsForm schema
+    assert "no_eligible_subscriptions" in str(response.json())
+
+    # Step 2: submit the callout form → model_validator rejects it with 400
+    response = test_client.post(
+        "/api/forms/configure_schedule",
+        json=[{"task": "Modify Note"}, {}],
+    )
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert "no eligible subscriptions" in str(response.json()).lower()
