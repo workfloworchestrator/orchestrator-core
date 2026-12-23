@@ -1460,6 +1460,41 @@ def test_retrying_a_first_input_step_that_failed_posts_its_form_on_the_initial_s
             assert process.steps[-1].state["test_field"] == "test input"
 
 
+FORM_INPUT = {"test_field": "test input"}
+STEP_STATE = {"saved_by": "step"}
+STEP_ERROR = {"error": "Database unreachable"}
+
+
+@pytest.mark.parametrize(
+    ("step_history", "expected_state"),
+    [
+        pytest.param([], FORM_INPUT, id="no-step-ran-uses-initial-state"),
+        pytest.param([(StepStatus.FAILED, STEP_ERROR)], FORM_INPUT, id="first-step-failed-uses-initial-state"),
+        pytest.param([(StepStatus.SUSPEND, STEP_STATE)], STEP_STATE, id="first-step-suspended-uses-step-state"),
+        pytest.param(
+            [(StepStatus.SUCCESS, STEP_STATE), (StepStatus.FAILED, STEP_ERROR)],
+            STEP_STATE,
+            id="second-step-failed-uses-first-step-state",
+        ),
+    ],
+)
+def test_load_process_uses_the_initial_state_only_when_no_step_saved_a_state(step_history, expected_state):
+    read_initial_state_workflow = workflow(initial_input_form=initial_input_form)(
+        lambda: init >> _read_initial_state >> done
+    )
+    with WorkflowInstanceForTests(read_initial_state_workflow, "read_initial_state_workflow"):
+        process_id = create_process("read_initial_state_workflow", [FORM_INPUT]).process_id
+        for step_name, (status, saved_state) in zip(["Start", "Read the initial state"], step_history):
+            db.session.add(ProcessStepTable(process_id=process_id, name=step_name, status=status, state=saved_state))
+            db.session.flush()
+
+        loaded_state = load_process(_get_process(process_id)).state.unwrap()
+
+        # The initial state also holds generated keys, such as the process id: compare only the keys of this test.
+        compared_keys = FORM_INPUT.keys() | STEP_STATE.keys()
+        assert {key: value for key, value in loaded_state.items() if key in compared_keys} == expected_state
+
+
 def test_load_process_whose_first_parallel_step_failed_ignores_its_branch_rows():
     # Successful branch rows do not hold the state of the process, so they must not stand in for the initial state.
     read_initial_state_workflow = workflow(initial_input_form=initial_input_form)(
