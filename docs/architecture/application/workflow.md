@@ -30,7 +30,7 @@ However, it is always up to the developer to implement the best practices as wel
   This prevents multiple workflows from manipulating the same subscription concurrently.
   One of the first actions a workflow should perform is to mark the subscription as `out of sync` to avoid conflicts.
 - **Step Retry Behaviour**: Failed steps can be retried indefinitely. Each retry starts from the state of the **last successfully completed** step.
-  When no step has completed yet, for example because the first step failed, the retry starts from the initial state of the process.
+  If no step has completed yet, for example because the first step failed, the retry starts from the initial state of the process.
 
 
 ### Coding gotchas
