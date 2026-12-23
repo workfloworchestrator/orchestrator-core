@@ -29,7 +29,7 @@ from typing import Any, cast
 import structlog
 
 from orchestrator.core.db import WorkflowTable, db
-from orchestrator.core.services.input_state import store_input_state
+from orchestrator.core.services.input_state import retrieve_input_state, store_input_state
 from orchestrator.core.services.processes import create_process, merge_state
 from orchestrator.core.targets import Target
 from orchestrator.core.utils.json import json_dumps, json_loads
@@ -297,7 +297,8 @@ def resume_workflow(
     elif persistent:
         _, current_state = persistent[-1]
     else:
-        current_state = Success({})
+        # No step cleared: the first step failed, so only the initial state holds the state the process started with.
+        current_state = Success(retrieve_input_state(process.process_id, "initial_state", False).input_state)
 
     user_input = post_form(remaining_steps[0].form, current_state.unwrap(), user_data)
     state = current_state.map(lambda state: merge_state(state, user_input))

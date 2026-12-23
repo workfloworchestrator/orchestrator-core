@@ -21,7 +21,7 @@ The orchestrator will always attempt to be as robust as possible when executing 
 However, it is always up to the developer to implement the best practices as well as they can.
 
 ### Safeguards in the orchestrator;
-<!-- diataxis: -->
+<!-- diataxis: reference -->
 
 - **Atomic Step Execution**: Each step is treated as an atomic unit.
   If a step fails, no partial changes are committed to the database.
@@ -30,6 +30,7 @@ However, it is always up to the developer to implement the best practices as wel
   This prevents multiple workflows from manipulating the same subscription concurrently.
   One of the first actions a workflow should perform is to mark the subscription as `out of sync` to avoid conflicts.
 - **Step Retry Behaviour**: Failed steps can be retried indefinitely. Each retry starts from the state of the **last successfully completed** step.
+  If no step has completed yet, for example because the first step failed, the retry starts from the initial state of the process.
 
 
 ### Coding gotchas

@@ -50,7 +50,7 @@ from orchestrator.core.schemas.engine_settings import WorkerStatus
 from orchestrator.core.search.core.types import EntityType
 from orchestrator.core.search.indexing.hooks import index_entity, index_process_and_subscriptions
 from orchestrator.core.services.executors.types import ExecutorFunction
-from orchestrator.core.services.input_state import store_input_state
+from orchestrator.core.services.input_state import retrieve_input_state, store_input_state
 from orchestrator.core.services.process_subscription import store_process_subscription_relation
 from orchestrator.core.services.workflows import get_workflow_by_name
 from orchestrator.core.settings import ExecutorType, app_settings
@@ -1250,11 +1250,19 @@ def fail_awaiting_process(process: ProcessTable, broadcast_func: BroadcastFunc |
     return result
 
 
-def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]:
+def _recoverwf(
+    wf: Workflow, log: list[WFProcess], initial_state: Callable[[], State] = dict
+) -> tuple[WFProcess, StepList]:
     """Recover workflow state and remaining steps from the given 'Process step' objects.
 
+    Args:
+        wf: The workflow of the process.
+        log: The 'Process step' objects of the main log.
+        initial_state: Returns the state the process started with. Only called when no step saved a state, because a
+            failed step stores only its error: the process never ran, or its first step failed.
+
     Returns:
-      - The state accumulated up until the last cleared (completed) step\
+      - The state accumulated up until the last cleared (completed) step, or the initial state when no step saved one\
       - The remaining steps to execute (including Failed, Suspended, (A)waiting steps and a step group in progress)
         The latest step group row is in progress when a pause stopped the group before its last sub-step.
     """
@@ -1282,7 +1290,7 @@ def _recoverwf(wf: Workflow, log: list[WFProcess]) -> tuple[WFProcess, StepList]
         # Otherwise, use the state from the last cleared step.
         state = persistent[-1]
     else:
-        state = Success({})
+        state = Success(initial_state())
 
     # Calculate the remaining Step functions that still need to be executed.
     # If the StepList has changed since the process was started, it is not possible to do this perfectly based on the ProcessSteps log in the database.
@@ -1349,7 +1357,9 @@ def load_process(process: ProcessTable) -> ProcessStat:
         workflow = removed_workflow
 
     log = _restore_log(_main_log_steps(process.steps, _branch_child_step_ids(process.process_id)))
-    pstate, remaining = _recoverwf(workflow, log)
+    pstate, remaining = _recoverwf(
+        workflow, log, lambda: retrieve_input_state(process.process_id, "initial_state", False).input_state
+    )
 
     return ProcessStat(
         process_id=process.process_id,
