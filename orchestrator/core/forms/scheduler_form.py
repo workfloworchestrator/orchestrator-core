@@ -13,21 +13,27 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import structlog
 from apscheduler.triggers.cron import CronTrigger
-from pydantic import AfterValidator, ConfigDict
+from pydantic import AfterValidator, ConfigDict, model_validator
 from sqlalchemy import select
 from typing_extensions import TypedDict
 
 from oauth2_lib.fastapi import OIDCUserModel
-from orchestrator.core.db import db
+from orchestrator.core.db import ProductTable, SubscriptionTable, db
 from orchestrator.core.db.models import WorkflowTable
 from orchestrator.core.forms.apscheduler_dow_fix import maybe_translate_dow
 from orchestrator.core.forms.validators import Choice
 from orchestrator.core.forms.validators.timestamp import to_timestamp_field
+from orchestrator.core.services.subscriptions import (
+    TARGET_DEFAULT_USABLE_MAP,
+    WF_USABLE_MAP,
+    WF_USABLE_WHILE_OUT_OF_SYNC,
+)
+from orchestrator.core.targets import Target
 from orchestrator.core.utils.auth import AuthContext
 from orchestrator.core.workflow import Workflow, default_user_inputs
 from orchestrator.core.workflows import get_workflow
@@ -141,6 +147,50 @@ def get_cron_kwargs(form_data: dict) -> dict:
     return {"start_date": form_data["start_date"]} | fields
 
 
+def _get_workflow_products(workflow_name: str) -> list[ProductTable]:
+    """Return {product_id: ProductTable} for products associated with a workflow.
+
+    Should never return an empty list if database is correct, but raise a RuntimeError
+    if that happens
+    """
+    products = db.session.scalars(
+        select(ProductTable).where(ProductTable.workflows.any(WorkflowTable.name == workflow_name))
+    ).all()
+    if not products:
+        raise RuntimeError(f"No products found associated to workflow {workflow_name!r}")
+    return list(products)
+
+
+def _subscription_choice_map(product_id: UUID, workflow_name: str, target: Target) -> dict[str, str]:
+    """Return {subscription_id: description} for subscriptions eligible for a workflow.
+
+    Drop down menu item labels are composed of:
+    "<first 4 hex chars of sub.subscription_id> <sub.description>"
+
+    Filters by:
+    - product_id
+    - status in usable statuses for the workflow/target
+    - insync (unless workflow is in WF_USABLE_WHILE_OUT_OF_SYNC)
+    """
+    usable_statuses = WF_USABLE_MAP.get(workflow_name, TARGET_DEFAULT_USABLE_MAP[target])
+
+    stmt = (
+        select(SubscriptionTable)
+        .where(SubscriptionTable.product_id == product_id)
+        .where(SubscriptionTable.status.in_(usable_statuses))
+    )
+    if workflow_name not in WF_USABLE_WHILE_OUT_OF_SYNC:
+        stmt = stmt.where(SubscriptionTable.insync.is_(True))
+    stmt = stmt.order_by(SubscriptionTable.description)
+
+    subscriptions = db.session.scalars(stmt).all()
+
+    uuids = [str(s.subscription_id) for s in subscriptions]
+    labels = [f"{str(s.subscription_id)[:4]} {s.description}" for s in subscriptions]
+
+    return dict(zip(uuids, labels))
+
+
 async def _check_authorize(workflow: Workflow, user_model: OIDCUserModel | None) -> bool:
     context = AuthContext(user=user_model, workflow=workflow, action="start_workflow")
     return await workflow.authorize_callback(context)
@@ -176,6 +226,72 @@ def form_generator_send(form_generator: FormGenerator, data: dict | None) -> tup
         return True, e.value
 
 
+def _build_product_form(products: list[ProductTable], config: ConfigDict) -> type:
+    """Return a SelectProductForm class for choosing among multiple products."""
+    from orchestrator.core.forms import FormPage
+
+    product_mapping = {str(product.product_id): (str(product.product_id), product.name) for product in products}
+    ProductChoice = Choice.__call__("ProductChoice", product_mapping)
+
+    class SelectProductForm(FormPage):
+        model_config = config
+        product_type: ProductChoice  # type: ignore[valid-type]
+
+    return SelectProductForm
+
+
+def _build_subscription_form(sub_map: dict[str, str], config: ConfigDict) -> type:
+    """Return a SelectSubscriptionForm class for choosing among eligible subscriptions.
+
+    Displays a separate, no-op form with a 'callout' banner in the case there
+    are no valid subscriptions passed into the function (empty `sub_map`)
+    """
+    from orchestrator.core.forms import FormPage
+
+    if not sub_map:
+        NoSubsCallout = callout(
+            header="No eligible subscriptions",
+            message=(
+                "There are no active, in-sync subscriptions available for this workflow. "
+                "Create a subscription first, then come back to schedule it."
+            ),
+            message_type=CalloutMessageType.WARNING,
+        )
+
+        class NoEligibleSubscriptionsForm(FormPage):
+            model_config = config
+            no_eligible_subscriptions: NoSubsCallout  # type: ignore[valid-type]
+
+            @model_validator(mode="before")
+            @classmethod
+            def check_eligible_subscriptions(cls, data: Any) -> Any:
+                raise ValueError(
+                    "No eligible subscriptions found for this workflow. "
+                    "Ensure at least one active, in-sync subscription exists for this product."
+                )
+
+        return NoEligibleSubscriptionsForm
+
+    SubscriptionChoice = Choice.__call__("SubscriptionChoice", {k: (k, v) for k, v in sub_map.items()})
+
+    class SelectSubscriptionForm(FormPage):
+        model_config = config
+        subscription_id_info: SubscriptionChoice  # type: ignore[valid-type]
+
+    return SelectSubscriptionForm
+
+
+def _get_trigger_kwargs(schedule_type: ScheduleTypeEnum, schedule_type_data: dict) -> dict:
+    """Return APScheduler trigger kwargs for the chosen schedule type."""
+    match schedule_type:
+        case ScheduleTypeEnum.INTERVAL:
+            return get_interval_kwargs(schedule_type_data)
+        case ScheduleTypeEnum.CRON:
+            return get_cron_kwargs(schedule_type_data)
+        case _:
+            return {"run_date": schedule_type_data["start_date"]}
+
+
 async def configure_schedule_form(state: State) -> FormGeneratorAsync:
     from orchestrator.core.forms import FormPage, SubmitFormPage
 
@@ -193,18 +309,39 @@ async def configure_schedule_form(state: State) -> FormGeneratorAsync:
     task_name = schedule_task_form.task.name
     task, workflow_id, description = tasks[task_name]
 
+    # Subscription selection for modify/reconcile workflows
+    selected_subscription_id = None
+    if task.target in (Target.MODIFY, Target.RECONCILE):
+        products = _get_workflow_products(task_name)
+
+        if len(products) > 1:
+            product_form = yield _build_product_form(products, _model_config)
+            # "name" is the UUID "label" from the form Choice field.
+            selected_product_id = UUID(product_form.product_type.name)
+        else:
+            selected_product_id = products[0].product_id
+
+        sub_map = _subscription_choice_map(selected_product_id, task_name, task.target)
+
+        # Will display an error to the user if sub_map is empty
+        sub_form = yield _build_subscription_form(sub_map, _model_config)
+        selected_subscription_id = UUID(sub_form.subscription_id_info.name)
+
     user_inputs = []
     if has_initial_form(task):
         form_state = {"workflow_target": task.target.value, "workflow_name": task.name} | state
         loop = asyncio.get_running_loop()
         sync_gen = task.initial_input_form(form_state)
-        data = None
-        while True:
-            done, result = await loop.run_in_executor(None, form_generator_send, sync_gen, data)
-            if done:
-                break
+        done, result = await loop.run_in_executor(None, form_generator_send, sync_gen, None)
+        if selected_subscription_id is not None and not done:
+            # Auto-fill the first page (UUID input) for modify/reconcile workflows
+            validated = result(subscription_id=selected_subscription_id)  # type: ignore[operator]
+            user_inputs.append(validated)
+            done, result = await loop.run_in_executor(None, form_generator_send, sync_gen, validated)
+        while not done:
             data = yield result
             user_inputs.append(data)
+            done, result = await loop.run_in_executor(None, form_generator_send, sync_gen, data)
 
     class ScheduleTypeForm(FormPage):
         model_config = _model_config
@@ -237,13 +374,7 @@ async def configure_schedule_form(state: State) -> FormGeneratorAsync:
         "start_date": datetime.fromtimestamp(_schedule_type_data["start_date"], UTC)
     }
 
-    match schedule_date_form.schedule_type:
-        case ScheduleTypeEnum.INTERVAL:
-            trigger_kwargs = get_interval_kwargs(schedule_type_data)
-        case ScheduleTypeEnum.CRON:
-            trigger_kwargs = get_cron_kwargs(schedule_type_data)
-        case _:
-            trigger_kwargs = {"run_date": schedule_type_data["start_date"]}
+    trigger_kwargs = _get_trigger_kwargs(schedule_date_form.schedule_type, schedule_type_data)
 
     yield {
         "workflow_id": workflow_id,
