@@ -41,7 +41,7 @@ from dataclasses import dataclass
 
 POSTGRES_IMAGE_ENV_VAR = "TEST_POSTGRES_IMAGE"
 DEFAULT_POSTGRES_IMAGE = "pgvector/pgvector:pg17"
-DEFAULT_REDIS_IMAGE = "redis:7"
+DEFAULT_REDIS_IMAGE = "redis:8"
 DEFAULT_POSTGRES_USER = "nwa"
 DEFAULT_POSTGRES_PASSWORD = "nwa"  # noqa: S105 — local-only test default
 DEFAULT_POSTGRES_DB = "orchestrator-core-test"
