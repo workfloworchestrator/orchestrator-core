@@ -147,19 +147,28 @@ def get_cron_kwargs(form_data: dict) -> dict:
     return {"start_date": form_data["start_date"]} | fields
 
 
-def _get_workflow_products(workflow_name: str) -> dict[str, ProductTable]:
-    """Return {product_id: ProductTable} for products associated with a workflow."""
+def _get_workflow_products(workflow_name: str) -> list[ProductTable]:
+    """Return {product_id: ProductTable} for products associated with a workflow.
+
+    Should never return an empty list if database is correct, but raise a RuntimeError
+    if that happens
+    """
     products = db.session.scalars(
         select(ProductTable).where(ProductTable.workflows.any(WorkflowTable.name == workflow_name))
     ).all()
-    return {str(p.product_id): p for p in products}
+    if not products:
+        raise RuntimeError(f"No products found associated to workflow {workflow_name!r}")
+    return list(products)
 
 
-def _subscription_choice_map(product_ids: list[UUID], workflow_name: str, target: Target) -> dict[str, str]:
+def _subscription_choice_map(product_id: UUID, workflow_name: str, target: Target) -> dict[str, str]:
     """Return {subscription_id: description} for subscriptions eligible for a workflow.
 
+    Drop down menu item labels are composed of:
+    "<first 4 hex chars of sub.subscription_id> <sub.description>"
+
     Filters by:
-    - product_id in product_ids
+    - product_id
     - status in usable statuses for the workflow/target
     - insync (unless workflow is in WF_USABLE_WHILE_OUT_OF_SYNC)
     """
@@ -167,7 +176,7 @@ def _subscription_choice_map(product_ids: list[UUID], workflow_name: str, target
 
     stmt = (
         select(SubscriptionTable)
-        .where(SubscriptionTable.product_id.in_(product_ids))
+        .where(SubscriptionTable.product_id == product_id)
         .where(SubscriptionTable.status.in_(usable_statuses))
     )
     if workflow_name not in WF_USABLE_WHILE_OUT_OF_SYNC:
@@ -175,7 +184,11 @@ def _subscription_choice_map(product_ids: list[UUID], workflow_name: str, target
     stmt = stmt.order_by(SubscriptionTable.description)
 
     subscriptions = db.session.scalars(stmt).all()
-    return {str(s.subscription_id): s.description for s in subscriptions}
+
+    uuids = [str(s.subscription_id) for s in subscriptions]
+    labels = [f"{str(s.subscription_id)[:4]} {s.description}" for s in subscriptions]
+
+    return dict(zip(uuids, labels))
 
 
 async def _check_authorize(workflow: Workflow, user_model: OIDCUserModel | None) -> bool:
@@ -213,11 +226,11 @@ def form_generator_send(form_generator: FormGenerator, data: dict | None) -> tup
         return True, e.value
 
 
-def _build_product_form(products: dict[str, ProductTable], config: ConfigDict) -> type:
+def _build_product_form(products: list[ProductTable], config: ConfigDict) -> type:
     """Return a SelectProductForm class for choosing among multiple products."""
     from orchestrator.core.forms import FormPage
 
-    product_mapping = {pid: (pid, p.name) for pid, p in products.items()}
+    product_mapping = {str(product.product_id): (str(product.product_id), product.name) for product in products}
     ProductChoice = Choice.__call__("ProductChoice", product_mapping)
 
     class SelectProductForm(FormPage):
@@ -303,11 +316,12 @@ async def configure_schedule_form(state: State) -> FormGeneratorAsync:
 
         if len(products) > 1:
             product_form = yield _build_product_form(products, _model_config)
-            selected_product_ids = [UUID(product_form.product_type.name)]
+            # "name" is the UUID "label" from the form Choice field.
+            selected_product_id = UUID(product_form.product_type.name)
         else:
-            selected_product_ids = [UUID(pid) for pid in products]
+            selected_product_id = products[0].product_id
 
-        sub_map = _subscription_choice_map(selected_product_ids, task_name, task.target)
+        sub_map = _subscription_choice_map(selected_product_id, task_name, task.target)
 
         # Will display an error to the user if sub_map is empty
         sub_form = yield _build_subscription_form(sub_map, _model_config)
